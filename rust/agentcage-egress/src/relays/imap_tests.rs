@@ -1014,6 +1014,768 @@ async fn stop_says_bye_to_open_sessions() {
     task.abort();
 }
 
+// ── Folder-list side doors ──────────────────────────────
+
+/// One line through `policy_check`: the reply (`STATUS reason`, or `None`
+/// when the line is forwarded) and the audit records.
+fn decide_with(policy: &str, line: &[u8], mailbox: Option<&[u8]>) -> (Option<String>, String) {
+    let (relay, sink) = relay(&json::parse(policy).unwrap(), 1, false);
+    let decision = relay
+        .policy_check(line, mailbox, false)
+        .map(|d| format!("{} {}", d.status, d.reason));
+    (decision, json::to_string(&audit_json(&sink)))
+}
+
+fn decide(policy: &str, line: &str) -> Option<String> {
+    decide_with(policy, line.as_bytes(), None).0
+}
+
+fn blocked_record(command: &str, mailbox: Option<&str>, reason: &str) -> String {
+    let mailbox = mailbox.map_or(String::new(), |m| format!(r#""mailbox": "{m}", "#));
+    format!(
+        r#"{{"kind": "imap_command", "relay": "test-imap", "command": "{command}", {mailbox}"decision": "blocked", "reason": "{reason}"}}"#
+    )
+}
+
+const DENY_CHILD: &str = r#"{"folder_denylist": ["Work/Secret"]}"#;
+
+/// Renaming (or deleting) the parent of a denied folder is refused: the
+/// folder would otherwise be readable as `W2/Secret`.
+#[test]
+fn the_parent_of_a_denied_folder_cannot_be_renamed_or_deleted() {
+    let refusal = Some("NO RENAME Work parent of a folder_denylist entry".to_owned());
+    let (got, audit) = decide_with(DENY_CHILD, b"a RENAME Work W2\r\n", None);
+    assert_eq!(got, refusal);
+    assert_eq!(
+        audit,
+        format!(
+            "[{}]",
+            blocked_record("RENAME", Some("Work"), "parent of a folder_denylist entry")
+        )
+    );
+    // Quoted, in another case, and as a literal the relay read ahead.
+    assert_eq!(decide(DENY_CHILD, "a RENAME \"Work\" W2\r\n"), refusal);
+    assert_eq!(
+        decide(DENY_CHILD, "a rename work W2\r\n"),
+        Some("NO RENAME work parent of a folder_denylist entry".to_owned())
+    );
+    assert_eq!(
+        decide_with(DENY_CHILD, b"a RENAME {4}\r\n", Some(b"Work")).0,
+        refusal
+    );
+    assert_eq!(
+        decide(DENY_CHILD, "a DELETE Work\r\n"),
+        Some("NO DELETE Work parent of a folder_denylist entry".to_owned())
+    );
+    assert_eq!(
+        decide_with(DENY_CHILD, b"a DELETE {4+}\r\n", Some(b"Work")).0,
+        Some("NO DELETE Work parent of a folder_denylist entry".to_owned())
+    );
+    // A trailing delimiter names the same parent.
+    assert_eq!(
+        decide(DENY_CHILD, "a RENAME Work/ W2\r\n"),
+        Some("NO RENAME Work/ parent of a folder_denylist entry".to_owned())
+    );
+    // Either delimiter counts, whichever the entry was written with.
+    let dotted = r#"{"folder_denylist": ["Work.Secret.Deep"]}"#;
+    for parent in ["Work", "Work.Secret"] {
+        assert_eq!(
+            decide(dotted, &format!("a RENAME {parent} W2\r\n")),
+            Some(format!(
+                "NO RENAME {parent} parent of a folder_denylist entry"
+            ))
+        );
+    }
+    // A name that merely starts the same is no parent.
+    for other in ["Workshop", "Wor", "Other", "Work2/Secret"] {
+        assert_eq!(
+            decide(DENY_CHILD, &format!("a RENAME {other} W2\r\n")),
+            None
+        );
+        assert_eq!(decide(DENY_CHILD, &format!("a DELETE {other}\r\n")), None);
+    }
+    // Only the commands that act on a subtree: opening the parent reads
+    // nothing from the child.
+    assert_eq!(decide(DENY_CHILD, "a SELECT Work\r\n"), None);
+    assert_eq!(decide(DENY_CHILD, "a STATUS Work (MESSAGES)\r\n"), None);
+}
+
+/// The parent rule sees through every spelling of a non-ASCII name:
+/// modified UTF-7, UTF-8 in quotes, decomposed, and as a literal.
+#[test]
+fn the_parent_rule_matches_every_spelling_of_a_name() {
+    /// The line, the name read ahead from a literal, the name as shown.
+    type Case<'a> = (&'a [u8], Option<&'a [u8]>, &'a str);
+    let policy = r#"{"folder_denylist": ["Été/Secret"]}"#;
+    let cases: [Case<'_>; 5] = [
+        (b"a RENAME &AMk-t&AOk- W2\r\n", None, "&AMk-t&AOk-"),
+        (b"a RENAME \"&AMk-t&AOk-\" W2\r\n", None, "&AMk-t&AOk-"),
+        ("a RENAME \"Été\" W2\r\n".as_bytes(), None, "Été"),
+        (
+            "a RENAME \"E\u{301}te\u{301}\" W2\r\n".as_bytes(),
+            None,
+            "E\u{301}te\u{301}",
+        ),
+        (b"a RENAME {11}\r\n", Some(b"&AMk-t&AOk-"), "&AMk-t&AOk-"),
+    ];
+    for (line, mailbox, shown) in cases {
+        assert_eq!(
+            decide_with(policy, line, mailbox).0,
+            Some(format!(
+                "NO RENAME {shown} parent of a folder_denylist entry"
+            )),
+            "{}",
+            String::from_utf8_lossy(line)
+        );
+    }
+    // And when the entry is the modified UTF-7 one.
+    let policy = r#"{"folder_denylist": ["&AMk-t&AOk-/Secret"]}"#;
+    assert_eq!(
+        decide(policy, "a DELETE \"Été\"\r\n"),
+        Some("NO DELETE Été parent of a folder_denylist entry".to_owned())
+    );
+    // The destination, in modified UTF-7 too.
+    let policy = r#"{"folder_denylist": ["Été"]}"#;
+    assert_eq!(
+        decide(policy, "a RENAME INBOX &AMk-t&AOk-/x\r\n"),
+        Some("NO RENAME &AMk-t&AOk-/x inside a folder_denylist entry".to_owned())
+    );
+}
+
+/// The new name of a `RENAME` has to pass the lists as well, and may not
+/// sit over or under a denied folder, nor over an allowed one.
+#[test]
+fn a_rename_destination_is_judged() {
+    let cases = [
+        (
+            DENY_CHILD,
+            "A Work/Secret",
+            "Work/Secret denied by folder_denylist",
+        ),
+        (
+            DENY_CHILD,
+            "A \"Work/Secret\"",
+            "Work/Secret denied by folder_denylist",
+        ),
+        (
+            DENY_CHILD,
+            "A Work",
+            "Work parent of a folder_denylist entry",
+        ),
+        (
+            DENY_CHILD,
+            "A Work/Secret/x",
+            "Work/Secret/x inside a folder_denylist entry",
+        ),
+        (
+            r#"{"folder_allowlist": ["A", "B", "B/c"]}"#,
+            "A B",
+            "B parent of a folder_allowlist entry",
+        ),
+        (
+            r#"{"folder_allowlist": ["A", "B"]}"#,
+            "A C",
+            "C not in folder_allowlist",
+        ),
+        (
+            r#"{"folder_allowlist": ["A", "B"]}"#,
+            "C B",
+            "C not in folder_allowlist",
+        ),
+    ];
+    for (policy, args, want) in cases {
+        assert_eq!(
+            decide(policy, &format!("a RENAME {args}\r\n")),
+            Some(format!("NO RENAME {want}")),
+            "{policy} {args}"
+        );
+    }
+    let (got, audit) = decide_with(DENY_CHILD, b"a RENAME A Work\r\n", None);
+    assert!(got.is_some());
+    assert_eq!(
+        audit,
+        format!(
+            "[{}]",
+            blocked_record("RENAME", Some("Work"), "parent of a folder_denylist entry")
+        )
+    );
+    // A new name the relay cannot read is refused, not guessed at.
+    for args in ["A", "A B C", "A \"B", "A {1}"] {
+        assert_eq!(
+            decide(DENY_CHILD, &format!("a RENAME {args}\r\n")),
+            Some("NO RENAME mailbox not parseable".to_owned()),
+            "{args}"
+        );
+    }
+    // A literal new name the relay read ahead is judged like any other.
+    assert_eq!(
+        decide_with(DENY_CHILD, b"a RENAME A {4}\r\n", Some(b"Work")).0,
+        Some("NO RENAME Work parent of a folder_denylist entry".to_owned())
+    );
+    assert_eq!(
+        decide_with(DENY_CHILD, b"a RENAME A {2}\r\n", Some(b"W2")).0,
+        None
+    );
+}
+
+/// What the lists allowed before, they still allow.
+#[test]
+fn permitted_tree_commands_still_pass() {
+    for line in [
+        "a RENAME Archive Archive2\r\n",
+        "a RENAME \"Old Mail\" \"Older Mail\"\r\n",
+        "a DELETE Archive\r\n",
+        "a CREATE Work/Other\r\n",
+        "a RENAME Work/Other Work/Another\r\n",
+        "a DELETE Work/Other\r\n",
+    ] {
+        assert_eq!(decide(DENY_CHILD, line), None, "{line}");
+    }
+    let allow = r#"{"folder_allowlist": ["INBOX", "A", "B"]}"#;
+    for line in ["a RENAME A B\r\n", "a DELETE A\r\n", "a RENAME a \"b\"\r\n"] {
+        assert_eq!(decide(allow, line), None, "{line}");
+    }
+    // Denying a folder still does not deny what is under it.
+    let trash = r#"{"folder_denylist": ["Trash"]}"#;
+    for line in [
+        "a SELECT Trash/Old\r\n",
+        "a DELETE Trash/Old\r\n",
+        "a RENAME Trash/Old Archive\r\n",
+        "a COPY 1 Trash\r\n",
+    ] {
+        assert_eq!(decide(trash, line), None, "{line}");
+    }
+    // With no list set, nothing here applies.
+    for line in [
+        "a RENAME Work W2\r\n",
+        "a RENAME A {4}\r\n",
+        "a APPEND INBOX CATENATE (URL \"/Secret/;UID=1\")\r\n",
+        "a GENURLAUTH \"imap://u@h/Secret/;uid=1;urlauth=user+u\" INTERNAL\r\n",
+        "a URLFETCH \"imap://u@h/Secret/;uid=1;urlauth=user+u:internal:91\"\r\n",
+        "a RESETKEY\r\n",
+    ] {
+        assert_eq!(decide("{}", line), None, "{line}");
+    }
+}
+
+/// `GENURLAUTH`, `URLFETCH` and `RESETKEY` are refused while a folder
+/// list is set, in every `write_mode`: a URL names any mailbox.
+#[test]
+fn urlauth_is_refused_with_folder_lists() {
+    for mode in ["none", "organise", "full"] {
+        for list in ["folder_denylist", "folder_allowlist"] {
+            let policy = format!(r#"{{"write_mode": "{mode}", "{list}": ["Secret"]}}"#);
+            for (line, cmd) in [
+                (
+                    "a GENURLAUTH \"imap://u@h/Secret/;uid=1;urlauth=user+u\" INTERNAL\r\n",
+                    "GENURLAUTH",
+                ),
+                (
+                    "a urlfetch \"imap://u@h/Secret/;uid=1;urlauth=user+u:internal:91\"\r\n",
+                    "URLFETCH",
+                ),
+                ("a RESETKEY\r\n", "RESETKEY"),
+                ("a RESETKEY INBOX INTERNAL\r\n", "RESETKEY"),
+            ] {
+                let (got, audit) = decide_with(&policy, line.as_bytes(), None);
+                assert_eq!(
+                    got,
+                    Some(format!(
+                        "NO {cmd} not permitted (URLAUTH with folder lists set)"
+                    )),
+                    "{policy} {line}"
+                );
+                assert_eq!(
+                    audit,
+                    format!(
+                        "[{}]",
+                        blocked_record(cmd, None, "URLAUTH with folder lists set")
+                    )
+                );
+            }
+        }
+    }
+}
+
+/// The capabilities behind those commands are not advertised either.
+#[test]
+fn catenate_and_urlauth_are_hidden_with_folder_lists() {
+    for token in [
+        "CATENATE",
+        "URLAUTH",
+        "URLAUTH=BINARY",
+        "urlauth",
+        "Catenate",
+    ] {
+        assert!(capability_hidden(token, "full", true), "{token}");
+        assert!(!capability_hidden(token, "full", false), "{token}");
+        assert!(!capability_hidden(token, "none", false), "{token}");
+    }
+    let mut filter = ResponseFilter::new(
+        Box::new(|t: &str| capability_hidden(t, "full", true)),
+        None,
+        RELAY_HELD_LINE_LIMIT,
+    );
+    let out = filter
+        .feed(b"* CAPABILITY IMAP4rev1 CATENATE URLAUTH URLAUTH=BINARY IDLE\r\n")
+        .unwrap();
+    assert_eq!(out, b"* CAPABILITY IMAP4rev1 IDLE\r\n");
+}
+
+/// An `APPEND` (or `REPLACE`) whose `CATENATE` list has a `URL` part is
+/// refused on its first line, however the part is written.
+#[test]
+fn a_catenate_url_is_refused_on_the_first_line() {
+    let policy = r#"{"folder_denylist": ["Secret"]}"#;
+    let refusal = |cmd: &str| {
+        Some(format!(
+            "NO {cmd} not permitted (CATENATE URL with folder lists set)"
+        ))
+    };
+    for args in [
+        "INBOX CATENATE (URL \"/Secret/;UID=1\")",
+        "INBOX catenate (url \"/Secret/;UID=1\")",
+        "INBOX CATENATE(URL \"/Secret/;UID=1\")",
+        "INBOX (\\Seen) \"17-Jul-1996 02:44:25 -0700\" CATENATE (URL \"/Secret/;UID=1\")",
+        "\"INBOX\" CATENATE (\"URL\" \"/Secret/;UID=1\")",
+        "INBOX CATENATE (URL /Secret/;UID=1)",
+        "INBOX CATENATE (URL {14}",
+        "INBOX CATENATE (URL {14+}",
+        "INBOX CATENATE (URL \"/INBOX/;UID=1/;SECTION=HEADER\" TEXT {5}",
+        "INBOX CATENATE (  URL \"/Secret/;UID=1\")",
+    ] {
+        let line = format!("a APPEND {args}\r\n");
+        let (got, audit) = decide_with(policy, line.as_bytes(), None);
+        assert_eq!(got, refusal("APPEND"), "{args}");
+        assert_eq!(
+            audit,
+            format!(
+                "[{}]",
+                blocked_record("APPEND", None, "CATENATE URL with folder lists set")
+            )
+        );
+    }
+    assert_eq!(
+        decide(
+            policy,
+            "a REPLACE 4 INBOX CATENATE (URL \"/Secret/;UID=1\")\r\n"
+        ),
+        refusal("REPLACE")
+    );
+    assert_eq!(
+        decide(
+            policy,
+            "a UID REPLACE 4 INBOX CATENATE (URL \"/Secret/;UID=1\")\r\n"
+        ),
+        refusal("UID REPLACE")
+    );
+    // A string the relay cannot find the end of hides the words after it.
+    assert_eq!(
+        decide(policy, "a APPEND INBOX \"x CATENATE (URL {5}\r\n"),
+        Some("NO APPEND not permitted (unterminated string with folder lists set)".to_owned())
+    );
+    // Message data, TEXT parts and other commands are not part lists.
+    for line in [
+        "a APPEND INBOX {5}\r\n",
+        "a APPEND INBOX (\\Seen) {5+}\r\n",
+        "a APPEND INBOX (URL) {5}\r\n",
+        "a APPEND URL {5}\r\n",
+        "a APPEND \"CATENATE (URL\" {5}\r\n",
+        "a APPEND INBOX CATENATE (TEXT {5}\r\n",
+        "a APPEND {5}\r\n",
+        "a UID FETCH 1 (BODY[HEADER.FIELDS (URL)])\r\n",
+        "a SEARCH TEXT \"CATENATE (URL\"\r\n",
+    ] {
+        assert_eq!(decide(policy, line), None, "{line}");
+    }
+}
+
+/// The scan follows a part list across the lines of one command.
+#[test]
+fn the_catenate_scan_reads_a_command_line_by_line() {
+    let run = |lines: &[&str]| -> Result<(), &'static str> {
+        let mut scan = CatenateScan::default();
+        lines.iter().try_for_each(|l| scan.feed(l.as_bytes()))
+    };
+    let url = Err("CATENATE URL with folder lists set");
+    assert_eq!(run(&["INBOX CATENATE (TEXT {5}\r\n", ")\r\n"]), Ok(()));
+    assert_eq!(
+        run(&["INBOX CATENATE (TEXT {5}\r\n", " TEXT ~{7+}\r\n", ")\r\n"]),
+        Ok(())
+    );
+    assert_eq!(
+        run(&[
+            "INBOX CATENATE (TEXT {5}\r\n",
+            " URL \"/Secret/;UID=1\")\r\n"
+        ]),
+        url
+    );
+    assert_eq!(run(&["{5}\r\n", " CATENATE (URL {14}\r\n"]), url);
+    assert_eq!(
+        run(&["{5}\r\n", " CATENATE (TEXT {5}\r\n", " url x)\r\n"]),
+        url
+    );
+    // MULTIAPPEND: a second message after a plain one, or after a list.
+    assert_eq!(
+        run(&["INBOX {5}\r\n", " CATENATE (URL \"/Secret/;UID=1\")\r\n"]),
+        url
+    );
+    assert_eq!(
+        run(&[
+            "INBOX CATENATE (TEXT {5}\r\n",
+            ") (\\Seen) CATENATE (URL \"/Secret/;UID=1\")\r\n"
+        ]),
+        url
+    );
+    // Once the list is closed, a flag list is a flag list again.
+    assert_eq!(
+        run(&["INBOX CATENATE (TEXT {5}\r\n", ") (URL) {5}\r\n", "\r\n"]),
+        Ok(())
+    );
+    // The keyword has to be followed by the list at once.
+    assert_eq!(run(&["CATENATE {5}\r\n", " (URL) {5}\r\n"]), Ok(()));
+}
+
+/// The upstream bytes after the login.
+fn upstream_raw(rec: &Arc<Mutex<Recorder>>) -> String {
+    String::from_utf8_lossy(&rec.lock().unwrap().raw).into_owned()
+}
+
+fn piece(text: &str) -> Vec<u8> {
+    text.as_bytes().to_vec()
+}
+
+const DENY_BOTH: &str = r#"{"write_mode": "full", "folder_denylist": ["Secret", "Work/Secret"]}"#;
+
+/// The three bypasses, end to end: each is answered by the relay, nothing
+/// of it reaches the upstream, and the session goes on.
+#[tokio::test]
+async fn folder_side_doors_never_reach_the_upstream() {
+    let (relay, sink, mut c, task, rec) = plain_session(DENY_BOTH).await;
+    let cases: [(&[&str], &str); 7] = [
+        (
+            &["a1 RENAME Work W2\r\n"],
+            "a1 NO RENAME Work parent of a folder_denylist entry\r\n",
+        ),
+        (
+            &["a2 RENAME A Work\r\n"],
+            "a2 NO RENAME Work parent of a folder_denylist entry\r\n",
+        ),
+        (
+            &["a3 DELETE Work\r\n"],
+            "a3 NO DELETE Work parent of a folder_denylist entry\r\n",
+        ),
+        (
+            &["a4 APPEND INBOX CATENATE (URL \"/Secret/;UID=1\")\r\n"],
+            "a4 NO APPEND not permitted (CATENATE URL with folder lists set)\r\n",
+        ),
+        (
+            // No `+`: the cage never sends the URL.
+            &[
+                "a5 APPEND INBOX CATENATE (URL {14}\r\n",
+                "/Secret/;UID=1",
+                ")\r\n",
+            ],
+            "a5 NO APPEND not permitted (CATENATE URL with folder lists set)\r\n",
+        ),
+        (
+            &["a6 GENURLAUTH \"imap://u@h/Secret/;uid=1;urlauth=user+u\" INTERNAL\r\n"],
+            "a6 NO GENURLAUTH not permitted (URLAUTH with folder lists set)\r\n",
+        ),
+        (
+            &["a7 URLFETCH \"imap://u@h/Secret/;uid=1;urlauth=user+u:internal:91\"\r\n"],
+            "a7 NO URLFETCH not permitted (URLAUTH with folder lists set)\r\n",
+        ),
+    ];
+    for (pieces, want) in cases {
+        let pieces: Vec<Vec<u8>> = pieces.iter().map(|p| piece(p)).collect();
+        let got = c.command(&pieces).await.unwrap();
+        assert_eq!(got, [piece(want)], "{}", pieces[0].escape_ascii());
+    }
+    // A `{n+}` URL the cage sent unasked is dropped with its command.
+    let _ = c
+        .writer
+        .write_all(b"a8 APPEND INBOX CATENATE (URL {14+}\r\n/Secret/;UID=1)\r\n")
+        .await;
+    assert_eq!(
+        c.line().await,
+        b"a8 NO APPEND not permitted (CATENATE URL with folder lists set)\r\n"
+    );
+    // A literal new name is read by the relay, judged, and dropped.
+    let got = c
+        .command(&[piece("a9 RENAME A {4}\r\n"), piece("Work"), piece("\r\n")])
+        .await
+        .unwrap();
+    assert_eq!(
+        got,
+        [
+            piece("+ Ready for the mailbox name\r\n"),
+            piece("a9 NO RENAME Work parent of a folder_denylist entry\r\n")
+        ]
+    );
+    let got = c.command(&[piece("b1 NOOP\r\n")]).await.unwrap();
+    assert_eq!(got, [piece("b1 OK NOOP completed\r\n")]);
+    assert_eq!(rec.lock().unwrap().commands[1..], [piece("b1 NOOP\r\n")]);
+    assert_eq!(upstream_raw(&rec), "b1 NOOP\r\n");
+    let records = audit_json(&sink);
+    let reasons: Vec<&str> = arr(&records)
+        .iter()
+        .map(|r| {
+            assert_eq!(text(r.get("decision").unwrap()), "blocked");
+            text(r.get("reason").unwrap())
+        })
+        .collect();
+    assert_eq!(
+        reasons,
+        [
+            "parent of a folder_denylist entry",
+            "parent of a folder_denylist entry",
+            "parent of a folder_denylist entry",
+            "CATENATE URL with folder lists set",
+            "CATENATE URL with folder lists set",
+            "URLAUTH with folder lists set",
+            "URLAUTH with folder lists set",
+            "CATENATE URL with folder lists set",
+            "parent of a folder_denylist entry",
+        ]
+    );
+    relay.stop().await;
+    task.abort();
+}
+
+/// A `URL` part, or a denied new name, that only shows up after a literal:
+/// the first line is upstream by then, so the relay ends the session, and
+/// the part of the command that mattered never follows.
+#[tokio::test]
+async fn a_side_door_after_a_literal_ends_the_session() {
+    let cases: [(&[&str], &str, &str, &str); 5] = [
+        (
+            &[
+                "a APPEND INBOX CATENATE (TEXT {5}\r\n",
+                "hello",
+                " URL \"/Secret/;UID=1\")\r\n",
+            ],
+            "CATENATE URL with folder lists set",
+            "a APPEND INBOX CATENATE (TEXT {5}\r\nhello",
+            "APPEND",
+        ),
+        (
+            &[
+                "a APPEND INBOX CATENATE (TEXT {5+}\r\n",
+                "hello",
+                " URL {14+}\r\n",
+                "/Secret/;UID=1",
+                ")\r\n",
+            ],
+            "CATENATE URL with folder lists set",
+            "a APPEND INBOX CATENATE (TEXT {5}\r\nhello",
+            "APPEND",
+        ),
+        (
+            &[
+                "a APPEND {5}\r\n",
+                "INBOX",
+                " CATENATE (URL \"/Secret/;UID=1\")\r\n",
+            ],
+            "CATENATE URL with folder lists set",
+            "a APPEND {5}\r\nINBOX",
+            "APPEND",
+        ),
+        (
+            &["a RENAME {1}\r\n", "A", " Work\r\n"],
+            "RENAME Work parent of a folder_denylist entry",
+            "a RENAME {1}\r\nA",
+            "RENAME",
+        ),
+        (
+            &["a RENAME {1}\r\n", "A", " {4}\r\n", "Work", "\r\n"],
+            "RENAME mailbox not parseable",
+            "a RENAME {1}\r\nA",
+            "RENAME",
+        ),
+    ];
+    for (pieces, why, upstream, command) in cases {
+        let (relay, sink, mut c, task, rec) = plain_session(DENY_BOTH).await;
+        let pieces: Vec<Vec<u8>> = pieces.iter().map(|p| piece(p)).collect();
+        let Err(Eof(got)) = c.command(&pieces).await else {
+            panic!("{why}: the command completed");
+        };
+        assert_eq!(
+            got.last().unwrap(),
+            &piece(&format!("* BYE {why}\r\n")),
+            "{why}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(upstream_raw(&rec), upstream, "{why}");
+        let records = json::to_string(&audit_json(&sink));
+        assert!(
+            records.contains(&format!(r#""command": "{command}""#))
+                && records.contains(r#""decision": "blocked""#),
+            "{records}"
+        );
+        relay.stop().await;
+        task.abort();
+    }
+}
+
+/// Ordinary commands still go through with a folder list set, literal
+/// forms included.
+#[tokio::test]
+async fn permitted_commands_still_reach_the_upstream() {
+    let (relay, sink, mut c, task, rec) = plain_session(DENY_BOTH).await;
+    let cases: [&[&str]; 8] = [
+        &["a1 RENAME Archive Archive2\r\n"],
+        &["a2 RENAME Archive {8}\r\n", "Archive2", "\r\n"],
+        &["a3 RENAME {7}\r\n", "Archive", " Archive2\r\n"],
+        &["a4 DELETE Archive\r\n"],
+        &["a5 APPEND INBOX (\\Seen) {5}\r\n", "hello", "\r\n"],
+        &["a6 APPEND INBOX CATENATE (TEXT {5}\r\n", "hello", ")\r\n"],
+        &[
+            "a7 APPEND INBOX CATENATE (TEXT {5+}\r\n",
+            "hello",
+            " TEXT {6+}\r\n",
+            " world",
+            ")\r\n",
+        ],
+        &["a8 APPEND {5}\r\n", "INBOX", " {5}\r\n", "hello", "\r\n"],
+    ];
+    let mut sent = String::new();
+    for pieces in cases {
+        let pieces: Vec<Vec<u8>> = pieces.iter().map(|p| piece(p)).collect();
+        let got = c.command(&pieces).await.unwrap();
+        let tag = String::from_utf8_lossy(&pieces[0][..2]).into_owned();
+        let last = String::from_utf8_lossy(got.last().unwrap()).into_owned();
+        assert!(last.starts_with(&format!("{tag} OK ")), "{last}");
+        // The upstream is always asked with a synchronising literal.
+        sent.push_str(&String::from_utf8_lossy(&pieces.concat()).replace("+}", "}"));
+    }
+    assert_eq!(upstream_raw(&rec), sent);
+    assert_eq!(json::to_string(&audit_json(&sink)), "[]");
+    relay.stop().await;
+    task.abort();
+}
+
+/// A control character in a command line, or a tag and command that are
+/// not exactly one space apart, is refused: a server splitting words only
+/// at SP would run `a1<TAB>X EXPUNGE` as an `EXPUNGE` tagged `a1<TAB>X`.
+#[test]
+fn control_characters_and_loose_separators_are_refused() {
+    let control = Some("BAD control character in command line".to_owned());
+    for policy in [r#"{"write_mode": "none"}"#, r#"{"write_mode": "full"}"#] {
+        for byte in (1u8..0x20).filter(|b| !b"\r\n".contains(b)).chain([0x7f]) {
+            let mut line = b"a1".to_vec();
+            line.push(byte);
+            line.extend_from_slice(b"X EXPUNGE\r\n");
+            let (got, audit) = decide_with(policy, &line, None);
+            assert_eq!(got, control, "{byte:#x}");
+            assert_eq!(
+                audit,
+                format!(
+                    "[{}]",
+                    blocked_record("", None, "control character in command line")
+                )
+            );
+            // Anywhere on the line, a quoted string included.
+            let mut line = b"a1 SEARCH SUBJECT \"a".to_vec();
+            line.push(byte);
+            line.extend_from_slice(b"b\"\r\n");
+            assert_eq!(decide_with(policy, &line, None).0, control, "{byte:#x}");
+        }
+        let separator = Some("BAD tag and command not separated by one space".to_owned());
+        for line in [
+            "a1  EXPUNGE\r\n",
+            " a1 EXPUNGE\r\n",
+            "a1 \r\n",
+            "a1   X EXPUNGE\n",
+        ] {
+            assert_eq!(decide(policy, line), separator, "{line:?}");
+        }
+        // One space, a bare LF, and lines with no space at all are fine.
+        for line in ["a1 NOOP\r\n", "a1 NOOP\n", "a1 SEARCH  ALL\r\n", "DONE\r\n"] {
+            assert_eq!(decide(policy, line), None, "{line:?}");
+        }
+    }
+    assert_eq!(line_fault(b" URL \"x\tx\")\r\n"), Some(CONTROL));
+    assert_eq!(line_fault(b" Archive2\r\n"), None);
+}
+
+/// End to end: the line the relay and an SP-only server would read
+/// differently never reaches the upstream.
+#[tokio::test]
+async fn a_tab_between_tag_and_command_never_reaches_the_upstream() {
+    let (relay, sink, mut c, task, rec) = plain_session(r#"{"write_mode": "none"}"#).await;
+    let _ = c.writer.write_all(b"a1\tX EXPUNGE\r\n").await;
+    assert_eq!(
+        c.line().await,
+        b"a1 BAD control character in command line\r\n"
+    );
+    let _ = c.writer.write_all(b"a2  EXPUNGE\r\n").await;
+    assert_eq!(
+        c.line().await,
+        b"a2 BAD tag and command not separated by one space\r\n"
+    );
+    let got = c.command(&[piece("a3 NOOP\r\n")]).await.unwrap();
+    assert_eq!(got, [piece("a3 OK NOOP completed\r\n")]);
+    assert_eq!(rec.lock().unwrap().commands[1..], [piece("a3 NOOP\r\n")]);
+    assert_eq!(
+        json::to_string(&audit_json(&sink)),
+        format!(
+            "[{}, {}]",
+            blocked_record("", None, "control character in command line"),
+            blocked_record("", None, "tag and command not separated by one space")
+        )
+    );
+    relay.stop().await;
+    task.abort();
+}
+
+/// The lines both the sequence rules and the form rules refuse get one
+/// reply and one audit record each, and the session agrees with
+/// `policy_check`: a misplaced separator is reported as that, and only a
+/// line with no space at all is an empty line or a missing command.
+#[tokio::test]
+async fn a_line_with_no_command_is_refused_once_whatever_its_spacing() {
+    const SEPARATOR: &str = "tag and command not separated by one space";
+    let (relay, sink, mut c, task, rec) = plain_session("{}").await;
+    for (send, reply) in [
+        (&b"a1\r\n"[..], "a1 BAD missing command\r\n".to_owned()),
+        (b"\r\n", "* BAD empty line\r\n".to_owned()),
+        (b" \r\n", format!("* BAD {SEPARATOR}\r\n")),
+        (b"   \n", format!("* BAD {SEPARATOR}\r\n")),
+        (b"a1 \r\n", format!("a1 BAD {SEPARATOR}\r\n")),
+        (b"a1  \r\n", format!("a1 BAD {SEPARATOR}\r\n")),
+        (b" a1\r\n", format!("a1 BAD {SEPARATOR}\r\n")),
+        (b"a2 NOOP\r\n", "a2 OK NOOP completed\r\n".to_owned()),
+    ] {
+        let _ = c.writer.write_all(send).await;
+        assert_eq!(
+            String::from_utf8_lossy(&c.line().await),
+            reply,
+            "{:?}",
+            String::from_utf8_lossy(send)
+        );
+    }
+    for line in [" \r\n", "   \n", "a1 \r\n", "a1  \r\n", " a1\r\n"] {
+        assert_eq!(
+            decide("{}", line),
+            Some(format!("BAD {SEPARATOR}")),
+            "{line:?}"
+        );
+    }
+    assert_eq!(upstream_commands(&rec), ["a2 NOOP\r\n"]);
+    assert_eq!(
+        json::to_string(&audit_json(&sink)),
+        format!(
+            "[{}, {}, {}]",
+            blocked_record("", None, "missing command"),
+            blocked_record("", None, "empty line"),
+            [blocked_record("", None, SEPARATOR).as_str(); 5].join(", ")
+        )
+    );
+    relay.stop().await;
+    task.abort();
+}
+
 // ── Upstream TLS ────────────────────────────────────────
 
 mod tls_upstream {
