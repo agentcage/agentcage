@@ -311,6 +311,11 @@ async fn serve_upstream(stream: TcpStream, up: Json, rec: Arc<Mutex<Recorder>>) 
         .map_or(b"<TAG> OK LOGIN completed\r\n".to_vec(), dec);
     let _ = w.write_all(&replace_tag(&ok, &tag)).await;
     let literals = boolean(up.get("literals"));
+    // A slow server: this long before every reply to the cage's commands.
+    let delay = Duration::from_millis(
+        up.get("reply_delay_ms")
+            .map_or(0, |ms| u64::try_from(int(ms)).unwrap()),
+    );
     let refuse: Vec<Vec<u8>> = up
         .get("refuse_literal")
         .map_or_default(|v| arr(v).iter().map(|s| text(s).as_bytes().to_vec()).collect());
@@ -336,6 +341,7 @@ async fn serve_upstream(stream: TcpStream, up: Json, rec: Arc<Mutex<Recorder>>) 
                         refused = true;
                         break;
                     }
+                    tokio::time::sleep(delay).await;
                     let _ = w.write_all(b"+ go ahead\r\n").await;
                 }
                 let Ok(Some(payload)) = r.read_exact(size).await else {
@@ -354,11 +360,19 @@ async fn serve_upstream(stream: TcpStream, up: Json, rec: Arc<Mutex<Recorder>>) 
         if refused {
             continue;
         }
+        tokio::time::sleep(delay).await;
         let parts: Vec<&[u8]> = cmd.splitn(3, |&b| b == b' ').collect();
-        let tag = parts[0].to_vec();
+        let tag = trim_crlf_end(parts[0]).to_vec();
         let name = parts
             .get(1)
             .map_or_default(|c| trim_crlf_end(c).to_ascii_uppercase());
+        if name.is_empty() {
+            // As a real server answers a line that is only a tag.
+            let _ = w
+                .write_all(&[&tag[..], b" BAD missing command\r\n"].concat())
+                .await;
+            continue;
+        }
         if literals && name == b"IDLE" {
             let _ = w.write_all(b"+ idling\r\n").await;
             let done = line(&mut r).await;
@@ -640,6 +654,22 @@ async fn plain_session(
     tokio::task::JoinHandle<()>,
     Arc<Mutex<Recorder>>,
 ) {
+    session(policy, r#"{"literals": true}"#).await
+}
+
+/// A session through a relay with `policy`, to a mock upstream set up by
+/// the JSON in `upstream`.
+async fn session(
+    policy: &str,
+    upstream: &str,
+) -> (
+    ImapRelay,
+    Arc<MemorySink>,
+    Client,
+    tokio::task::JoinHandle<()>,
+    Arc<Mutex<Recorder>>,
+) {
+    let up = json::parse(upstream).unwrap();
     let rec = Arc::new(Mutex::new(Recorder::default()));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let up_port = listener.local_addr().unwrap().port();
@@ -647,11 +677,7 @@ async fn plain_session(
     let task = tokio::spawn(async move {
         loop {
             let (s, _) = listener.accept().await.unwrap();
-            tokio::spawn(serve_upstream(
-                s,
-                json::parse(r#"{"literals": true}"#).unwrap(),
-                r2.clone(),
-            ));
+            tokio::spawn(serve_upstream(s, up.clone(), r2.clone()));
         }
     });
     let (relay, sink) = relay(&json::parse(policy).unwrap(), up_port, false);
@@ -776,6 +802,205 @@ async fn a_faulted_line_keeps_the_cages_text_out_of_the_audit() {
     );
     relay.stop().await;
     task.abort();
+}
+
+// ── Keeping the literal tracker in step ─────────────────
+
+/// A mock upstream slow enough that the cage's next lines arrive before
+/// its replies do.
+const SLOW_UPSTREAM: &str = r#"{"literals": true, "reply_delay_ms": 150}"#;
+const LOCKED_DOWN: &str = r#"{"write_mode": "none", "folder_denylist": ["Secret"]}"#;
+const SMUGGLED: &[u8] = b"x1 SELECT Secret\r\nx2 STORE 1:* +FLAGS (\\Deleted)\r\nx3 EXPUNGE\r\n";
+
+/// What the mock upstream read in command position, the login aside.
+fn upstream_commands(rec: &Mutex<Recorder>) -> Vec<String> {
+    rec.lock().unwrap().commands[1..]
+        .iter()
+        .map(|c| String::from_utf8_lossy(c).into_owned())
+        .collect()
+}
+
+fn assert_nothing_smuggled(rec: &Mutex<Recorder>) {
+    for command in upstream_commands(rec) {
+        for word in ["x1 ", "Secret", "Deleted", "EXPUNGE"] {
+            assert!(!command.contains(word), "the upstream ran {command:?}");
+        }
+    }
+}
+
+/// A one-word line used to be forwarded but not counted, so the upstream's
+/// `a BAD` for it was credited to the `a IDLE` sent right after. With the
+/// count at zero the relay forwarded a `{n+}` command, took the IDLE's
+/// `+ idling` for that literal's go-ahead and streamed the payload
+/// unchecked; the upstream, in IDLE, read it as commands.
+#[tokio::test]
+async fn an_idle_continuation_is_never_a_literal_go_ahead() {
+    let (relay, sink, mut c, task, rec) = session(LOCKED_DOWN, SLOW_UPSTREAM).await;
+    let _ = c.writer.write_all(b"a\r\n").await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let _ = c.writer.write_all(b"a IDLE\r\n").await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let payload = [b"b NOOP\r\n", SMUGGLED].concat();
+    let search = format!("b SEARCH SUBJECT {{{}+}}\r\n", payload.len());
+    let _ = c
+        .writer
+        .write_all(&[search.as_bytes(), &payload[..], b"\r\n"].concat())
+        .await;
+    // Past the upstream's delayed `+ idling`.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let _ = c.writer.write_all(b"DONE\r\n").await;
+    let got = c.command(&[b"c NOOP\r\n".to_vec()]).await.unwrap();
+    let mut got: Vec<String> = got
+        .iter()
+        .map(|l| String::from_utf8_lossy(l).into_owned())
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        [
+            "+ idling\r\n",
+            "a BAD missing command\r\n",
+            "a OK IDLE terminated\r\n",
+            "b BAD IDLE in progress, expected DONE\r\n",
+            "c OK NOOP completed\r\n",
+        ]
+    );
+    assert_eq!(upstream_commands(&rec), ["a IDLE\r\n", "c NOOP\r\n"]);
+    assert_nothing_smuggled(&rec);
+    assert_eq!(rec.lock().unwrap().raw, b"a IDLE\r\nDONE\r\nc NOOP\r\n");
+    assert_eq!(
+        json::to_string(&audit_json(&sink)),
+        r#"[{"kind": "imap_command", "relay": "test-imap", "command": "", "decision": "blocked", "reason": "missing command"}, {"kind": "imap_command", "relay": "test-imap", "command": "SEARCH", "decision": "blocked", "reason": "IDLE in progress, expected DONE"}]"#
+    );
+    relay.stop().await;
+    task.abort();
+}
+
+/// The same without IDLE: the upstream's `a BAD` for the one-word line
+/// used to end the relay's wait on `a SEARCH … {k}`, so the `+` the
+/// upstream then sent for that literal was taken for the next command's.
+/// The upstream read that command's line as the k bytes, and its payload
+/// as commands.
+#[tokio::test]
+async fn a_literal_go_ahead_is_never_credited_to_a_later_command() {
+    let (relay, sink, mut c, task, rec) = session(LOCKED_DOWN, SLOW_UPSTREAM).await;
+    let payload = [b"\r\n", SMUGGLED].concat();
+    let second = format!("b SEARCH SUBJECT {{{}+}}\r\n", payload.len());
+    // As the relay announces it upstream: `{n}`, one byte shorter.
+    let first = format!("a SEARCH SUBJECT {{{}}}\r\n", second.len() - 1);
+    let _ = c.writer.write_all(b"a\r\n").await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let _ = c.writer.write_all(first.as_bytes()).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let _ = c
+        .writer
+        .write_all(&[second.as_bytes(), &payload[..]].concat())
+        .await;
+    let got = c.command(&[b"c NOOP\r\n".to_vec()]).await.unwrap();
+    assert_eq!(got.last().unwrap(), b"c OK NOOP completed\r\n");
+    assert!(
+        got.contains(&b"a BAD missing command\r\n".to_vec()),
+        "{got:?}"
+    );
+
+    // The upstream was owed a literal and got one; what the cage sent
+    // after it was checked as commands, and refused.
+    let commands = upstream_commands(&rec);
+    assert_eq!(commands.len(), 2, "{commands:?}");
+    assert!(commands[0].starts_with(&first), "{commands:?}");
+    assert_eq!(commands[1], "c NOOP\r\n");
+    assert_nothing_smuggled(&rec);
+    assert_eq!(
+        json::to_string(&audit_json(&sink)),
+        r#"[{"kind": "imap_command", "relay": "test-imap", "command": "", "decision": "blocked", "reason": "missing command"}, {"kind": "imap_command", "relay": "test-imap", "command": "", "decision": "blocked", "reason": "empty line"}, {"kind": "imap_command", "relay": "test-imap", "command": "SELECT", "mailbox": "Secret", "decision": "blocked", "reason": "denied by folder_denylist"}, {"kind": "imap_command", "relay": "test-imap", "command": "STORE", "decision": "blocked", "reason": "readonly policy"}, {"kind": "imap_command", "relay": "test-imap", "command": "EXPUNGE", "decision": "blocked", "reason": "readonly policy"}]"#
+    );
+    relay.stop().await;
+    task.abort();
+}
+
+/// Two unanswered commands may not share a tag: the tagged response is
+/// all the relay has to tell which of them is over.
+#[tokio::test]
+async fn a_tag_still_in_use_is_refused() {
+    let (relay, sink, mut c, task, rec) = session("{}", SLOW_UPSTREAM).await;
+    let _ = c.writer.write_all(b"a NOOP\r\na EXPUNGE\r\n").await;
+    assert_eq!(c.line().await, b"a BAD tag already in use\r\n");
+    assert_eq!(c.line().await, b"a OK NOOP completed\r\n");
+    // Free again once answered.
+    let got = c.command(&[b"a CHECK\r\n".to_vec()]).await.unwrap();
+    assert_eq!(got, [b"a OK CHECK completed\r\n".to_vec()]);
+    assert_eq!(upstream_commands(&rec), ["a NOOP\r\n", "a CHECK\r\n"]);
+    assert_eq!(
+        json::to_string(&audit_json(&sink)),
+        r#"[{"kind": "imap_command", "relay": "test-imap", "command": "EXPUNGE", "decision": "blocked", "reason": "tag already in use"}]"#
+    );
+    relay.stop().await;
+    task.abort();
+}
+
+/// Lines the upstream would answer without the relay having a command to
+/// count are refused, not forwarded; `DONE` goes through only to end an
+/// IDLE.
+#[tokio::test]
+async fn lines_that_are_not_commands_are_not_forwarded() {
+    let (relay, sink, mut c, task, rec) = plain_session("{}").await;
+    for (send, reply) in [
+        (&b"a\r\n"[..], &b"a BAD missing command\r\n"[..]),
+        (b"\r\n", b"* BAD empty line\r\n"),
+        (b"DONE\r\n", b"DONE BAD missing command\r\n"),
+        (b"done NOOP\r\n", b"done BAD tag DONE not permitted\r\n"),
+        // A lenient upstream would answer `+ idling`, not `+` for the literal.
+        (
+            b"a1 IDLE {3+}\r\nabc\r\n",
+            b"a1 BAD IDLE takes no arguments\r\n",
+        ),
+        (b"a2 IDLE\r\n", b"+ idling\r\n"),
+        (b"DONE\r\n", b"a2 OK IDLE terminated\r\n"),
+        (b"a3 NOOP\r\n", b"a3 OK NOOP completed\r\n"),
+    ] {
+        let _ = c.writer.write_all(send).await;
+        assert_eq!(c.line().await, reply);
+    }
+    assert_eq!(upstream_commands(&rec), ["a2 IDLE\r\n", "a3 NOOP\r\n"]);
+    let reasons: Vec<String> = arr(&audit_json(&sink))
+        .iter()
+        .map(|r| text(r.get("reason").unwrap()).to_owned())
+        .collect();
+    assert_eq!(
+        reasons,
+        [
+            "missing command",
+            "empty line",
+            "missing command",
+            "tag DONE not permitted",
+            "IDLE takes no arguments",
+        ]
+    );
+    relay.stop().await;
+    task.abort();
+}
+
+/// A tagged response for a tag nothing outstanding carries neither ends a
+/// command nor answers a literal.
+#[test]
+fn an_unowed_tagged_response_changes_nothing() {
+    let tracker = Tracker::default();
+    tracker.sent(b"b", false);
+    let mut verdict = tracker.expect_continuation(b"a", false);
+    assert!(tracker.observe(b"a BAD missing command\r\n"));
+    assert_eq!(tracker.outstanding(), 1);
+    assert!(verdict.try_recv().is_err(), "the literal's wait was ended");
+    // The `+` is still the literal's.
+    assert!(!tracker.observe(b"+ go ahead\r\n"));
+    assert_eq!(verdict.try_recv(), Ok(true));
+
+    // An IDLE is in progress until its DONE went out or it was answered.
+    tracker.sent(b"i", true);
+    assert!(tracker.idling());
+    assert!(tracker.observe(b"x OK not the idle\r\n"));
+    assert!(tracker.idling());
+    assert!(tracker.observe(b"i BAD no idle here\r\n"));
+    assert!(!tracker.idling());
 }
 
 /// Stopping a relay (reload removed it, or the egress shuts down) tells
