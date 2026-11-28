@@ -317,6 +317,27 @@ fn zstd_zeros(blocks: usize) -> Vec<u8> {
 trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
+/// A config file holding the real secret, base64-encoded and wrapped at
+/// 60 columns with JSON-escaped newlines; and the same file with the
+/// placeholder, on one line.
+fn wrapped_secret_blob() -> (String, String) {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let plain = format!(
+        "{}token = {SECRET}\n{}",
+        "# settings\n".repeat(8),
+        "x = 1\n".repeat(12)
+    );
+    let blob = b64.encode(&plain);
+    let wrapped = blob
+        .as_bytes()
+        .chunks(60)
+        .map(|line| std::str::from_utf8(line).unwrap())
+        .collect::<Vec<_>>()
+        .join("\\n");
+    (wrapped, b64.encode(plain.replace(SECRET, PLACEHOLDER)))
+}
+
 fn find(h: &[u8], n: &[u8]) -> Option<usize> {
     h.windows(n.len()).position(|w| w == n)
 }
@@ -446,6 +467,15 @@ async fn serve_h1_echo(mut io: Box<dyn Io>) {
                 tokio::time::sleep(Duration::from_millis(400)).await;
             }
             b"0\r\n\r\n".to_vec()
+        } else if path == "/forms" {
+            // The secret in the reason phrase, and in base64 wrapped at
+            // 60 columns inside a JSON string (the GitHub contents API).
+            let body = format!("{{\"content\":\"{}\"}}", wrapped_secret_blob().0);
+            format!(
+                "HTTP/1.1 401 Invalid token {SECRET}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .into_bytes()
         } else if path == "/gzip-secret" {
             let body = gzip_secret();
             let mut r = format!(
@@ -1674,6 +1704,24 @@ fn pipeline(
     )
 }
 
+/// [`pipeline`] with the secret-injection rule and capture, the rule's
+/// real value being `secret`.
+fn pipeline_for_secret(
+    secret: &'static str,
+) -> (
+    Arc<agentcage_egress::flow::Pipeline>,
+    Sink,
+    std::path::PathBuf,
+) {
+    pipeline_full(
+        secret,
+        true,
+        true,
+        "",
+        Arc::new(agentcage_egress::inspect::chain::NoPlugins),
+    )
+}
+
 /// [`pipeline`], with `extra` appended to the config and custom
 /// inspectors loaded through `plugins`.
 fn pipeline_with(
@@ -1686,19 +1734,47 @@ fn pipeline_with(
     Sink,
     std::path::PathBuf,
 ) {
-    pipeline_over(
-        "domains:\n  allow: [localhost]\nrate_limit:\n  requests_per_second: 0\n",
-        secrets,
-        capture,
-        extra,
-        plugins,
-    )
+    pipeline_full(SECRET, secrets, capture, extra, plugins)
+}
+
+/// The `domains:` and `rate_limit:` sections of [`pipeline_with`].
+const ALLOW_LOCALHOST: &str =
+    "domains:\n  allow: [localhost]\nrate_limit:\n  requests_per_second: 0\n";
+
+/// [`pipeline_with`], the rule's real value being `secret`.
+fn pipeline_full(
+    secret: &'static str,
+    secrets: bool,
+    capture: bool,
+    extra: &str,
+    plugins: Arc<dyn agentcage_egress::inspect::chain::PluginLoader + Send + Sync>,
+) -> (
+    Arc<agentcage_egress::flow::Pipeline>,
+    Sink,
+    std::path::PathBuf,
+) {
+    pipeline_built(ALLOW_LOCALHOST, secret, secrets, capture, extra, plugins)
 }
 
 /// [`pipeline_with`], over the `domains:` and `rate_limit:` sections in
 /// `policy` instead of the default ones.
 fn pipeline_over(
     policy: &str,
+    secrets: bool,
+    capture: bool,
+    extra: &str,
+    plugins: Arc<dyn agentcage_egress::inspect::chain::PluginLoader + Send + Sync>,
+) -> (
+    Arc<agentcage_egress::flow::Pipeline>,
+    Sink,
+    std::path::PathBuf,
+) {
+    pipeline_built(policy, SECRET, secrets, capture, extra, plugins)
+}
+
+fn pipeline_built(
+    policy: &str,
+    secret: &'static str,
     secrets: bool,
     capture: bool,
     extra: &str,
@@ -1748,7 +1824,7 @@ fn pipeline_over(
     let cfg = agentcage_egress::config::Config::parse("t", &yaml).unwrap();
     engine.injector.configure_with(
         cfg.get("secret_injection"),
-        &|_| SECRET.to_owned(),
+        &|_| secret.to_owned(),
         &agentcage_egress::transforms::build,
     );
     (
@@ -2383,6 +2459,78 @@ async fn a_control_host_body_that_decodes_past_the_api_limit_is_a_413() {
     )
     .await;
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+}
+
+#[tokio::test]
+async fn a_secret_in_the_reason_phrase_and_in_wrapped_base64_is_redacted() {
+    let root = test_root();
+    let up = mock(Kind::Plain, &root).await;
+    let p = up.addr.port();
+    let (handler, _, capture) = pipeline(true, true);
+    let eg = egress(handler, &root, vec![p], 1 << 20, None).await;
+    let got = forward_get(&eg, p, "/forms", 1 << 20).await;
+    assert!(got.complete, "{}", got.head);
+    // The reason phrase the client gets holds the placeholder.
+    assert!(
+        got.head
+            .starts_with(&format!("HTTP/1.1 401 Invalid token {PLACEHOLDER}\r\n")),
+        "{}",
+        got.head
+    );
+    // The wrapped blob is re-encoded with the placeholder, on one line.
+    let (wrapped, redacted) = wrapped_secret_blob();
+    let text = String::from_utf8(got.kept).unwrap();
+    assert_eq!(text, format!("{{\"content\":\"{redacted}\"}}"));
+    // The capture entry holds neither the value nor the blob it was in.
+    let line = std::fs::read_to_string(&capture).unwrap();
+    assert!(!line.contains(SECRET), "{line}");
+    assert!(
+        line.contains(&format!("\"statusText\":\"Invalid token {PLACEHOLDER}\"")),
+        "{line}"
+    );
+    assert!(line.contains(&redacted), "{line}");
+    // (The third line of the original holds part of the value's base64.)
+    let original = wrapped.split("\\n").nth(2).unwrap();
+    assert!(!line.contains(original), "{line}");
+}
+
+#[tokio::test]
+async fn a_short_secret_echoed_in_its_basic_credential_is_redacted() {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let root = test_root();
+    let up = mock(Kind::Plain, &root).await;
+    let p = up.addr.port();
+    // Seven bytes: too short for its base64 forms to be matched anywhere,
+    // so only the credential it was injected into gives it away.
+    let (handler, _, capture) = pipeline_for_secret("hunter2");
+    let eg = egress(handler, &root, vec![p], 1 << 20, None).await;
+    let mut s = TcpStream::connect(eg.regular).await.unwrap();
+    let auth = b64.encode(format!("user:{PLACEHOLDER}"));
+    s.write_all(
+        format!(
+            "GET http://localhost:{p}/headers HTTP/1.1\r\nHost: localhost:{p}\r\nAuthorization: Basic {auth}\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(30), read_streamed(&mut s, 1 << 20))
+        .await
+        .expect("response in time");
+    assert!(got.complete, "{}", got.head);
+    // The mock echoes the request head it received: the credential went
+    // out with the real value, and comes back with the placeholder.
+    let sent = b64.encode("user:hunter2");
+    let text = String::from_utf8(got.kept).unwrap();
+    assert!(
+        text.contains(&format!("Authorization: Basic {auth}\r\n")),
+        "{text}"
+    );
+    assert!(!text.contains(&sent), "{text}");
+    let line = std::fs::read_to_string(&capture).unwrap();
+    assert!(!line.contains(&sent) && !line.contains("hunter2"), "{line}");
+    assert!(line.contains(&auth), "{line}");
 }
 
 #[tokio::test]

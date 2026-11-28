@@ -17,10 +17,14 @@
 //! placeholder in responses, in what capture stores, in WebSocket frames
 //! and in every audit record. Redaction also matches each secret's
 //! *encoded* forms — percent-encoded (either hex case, `+` for a space),
-//! JSON-escaped, and inside a standard or URL-safe base64 blob at any byte
-//! offset — and writes the placeholder in the same encoding, so a server
-//! echoing a URL or a header in an error body cannot carry the value back
-//! to the cage (see [`SecretForms`]).
+//! JSON-escaped, HTML-escaped, and inside a standard or URL-safe base64
+//! blob at any byte offset, also one wrapped over several lines — and
+//! writes the placeholder in the same encoding, so a server echoing a URL
+//! or a header in an error body cannot carry the value back to the cage
+//! (see [`SecretForms`]). A value too short for its base64 forms to be
+//! matched is still redacted inside the `Authorization: Basic` credentials
+//! it was injected into, which the injector remembers. A response's
+//! HTTP/1 reason phrase is redacted like a header value.
 //!
 //! Before anything is mutated, [`Injector::check_injection_policy`] blocks
 //! a request that carries a real value (in any of those forms) to a host
@@ -369,6 +373,19 @@ pub fn rewrite_basic_auth(value: &[u8], find: &[u8], replace: &[u8]) -> Option<V
     Some(out)
 }
 
+/// The decoded credential (`user:password`) of an HTTP Basic header
+/// value, read as [`rewrite_basic_auth`] reads it; `None` when the value
+/// is not Basic or does not decode to text.
+fn basic_credential(value: &[u8]) -> Option<String> {
+    let space = memchr::memchr(b' ', value)?;
+    if !value[..space].eq_ignore_ascii_case(b"basic") {
+        return None;
+    }
+    let rest = std::str::from_utf8(&value[space + 1..]).ok()?;
+    let decoded = b64_decode_std(rest.trim_matches(crate::text::is_strip_space))?;
+    String::from_utf8(decoded).ok()
+}
+
 // ── Encoded forms of a secret ────────────────────────────
 
 /// Characters no common encoder escapes (RFC 3986 unreserved minus `~`,
@@ -379,7 +396,18 @@ fn unescaped(b: u8) -> bool {
 
 /// Shortest value whose base64 forms are matched: its cores are at least
 /// 10 characters, too long to turn up by chance.
+///
+/// A shorter value is not matched inside arbitrary base64 (its cores
+/// would be found in unrelated base64 and binary-as-text data, and the
+/// blob around each hit decoded). The one base64 form such a value is
+/// known to take is the `Authorization: Basic` credential it was injected
+/// into; those credentials are remembered ([`Rule::basic_credentials`])
+/// and matched as a whole, `user:value`, which is subject to this same
+/// minimum.
 const B64_MIN_BYTES: usize = 8;
+
+/// The Basic credentials remembered per rule (the most recently sent).
+const BASIC_REMEMBERED: usize = 32;
 
 fn b64_std_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'+' || b == b'/'
@@ -410,7 +438,9 @@ fn hex_class(number: u32, width: usize) -> String {
 /// common encoder would escape: percent-encoding a value's unreserved
 /// bytes (`A-Za-z0-9-._`) still decodes to the secret, so the literal-only
 /// spelling is not enough. Bytes that have further spellings also keep
-/// their `+`, `\uXXXX` and short escapes.
+/// their `+`, `\uXXXX` and short escapes, and their HTML character
+/// references: decimal (`&#43;`), hex (`&#x2B;`, either case) and, for
+/// `& < > " '`, named.
 fn char_pattern(ch: char) -> (String, bool) {
     let mut buf = [0u8; 4];
     let raw = ch.encode_utf8(&mut buf).as_bytes();
@@ -453,6 +483,20 @@ fn char_pattern(ch: char) -> (String, bool) {
     };
     if let Some(short) = short {
         alts.push(regex::escape(short));
+    }
+    let code = u32::from(ch);
+    alts.push(format!("&#0*{code};"));
+    alts.push(format!("&#[xX]0*{};", hex_class(code, 1)));
+    let named = match ch {
+        '&' => Some("&amp;"),
+        '<' => Some("&lt;"),
+        '>' => Some("&gt;"),
+        '"' => Some("&quot;"),
+        '\'' => Some("&apos;"),
+        _ => None,
+    };
+    if let Some(named) = named {
+        alts.push(named.into());
     }
     (format!("(?:{})", alts.join("|")), true)
 }
@@ -568,10 +612,314 @@ fn rewrite_base64(mut data: Vec<u8>, core: &[u8], raw: &[u8], ph_raw: &[u8]) -> 
     (data, count)
 }
 
+// ── Line-wrapped base64 ──────────────────────────────────
+
+/// Fewest standard-alphabet base64 characters directly before a line
+/// break for the break to count as base64 line wrapping. Encoders wrap at
+/// 60, 64 or 76 columns; a shorter run before a newline is ordinary text.
+pub(crate) const WRAP_MIN_LINE: usize = 16;
+
+/// The most bytes of wrapped lines joined into one blob. A longer wrapped
+/// blob is handled in pieces of this size, so a streamed one is never
+/// held back whole.
+pub(crate) const WRAP_MAX: usize = 8 * 1024 * 1024;
+
+/// Two byte strings read as one: a stream's held tail and its next chunk,
+/// or a whole body and nothing.
+#[derive(Clone, Copy)]
+pub(crate) struct Joined<'a>(pub(crate) &'a [u8], pub(crate) &'a [u8]);
+
+impl Joined<'_> {
+    pub(crate) fn len(&self) -> usize {
+        self.0.len() + self.1.len()
+    }
+
+    pub(crate) fn get(&self, i: usize) -> Option<u8> {
+        match i.checked_sub(self.0.len()) {
+            None => self.0.get(i).copied(),
+            Some(j) => self.1.get(j).copied(),
+        }
+    }
+
+    /// The first `\n` or backslash at or after `from`.
+    fn find_break(&self, from: usize) -> Option<usize> {
+        let split = self.0.len();
+        if from < split
+            && let Some(i) = memchr::memchr2(b'\n', b'\\', &self.0[from..])
+        {
+            return Some(from + i);
+        }
+        let from = from.max(split) - split;
+        memchr::memchr2(b'\n', b'\\', self.1.get(from..)?).map(|i| split + from + i)
+    }
+}
+
+/// One line break inside a wrapped base64 blob.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Bridge {
+    /// Where the base64 line before the break starts.
+    line_start: usize,
+    /// The break itself: `start..end`.
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    /// The line before the break starts right after the previous bridged
+    /// break: both belong to one blob.
+    continues: bool,
+}
+
+/// Finds the line breaks that wrap base64, left to right.
+///
+/// A break is a line feed, CR LF, or either JSON-escaped (a backslash and
+/// `n`, or backslash `r` backslash `n`). It is *bridged* (taken as
+/// wrapping, not as the end of the data) when at least [`WRAP_MIN_LINE`]
+/// standard base64 characters come directly before it and one comes
+/// directly after, and the blob so far is shorter than [`WRAP_MAX`].
+/// Whether a break is bridged depends only on the bytes since the last
+/// byte that is neither base64 nor part of a bridged break, and on the one
+/// byte after it, which is what lets a stream decide it as the bytes
+/// arrive.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct WrapScan {
+    /// Breaks before this offset are decided.
+    pos: usize,
+    /// The end of the last bridged break (0: none).
+    chain_end: usize,
+    /// The blob's bytes up to `chain_end`.
+    base: usize,
+}
+
+impl WrapScan {
+    /// The next bridged break, `Ok(None)` when there is none in the data.
+    /// With `complete` unset more data may follow: `Err(at)` is a break
+    /// starting at `at` that cannot be decided until it does.
+    pub(crate) fn next(
+        &mut self,
+        buf: Joined<'_>,
+        complete: bool,
+    ) -> Result<Option<Bridge>, usize> {
+        let is_b64 = |i: usize| buf.get(i).is_some_and(b64_std_char);
+        loop {
+            let found = buf.find_break(self.pos);
+            // A trailing CR may be the first half of CR LF.
+            let trailing_cr = found.is_none()
+                && !complete
+                && buf.len() > self.pos
+                && buf.get(buf.len() - 1) == Some(b'\r');
+            let (p, start, end) = match found {
+                Some(p) if buf.get(p) == Some(b'\n') => {
+                    let cr = p > self.pos && buf.get(p - 1) == Some(b'\r');
+                    (p, p - usize::from(cr), Some(p + 1))
+                }
+                Some(p) => match (buf.get(p + 1), buf.get(p + 2), buf.get(p + 3)) {
+                    (Some(b'n'), ..) => (p, p, Some(p + 2)),
+                    (Some(b'r'), Some(b'\\'), Some(b'n')) => (p, p, Some(p + 4)),
+                    (None, ..) | (Some(b'r'), None, _) | (Some(b'r'), Some(b'\\'), None)
+                        if !complete =>
+                    {
+                        (p, p, None)
+                    }
+                    _ => {
+                        self.pos = p + 1;
+                        continue;
+                    }
+                },
+                None if trailing_cr => (buf.len() - 1, buf.len() - 1, None),
+                None => {
+                    self.pos = buf.len();
+                    return Ok(None);
+                }
+            };
+            let floor = if self.chain_end > 0 && self.chain_end <= start {
+                self.chain_end
+            } else {
+                0
+            };
+            let mut line_start = start;
+            while line_start > floor && is_b64(line_start - 1) {
+                line_start -= 1;
+            }
+            let continues = floor > 0 && line_start == floor;
+            let base = if continues { self.base } else { 0 };
+            let line = start - line_start;
+            if line < WRAP_MIN_LINE || base + line >= WRAP_MAX {
+                if trailing_cr {
+                    self.pos = buf.len();
+                    return Ok(None);
+                }
+                self.pos = p + 1;
+                continue;
+            }
+            let Some(end) = end else {
+                return Err(start);
+            };
+            match buf.get(end) {
+                None if !complete => return Err(start),
+                Some(c) if b64_std_char(c) => {
+                    self.chain_end = end;
+                    self.base = base + (end - line_start);
+                    self.pos = end;
+                    return Ok(Some(Bridge {
+                        line_start,
+                        start,
+                        end,
+                        continues,
+                    }));
+                }
+                _ => self.pos = p + 1,
+            }
+        }
+    }
+
+    /// The first `cut` bytes are gone (released just after a byte no
+    /// blob contains).
+    pub(crate) fn rebase(&mut self, cut: usize) {
+        self.pos = self.pos.saturating_sub(cut);
+        if self.chain_end > cut {
+            self.chain_end -= cut;
+        } else {
+            self.chain_end = 0;
+            self.base = 0;
+        }
+    }
+}
+
+/// A wrapped base64 blob in a body: where it is, and its line breaks.
+struct WrappedRegion {
+    start: usize,
+    end: usize,
+    breaks: Vec<(usize, usize)>,
+}
+
+/// Every wrapped base64 blob in `data`: the lines joined by bridged
+/// breaks (see [`WrapScan`]), from the start of the first line's base64
+/// run to the end of the last one's, padding included.
+fn wrapped_regions(data: &[u8]) -> Vec<WrappedRegion> {
+    let mut regions: Vec<WrappedRegion> = Vec::new();
+    let mut scan = WrapScan::default();
+    while let Ok(Some(bridge)) = scan.next(Joined(data, b""), true) {
+        let mut end = bridge.end;
+        while end < data.len() && b64_std_char(data[end]) {
+            end += 1;
+        }
+        let run_end = end;
+        while end < data.len() && end - run_end < 2 && data[end] == b'=' {
+            end += 1;
+        }
+        match regions.last_mut() {
+            Some(region) if bridge.continues => {
+                region.breaks.push((bridge.start, bridge.end));
+                region.end = end;
+            }
+            _ => regions.push(WrappedRegion {
+                start: bridge.line_start,
+                end,
+                breaks: vec![(bridge.start, bridge.end)],
+            }),
+        }
+    }
+    regions
+}
+
+/// The pass over line-wrapped base64, run on a body before any other:
+/// each wrapped blob in `data` that holds a value of `forms` is replaced
+/// by the blob with the placeholder in the value's place, on one line
+/// (it is not wrapped again; base64 decoders that accept line breaks
+/// accept their absence). A blob holding no value is left as it is, line
+/// breaks included. `None` when nothing was rewritten; else the new body
+/// and which forms were found, by index.
+pub(crate) fn redact_wrapped(
+    forms: &[Arc<SecretForms>],
+    data: &[u8],
+) -> Option<(Vec<u8>, Vec<bool>)> {
+    if !forms.iter().any(|f| !f.b64_cores.is_empty()) {
+        return None;
+    }
+    memchr::memchr2(b'\n', b'\\', data)?;
+    let mut found = vec![false; forms.len()];
+    let mut out: Option<Vec<u8>> = None;
+    let mut last = 0;
+    for region in wrapped_regions(data) {
+        let mut blob = Vec::with_capacity(region.end - region.start);
+        let mut at = region.start;
+        for &(start, end) in &region.breaks {
+            blob.extend_from_slice(&data[at..start]);
+            at = end;
+        }
+        blob.extend_from_slice(&data[at..region.end]);
+        let mut hit = false;
+        for (f, found) in forms.iter().zip(found.iter_mut()) {
+            for core in &f.b64_cores {
+                if contains(&blob, core) {
+                    let (new, n) = rewrite_base64(blob, core, f.raw(), f.ph_raw());
+                    blob = new;
+                    if n > 0 {
+                        *found = true;
+                        hit = true;
+                    }
+                }
+            }
+        }
+        if hit {
+            let out = out.get_or_insert_with(|| Vec::with_capacity(data.len()));
+            out.extend_from_slice(&data[last..region.start]);
+            out.extend_from_slice(&blob);
+            last = region.end;
+        }
+    }
+    out.map(|mut out| {
+        out.extend_from_slice(&data[last..]);
+        (out, found)
+    })
+}
+
+/// `data` redacted as a body is: the wrapped-base64 pass, then each of
+/// `forms` in turn over the output of the one before. Sets `found` for
+/// the forms that were in it; `None` when nothing was.
+pub(crate) fn redact_all(
+    forms: &[Arc<SecretForms>],
+    data: &[u8],
+    found: &mut [bool],
+) -> Option<Vec<u8>> {
+    let mut content: Option<Vec<u8>> = None;
+    if let Some((new, wrapped)) = redact_wrapped(forms, data) {
+        content = Some(new);
+        for (found, hit) in found.iter_mut().zip(wrapped) {
+            *found |= hit;
+        }
+    }
+    for (f, found) in forms.iter().zip(found.iter_mut()) {
+        if let Some(new) = f.redact(content.as_deref().unwrap_or(data)) {
+            content = Some(new);
+            *found = true;
+        }
+    }
+    content
+}
+
+/// [`redact_all`] for text.
+fn redact_str_all(forms: &[Arc<SecretForms>], text: &str, found: &mut [bool]) -> Option<String> {
+    redact_all(forms, text.as_bytes(), found).map(|b| {
+        String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+    })
+}
+
+/// The rule names of the forms marked in `found`, in form order, each
+/// once, added to `names`.
+fn add_names(names: &mut Vec<String>, forms: &[Arc<SecretForms>], found: &[bool]) {
+    for (f, _) in forms.iter().zip(found).filter(|(_, hit)| **hit) {
+        if !names.contains(&f.name) {
+            names.push(f.name.clone());
+        }
+    }
+}
+
 static PERCENT_ESCAPE: std::sync::LazyLock<Regex> =
     std::sync::LazyLock::new(|| Regex::new("%[0-9A-Fa-f]{2}").expect("static regex"));
 static LOWER_HEX_ESCAPE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
     Regex::new("%(?:[a-f][0-9a-fA-F]|[0-9A-F][a-f])").expect("static regex")
+});
+static HTML_REFERENCE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+    Regex::new("&(?:amp|lt|gt|quot|apos|#[0-9]+|#[xX][0-9A-Fa-f]+);").expect("static regex")
 });
 
 /// One secret value with what matching its derived forms needs, built
@@ -581,7 +929,8 @@ static LOWER_HEX_ESCAPE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|
 ///
 /// * escaped: every character either literal or as one of its escapes —
 ///   `%XX` per UTF-8 byte (either hex case), `+` for a space, a JSON
-///   `\uXXXX` (a surrogate pair past the BMP) or JSON short escape.
+///   `\uXXXX` (a surrogate pair past the BMP) or JSON short escape, or an
+///   HTML character reference (decimal, hex, or named for `& < > " '`).
 ///   *Every* byte — including letters, digits and `-._` — may also be
 ///   spelled `%XX`, so a fully percent-encoded echo of the value matches.
 ///   The longest run of bytes that get no escape other than `%XX` is an
@@ -589,21 +938,31 @@ static LOWER_HEX_ESCAPE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|
 ///   on content holding that anchor or any `%`.
 /// * base64: the value at any byte offset of a standard or URL-safe blob,
 ///   padded or not, found by the three alignment cores, for values of at
-///   least 8 bytes.
+///   least 8 bytes. In a body the blob may be wrapped over several lines
+///   (see `redact_wrapped`).
 ///
 /// The placeholder takes the match's encoding: percent-encoded (same hex
 /// case) where it used `%XX` or `+`, JSON-escaped where it used a
-/// backslash escape, literal otherwise.
+/// backslash escape, HTML-escaped where it used a character reference,
+/// literal otherwise.
+///
+/// Not matched: an encoding applied twice (a percent-encoded `%`, a
+/// JSON-escaped backslash escape, an escaped `&` of a character
+/// reference), JavaScript `\xXX` escapes, and base64 of base64.
 #[derive(Debug)]
 pub struct SecretForms {
     value: String,
     placeholder: String,
     name: String,
+    /// A remembered Basic credential (`user:value`), matched literally
+    /// and in base64 only.
+    basic: bool,
     pattern: Option<Regex>,
     anchor: Option<Vec<u8>>,
     b64_cores: Vec<Vec<u8>>,
     ph_percent: Vec<u8>,
     ph_json: Vec<u8>,
+    ph_html: Vec<u8>,
 }
 
 impl SecretForms {
@@ -611,15 +970,35 @@ impl SecretForms {
     ///
     /// # Panics
     ///
-    /// Never in practice: the pattern is built from escaped literals.
+    /// When the value is too long for its pattern to compile (tens of
+    /// kilobytes); see [`SecretForms::try_new`].
     #[must_use]
     pub fn new(value: &str, placeholder: &str, name: &str) -> Self {
+        Self::try_new(value, placeholder, name).expect("escaped secret pattern")
+    }
+
+    /// The source of the escaped-form pattern of `value`.
+    fn pattern_source(value: &str) -> String {
+        value.chars().map(|c| char_pattern(c).0).collect()
+    }
+
+    /// [`SecretForms::new`], or why the forms cannot be built: the
+    /// value's escaped-form pattern is past the regex size limit.
+    ///
+    /// # Errors
+    ///
+    /// The pattern does not compile.
+    pub fn try_new(value: &str, placeholder: &str, name: &str) -> Result<Self, String> {
         let raw = value.as_bytes();
-        let parts: Vec<(String, bool)> = value.chars().map(char_pattern).collect();
         let (mut pattern, mut anchor) = (None, None);
-        if parts.iter().any(|(_, escapable)| *escapable) {
-            let source: String = parts.iter().map(|(p, _)| p.as_str()).collect();
-            pattern = Some(Regex::new(&source).expect("escaped secret pattern"));
+        if !value.is_empty() {
+            let source = Self::pattern_source(value);
+            pattern = Some(Regex::new(&source).map_err(|e| match e {
+                regex::Error::CompiledTooBig(limit) => format!(
+                    "value too long to match its encoded forms (pattern over {limit} bytes)"
+                ),
+                other => other.to_string(),
+            })?);
             // The longest run of bytes whose only escape is `%XX`; any
             // match spelling none of them with `%` contains it literally.
             let mut best: &[u8] = b"";
@@ -645,15 +1024,54 @@ impl SecretForms {
         }
         let quoted = crate::json::to_string(&Json::string(placeholder));
         let ph_json = quoted.as_bytes()[1..quoted.len() - 1].to_vec();
-        Self {
+        let mut ph_html = Vec::new();
+        for b in placeholder.bytes() {
+            match b {
+                b'&' => ph_html.extend_from_slice(b"&amp;"),
+                b'<' => ph_html.extend_from_slice(b"&lt;"),
+                b'>' => ph_html.extend_from_slice(b"&gt;"),
+                b'"' => ph_html.extend_from_slice(b"&quot;"),
+                b'\'' => ph_html.extend_from_slice(b"&#39;"),
+                _ => ph_html.push(b),
+            }
+        }
+        Ok(Self {
             value: value.to_owned(),
             placeholder: placeholder.to_owned(),
             name: name.to_owned(),
+            basic: false,
             pattern,
             anchor,
             b64_cores,
             ph_percent,
             ph_json,
+            ph_html,
+        })
+    }
+
+    /// The forms of a Basic credential that was sent, `credential`
+    /// (`user:value`), redacted to `redacted` (`user:<placeholder>`): the
+    /// literal, and its base64 at any offset of a blob. This is how a
+    /// value shorter than the base64 minimum is still found in an echoed
+    /// `Authorization: Basic` header.
+    #[must_use]
+    pub fn basic(credential: &str, redacted: &str, name: &str) -> Self {
+        let raw = credential.as_bytes();
+        Self {
+            value: credential.to_owned(),
+            placeholder: redacted.to_owned(),
+            name: name.to_owned(),
+            basic: true,
+            pattern: None,
+            anchor: None,
+            b64_cores: if raw.len() >= B64_MIN_BYTES {
+                base64_cores(raw)
+            } else {
+                Vec::new()
+            },
+            ph_percent: Vec::new(),
+            ph_json: Vec::new(),
+            ph_html: Vec::new(),
         }
     }
 
@@ -718,6 +1136,9 @@ impl SecretForms {
         if contains(m, b"\\") {
             return self.ph_json.clone();
         }
+        if HTML_REFERENCE.is_match(m) {
+            return self.ph_html.clone();
+        }
         self.ph_raw().to_vec()
     }
 
@@ -781,7 +1202,7 @@ impl SecretForms {
         let mut found = false;
         // The pattern, when there is one, matches the literal as well, so
         // the literal is only replaced on its own for a value with no
-        // pattern (an empty value, which no form ever holds).
+        // pattern (a remembered Basic credential).
         let mut out = if self.pattern.is_none() && contains(data, self.raw()) {
             found = true;
             Cow::Owned(replace_all(data, self.raw(), self.ph_raw()))
@@ -1087,6 +1508,10 @@ pub struct Rule {
     /// The last two derived values, for a transform that does not list
     /// its own.
     recent: Mutex<Vec<String>>,
+    /// The Basic credentials this rule's value was sent in while the
+    /// value is too short for its own base64 forms to be matched, most
+    /// recent first: `(decoded credential, the value in it)`.
+    basic: Mutex<Vec<(String, String)>>,
 }
 
 impl Rule {
@@ -1104,6 +1529,7 @@ impl Rule {
             inject_body: false,
             inject_headers: Vec::new(),
             recent: Mutex::new(Vec::new()),
+            basic: Mutex::new(Vec::new()),
         }
     }
 
@@ -1173,6 +1599,39 @@ impl Rule {
             .collect()
     }
 
+    /// Remember that `value` went out inside the Basic credential
+    /// `credential` (the [`BASIC_REMEMBERED`] most recent are kept).
+    fn remember_basic(&self, credential: &str, value: &str) {
+        let mut sent = self.basic.lock().unwrap_or_else(PoisonError::into_inner);
+        sent.retain(|(c, _)| c != credential);
+        sent.insert(0, (credential.to_owned(), value.to_owned()));
+        sent.truncate(BASIC_REMEMBERED);
+    }
+
+    /// The Basic credentials this rule's value was sent in that redaction
+    /// must still find, each with its redacted spelling: `(user:value,
+    /// user:<placeholder>)`. Only kept for a value shorter than the
+    /// base64 minimum (a longer one is found in any base64 by its own
+    /// forms), and for as long as the value is a secret: the rule's real
+    /// value, or a minted token that may still be live.
+    #[must_use]
+    pub fn basic_credentials(&self) -> Vec<(String, String)> {
+        if self
+            .basic
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+        {
+            return Vec::new();
+        }
+        let minted = self.minted_values();
+        let mut sent = self.basic.lock().unwrap_or_else(PoisonError::into_inner);
+        sent.retain(|(_, v)| *v == self.real_value || minted.contains(v));
+        sent.iter()
+            .map(|(c, v)| (c.clone(), c.replace(v.as_str(), &self.placeholder)))
+            .collect()
+    }
+
     fn the_value(&self) -> Option<String> {
         match &self.transform_impl {
             Some(transform) => match self.derive_value(transform.as_ref()) {
@@ -1211,7 +1670,8 @@ struct RuleSet {
 }
 
 type TransformKey = (String, String, String, String);
-type FormsKey = (String, String, String);
+/// `(value, placeholder, rule name, a Basic credential)`.
+type FormsKey = (String, String, String, bool);
 
 /// Builds a transform: `(name, secret, transform_config)`.
 pub type TransformFactory<'a> =
@@ -1350,6 +1810,29 @@ impl Injector {
                 &mut old_transforms,
                 &mut new_transforms,
             ) {
+                // A value whose forms cannot be built could be injected
+                // but never redacted: the rule is not loaded.
+                if let Err(e) = self.try_forms_for(&rule.real_value, &rule.placeholder, &rule.name)
+                {
+                    eprintln!("secret_injection: rule {}: {e}, skipping rule", rule.name);
+                    continue;
+                }
+                // An unchanged rule keeps the Basic credentials it sent.
+                if let Some(old) = previous.iter().find(|old| {
+                    old.name == rule.name
+                        && old.placeholder == rule.placeholder
+                        && old.real_value == rule.real_value
+                        && match (&old.transform_impl, &rule.transform_impl) {
+                            (None, None) => true,
+                            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                            _ => false,
+                        }
+                }) {
+                    rule.basic
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone_from(&old.basic.lock().unwrap_or_else(PoisonError::into_inner));
+                }
                 rules.push(Arc::new(rule));
             }
         }
@@ -1413,49 +1896,122 @@ impl Injector {
             .collect()
     }
 
+    /// The cached forms of `value`, built on first use.
+    fn try_forms_for(
+        &self,
+        value: &str,
+        placeholder: &str,
+        name: &str,
+    ) -> Result<Arc<SecretForms>, String> {
+        let key = (
+            value.to_owned(),
+            placeholder.to_owned(),
+            name.to_owned(),
+            false,
+        );
+        let mut cache = self.forms.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(forms) = cache.get(&key) {
+            return Ok(forms.clone());
+        }
+        let forms = Arc::new(SecretForms::try_new(value, placeholder, name)?);
+        cache.insert(key, forms.clone());
+        Ok(forms)
+    }
+
+    /// [`Injector::try_forms_for`] for a value that must be matched
+    /// whatever its size (a configured value was checked at load; this is
+    /// reached by a minted token): one whose pattern cannot be built is
+    /// matched literally and in base64 only.
     fn forms_for(&self, value: &str, placeholder: &str, name: &str) -> Arc<SecretForms> {
-        let key = (value.to_owned(), placeholder.to_owned(), name.to_owned());
+        self.try_forms_for(value, placeholder, name)
+            .unwrap_or_else(|e| {
+                eprintln!(
+                    "secret_injection: {name}: {e}; matching it literally and in base64 only"
+                );
+                let key = (
+                    value.to_owned(),
+                    placeholder.to_owned(),
+                    name.to_owned(),
+                    false,
+                );
+                let mut forms = SecretForms::basic(value, placeholder, name);
+                forms.basic = false;
+                let forms = Arc::new(forms);
+                self.forms
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(key, forms.clone());
+                forms
+            })
+    }
+
+    /// The cached forms of a remembered Basic credential.
+    fn basic_forms_for(&self, credential: &str, redacted: &str, name: &str) -> Arc<SecretForms> {
+        let key = (
+            credential.to_owned(),
+            redacted.to_owned(),
+            name.to_owned(),
+            true,
+        );
         let mut cache = self.forms.lock().unwrap_or_else(PoisonError::into_inner);
         cache
             .entry(key)
-            .or_insert_with(|| Arc::new(SecretForms::new(value, placeholder, name)))
+            .or_insert_with(|| Arc::new(SecretForms::basic(credential, redacted, name)))
             .clone()
     }
 
     /// The forms of every value redaction swaps back to a placeholder —
-    /// each rule's real value and each live minted token (also a retired
-    /// rule's) — longest value first (in characters, ties in rule order),
-    /// so a value that is a substring of another never splits it. Forms of
+    /// each rule's real value, each live minted token (also a retired
+    /// rule's) and each remembered Basic credential holding one of them —
+    /// longest value first (in characters, ties in rule order), so a
+    /// value that is a substring of another never splits it. Forms of
     /// values no longer secret are dropped from the cache.
     fn redaction_forms(&self) -> Vec<Arc<SecretForms>> {
         let state = self.snapshot();
-        let mut targets: Vec<(String, String, String)> = Vec::new();
-        let mut push = |value: &str, rule: &Rule| {
-            if !value.is_empty() && !targets.iter().any(|(v, _, _)| v == value) {
+        let mut targets: Vec<FormsKey> = Vec::new();
+        let mut push = |value: &str, placeholder: &str, rule: &Rule, basic: bool| {
+            if !value.is_empty() && !targets.iter().any(|(v, ..)| v == value) {
                 targets.push((
                     value.to_owned(),
-                    rule.placeholder.clone(),
+                    placeholder.to_owned(),
                     rule.name.clone(),
+                    basic,
                 ));
             }
         };
         for rule in &state.rules {
-            push(&rule.real_value, rule);
+            push(&rule.real_value, &rule.placeholder, rule, false);
         }
         for (rule, token) in self.minted(&state) {
-            push(&token, &rule);
+            push(&token, &rule.placeholder, &rule, false);
         }
-        targets.sort_by_key(|(v, _, _)| std::cmp::Reverse(v.chars().count()));
+        for rule in state.rules.iter().cloned().chain(self.live_retired()) {
+            for (credential, redacted) in rule.basic_credentials() {
+                push(&credential, &redacted, &rule, true);
+            }
+        }
+        targets.sort_by_key(|(v, ..)| std::cmp::Reverse(v.chars().count()));
         let forms: Vec<Arc<SecretForms>> = targets
             .iter()
-            .map(|(v, p, n)| self.forms_for(v, p, n))
+            .map(|(v, p, n, basic)| {
+                if *basic {
+                    self.basic_forms_for(v, p, n)
+                } else {
+                    self.forms_for(v, p, n)
+                }
+            })
             .collect();
         let mut cache = self.forms.lock().unwrap_or_else(PoisonError::into_inner);
         *cache = forms
             .iter()
             .map(|f| {
                 (
-                    (f.value.clone(), f.placeholder.clone(), f.name.clone()),
+                    (
+                        f.value.clone(),
+                        f.placeholder.clone(),
+                        f.name.clone(),
+                        f.basic,
+                    ),
                     f.clone(),
                 )
             })
@@ -1619,7 +2175,38 @@ impl Injector {
         let mut body = LazyBody::request(&self.bounds);
         let result = Self::inject_rules(&state, &host, req, &mut body);
         body.finish(&mut req.headers, &mut req.body);
+        if let Ok(names) = &result
+            && !names.is_empty()
+        {
+            Self::remember_basic(&state, names, &req.headers);
+        }
         result
+    }
+
+    /// After injection: remember each Basic credential now in `headers`
+    /// that holds a short value of a rule in `injected`, so that a
+    /// response echoing the header's base64 is redacted (see
+    /// [`Rule::basic_credentials`]).
+    fn remember_basic(state: &RuleSet, injected: &[String], headers: &Headers) {
+        for (_, v) in header_items(headers) {
+            let Some(credential) = basic_credential(&v) else {
+                continue;
+            };
+            if credential.len() < B64_MIN_BYTES {
+                continue;
+            }
+            for rule in state.rules.iter().filter(|r| injected.contains(&r.name)) {
+                let mut values = rule.minted_values();
+                if rule.transform_impl.is_none() {
+                    values.push(rule.real_value.clone());
+                }
+                for value in values {
+                    if value.len() < B64_MIN_BYTES && credential.contains(&value) {
+                        rule.remember_basic(&credential, &value);
+                    }
+                }
+            }
+        }
     }
 
     fn inject_rules(
@@ -1704,24 +2291,25 @@ impl Injector {
         body: &mut LazyBody,
     ) -> Result<Vec<String>, InjectError> {
         let mut names: Vec<String> = Vec::new();
-        for forms in self.redaction_forms() {
-            let mut found = false;
+        let all = self.redaction_forms();
+        if all.is_empty() {
+            return Ok(names);
+        }
+        let mut found = vec![false; all.len()];
+        for (forms, found) in all.iter().zip(found.iter_mut()) {
             if let Some(url) = forms.redact_text(&req.url()) {
                 set_url(req, &url).map_err(InjectError::Url)?;
-                found = true;
+                *found = true;
             }
-            found |= redact_headers(&mut req.headers, &forms);
-            let content = body.get(&req.headers, &req.body)?;
-            if !content.is_empty()
-                && let Some(new) = forms.redact(content)
-            {
-                body.set(new);
-                found = true;
-            }
-            if found && !names.contains(&forms.name) {
-                names.push(forms.name.clone());
-            }
+            *found |= redact_headers(&mut req.headers, forms);
         }
+        let content = body.get(&req.headers, &req.body)?;
+        if !content.is_empty()
+            && let Some(new) = redact_all(&all, content, &mut found)
+        {
+            body.set(new);
+        }
+        add_names(&mut names, &all, &found);
         Ok(names)
     }
 
@@ -1757,19 +2345,24 @@ impl Injector {
     ) -> (Result<Vec<String>, DecodeError>, Option<Vec<u8>>) {
         let mut names: Vec<String> = Vec::new();
         let result = (|| {
-            for forms in self.redaction_forms() {
-                let mut found = redact_headers(&mut resp.headers, &forms);
-                let content = body.get(&resp.headers, &resp.body)?;
-                if !content.is_empty()
-                    && let Some(new) = forms.redact(content)
-                {
-                    body.set(new);
-                    found = true;
-                }
-                if found && !names.contains(&forms.name) {
-                    names.push(forms.name.clone());
-                }
+            let all = self.redaction_forms();
+            if all.is_empty() {
+                return Ok(());
             }
+            let mut found = Self::redact_headers_with(&mut resp.headers, &all);
+            for (hit, reason) in found
+                .iter_mut()
+                .zip(Self::redact_reason_with(&mut resp.reason, &all))
+            {
+                *hit |= reason;
+            }
+            let content = body.get(&resp.headers, &resp.body)?;
+            if !content.is_empty()
+                && let Some(new) = redact_all(&all, content, &mut found)
+            {
+                body.set(new);
+            }
+            add_names(&mut names, &all, &found);
             Ok(())
         })();
         let decoded = body.finish_keep(&mut resp.headers, &mut resp.body);
@@ -1794,6 +2387,17 @@ impl Injector {
         forms.iter().map(|f| redact_headers(headers, f)).collect()
     }
 
+    /// Redact a response's HTTP/1 reason phrase with `forms`, as a header
+    /// value is (the upstream chooses it, and it reaches the client and
+    /// the capture file); which forms were found, by index.
+    #[must_use]
+    pub fn redact_reason_with(reason: &mut String, forms: &[Arc<SecretForms>]) -> Vec<bool> {
+        forms
+            .iter()
+            .map(|f| f.redact_text(reason).map(|new| *reason = new).is_some())
+            .collect()
+    }
+
     /// `text` with every secret, in every form, swapped for its rule's
     /// placeholder, and the names of the rules whose secrets were found.
     #[must_use]
@@ -1802,15 +2406,10 @@ impl Injector {
         if !self.has_anything(&self.snapshot()) {
             return (text.to_owned(), names);
         }
-        let mut text = text.to_owned();
-        for forms in self.redaction_forms() {
-            if let Some(new) = forms.redact_text(&text) {
-                text = new;
-                if !names.contains(&forms.name) {
-                    names.push(forms.name.clone());
-                }
-            }
-        }
+        let all = self.redaction_forms();
+        let mut found = vec![false; all.len()];
+        let text = redact_str_all(&all, text, &mut found).unwrap_or_else(|| text.to_owned());
+        add_names(&mut names, &all, &found);
         (text, names)
     }
 
@@ -1827,10 +2426,9 @@ impl Injector {
         fn walk(value: &mut Json, targets: &[Arc<SecretForms>]) {
             match value {
                 Json::Str(s) => {
-                    for forms in targets {
-                        if let Some(new) = forms.redact_text(s) {
-                            *s = new;
-                        }
+                    let mut found = vec![false; targets.len()];
+                    if let Some(new) = redact_str_all(targets, s, &mut found) {
+                        *s = new;
                     }
                 }
                 Json::Array(items) => items.iter_mut().for_each(|v| walk(v, targets)),
@@ -1934,16 +2532,11 @@ impl Injector {
     /// Redact every secret in one WebSocket message.
     #[must_use]
     pub fn redact_ws_content(&self, content: &[u8]) -> (Vec<u8>, Vec<String>) {
-        let mut content = content.to_vec();
         let mut names: Vec<String> = Vec::new();
-        for forms in self.redaction_forms() {
-            if let Some(new) = forms.redact(&content) {
-                content = new;
-                if !names.contains(&forms.name) {
-                    names.push(forms.name.clone());
-                }
-            }
-        }
+        let all = self.redaction_forms();
+        let mut found = vec![false; all.len()];
+        let content = redact_all(&all, content, &mut found).unwrap_or_else(|| content.to_vec());
+        add_names(&mut names, &all, &found);
         (content, names)
     }
 }
@@ -2092,6 +2685,7 @@ fn build_rule(
         inject_body,
         inject_headers,
         recent: Mutex::new(Vec::new()),
+        basic: Mutex::new(Vec::new()),
     })
 }
 
