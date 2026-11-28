@@ -74,10 +74,10 @@ agentcage enforces eight independent defensive rings between the agent workload 
 ### Layer 4: L7 Content Inspectors
 Every HTTP request (and every WebSocket message the cage sends) passes through a chain of inspectors, run on worker threads so a large body never stalls other connections. The built-ins inspect requests only; responses are inspected only by custom inspectors that ask for them.
 - **`domain`**: Enforces the allowlist (baseline plus runtime grants, with expiry) or the blocklist. Not applied to inbound (reverse-proxied) traffic.
-- **`secrets`**: Scans the URL, headers and body for 20 built-in credential patterns plus `extra_patterns`; flags by default.
+- **`secrets`**: Scans the method, URL, header names and values, and body for 20 built-in credential patterns plus `extra_patterns`; flags by default. The body is scanned whatever `Content-Type` it declares, in the declared charset and as plain UTF-8, so a request cannot label its body binary or UTF-16 to skip the scan.
 - **`body-size`**: Caps request bodies at `max_request_body` (10 MiB by default).
 - **`entropy`** (opt-in): Blocks (by default) high-entropy bodies, query parameters and path segments that look like encrypted or encoded exfiltration.
-- **`content-type`** (on by default): Blocks (by default) bodies that claim a text type but carry high-entropy or long base64 content.
+- **`content-type`** (on by default): Blocks (by default) bodies that claim a text type but carry high-entropy or long base64 content. The media type is matched case-insensitively, and a request with conflicting `Content-Type` headers is treated as text.
 - **Custom inspectors**: WebAssembly components loaded with no capabilities and a CPU and memory budget; see [Custom Inspectors](../how-to/custom-inspectors.md).
 
 ### Layer 5: Zero-Leak Placeholder Secrets

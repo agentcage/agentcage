@@ -4582,7 +4582,17 @@
             "body_size": 1,
             "body_entropy": 7.9
           },
-          "expect": null
+          "expect": {
+            "inspector": "content-type",
+            "action": "flag",
+            "reason": "content-type mismatch: TEXT/plain declared but body entropy is 7.90 (expected <6.5)",
+            "severity": "error",
+            "metadata": {
+              "content_type": "TEXT/plain",
+              "entropy": 7.9,
+              "ceiling": 6.5
+            }
+          }
         }
       ]
     },

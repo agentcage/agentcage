@@ -154,7 +154,8 @@ pub struct Context {
     /// on.
     pub body_bytes: Option<bytes::Bytes>,
     /// The body as text, decoded the way [`crate::text::get_text`] does, or
-    /// `None` when there is no body or it cannot be decoded.
+    /// `None` when there is no body or it cannot be decoded. The charset is
+    /// the sender's own claim: see [`Context::raw_body_text`].
     pub body_text: Option<String>,
     /// Length of `body_bytes`.
     pub body_size: usize,
@@ -170,6 +171,25 @@ pub struct Context {
     /// request or response. Custom inspectors see it as
     /// `phase: websocket`.
     pub websocket: bool,
+}
+
+impl Context {
+    /// The body's bytes read as UTF-8 (invalid sequences replaced) when
+    /// that reading differs from [`Context::body_text`], else `None`.
+    ///
+    /// `body_text` is decoded with the charset the sender declared (a
+    /// `charset=` parameter or a byte-order mark). The sender chooses that
+    /// claim and the receiving server is free to ignore it, so an
+    /// inspector that matches patterns must not let it decide what the
+    /// body says: an ASCII body declared `charset=utf-16le` decodes to CJK
+    /// code units no pattern matches. Scan this view as well; a match in
+    /// either counts.
+    #[must_use]
+    pub fn raw_body_text(&self) -> Option<std::borrow::Cow<'_, str>> {
+        let bytes = self.body_bytes.as_deref().filter(|b| !b.is_empty())?;
+        let raw = String::from_utf8_lossy(bytes);
+        (self.body_text.as_deref() != Some(&*raw)).then_some(raw)
+    }
 }
 
 /// Which way a flow runs.

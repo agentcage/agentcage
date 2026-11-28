@@ -939,3 +939,37 @@ fn the_loader_refuses_an_allowlist_it_cannot_read() {
     assert_eq!(shorthand.recipient_addresses, ["ops@example.com"]);
     assert!(shorthand.recipient_domains.is_empty());
 }
+
+/// The mail's own `Content-Type` is the sender's claim: declaring the
+/// message binary must not take its text out of the secrets scan.
+#[test]
+fn a_binary_content_type_does_not_hide_a_secret_in_a_mail() {
+    use crate::inspect::secrets::{RelaySecrets, SecretsInspector};
+
+    let secrets = RelaySecrets::new(Arc::new(
+        SecretsInspector::from_config(&Value::Null).unwrap(),
+    ));
+    // Assembled here so the source carries no credential-shaped literal.
+    let key = format!("AKIA{}", "Q".repeat(16));
+    for content_type in [
+        "application/octet-stream",
+        "image/png; name=x.png",
+        "text/plain",
+    ] {
+        let mail = format!(
+            "From: a@example.com\r\nSubject: hi\r\nContent-Type: {content_type}\r\n\r\nkey {key}\r\n"
+        );
+        let ctx = message_context(mail.as_bytes(), "smtp.example.com");
+        let verdict = secrets
+            .inspect_request(&ctx)
+            .unwrap_or_else(|| panic!("{content_type}: not detected"));
+        assert_eq!(verdict.action, Action::Block, "{content_type}");
+        assert_eq!(verdict.reason, "secret detected: aws_access_key");
+    }
+    let clean = b"Content-Type: application/octet-stream\r\n\r\n\x00\x01\xff\xfe binary\r\n";
+    assert!(
+        secrets
+            .inspect_request(&message_context(clean, "smtp.example.com"))
+            .is_none()
+    );
+}
