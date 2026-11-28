@@ -153,7 +153,7 @@ Every response the egress generates itself is JSON: `{"blocked": <bool>, "reason
 
 #### Symptom: `502` with `"blocked": false`
 - **Cause**: The request was allowed, but the upstream failed: the name did not resolve, the connection was refused, the upstream's TLS certificate did not verify, the upstream broke the HTTP protocol, or its response body was larger than the egress's per-body limit. Each one writes an `upstream_error` audit record with the error text.
-- **Also**: `"reason": "internal error: ..."` is the egress refusing a flow it could not process (for example a body whose `Content-Encoding` is corrupt), with an `internal_error` record. The egress never forwards such a flow unfiltered.
+- **Also**: `"reason": "internal error: ..."` is the egress refusing a flow it could not process (for example a body whose `Content-Encoding` is corrupt, or a compressed request body that is cut short or has bytes after the end of its stream), with an `internal_error` record. The egress never forwards such a flow unfiltered.
 - **Solution**: Read the reason. A TLS verification failure usually means a host behind a private CA (the egress trusts the Mozilla roots only) or a pinned endpoint that needs `domains.passthrough`.
 
 #### Symptom: `503` "the egress is already buffering its … budget of bodies; retry later"

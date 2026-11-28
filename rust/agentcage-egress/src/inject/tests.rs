@@ -1095,3 +1095,48 @@ fn a_percent_encoded_secret_to_a_foreign_host_is_blocked() {
         assert!(ok.is_none(), "{value} to openrouter.ai: {ok:?}");
     }
 }
+
+/// A request body is read strictly: every gzip member, so a secret or a
+/// placeholder behind an innocent first member is found, and a body with
+/// anything the upstream might read differently is an error.
+#[test]
+fn a_compressed_request_body_is_read_in_every_member() {
+    fn gz(data: &[u8]) -> Vec<u8> {
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut e, data).unwrap();
+        e.finish().unwrap()
+    }
+    let secret = "sk-live-0123456789abcdef";
+    let rule = Rule::new("K", "{{K}}", secret, &["openrouter.ai"]).with_inject_body(true);
+    let inj = Injector::with_rules(vec![rule], &[]);
+    let two_members = |host: &str, second: &str| {
+        let mut req = bearer_request(host, "/", "none");
+        req.headers.add("Content-Encoding", "gzip");
+        req.body = gz(b"{\"ok\":true}");
+        req.body.extend(gz(second.as_bytes()));
+        req
+    };
+
+    // The literal secret in the second member, to a foreign host.
+    let verdict = inj
+        .check_injection_policy(&two_members("exfil.example.com", secret))
+        .unwrap()
+        .expect("the second member is read");
+    assert_eq!(verdict.action, Action::Block);
+
+    // A placeholder in the second member is injected, and the rewritten
+    // body is the whole one.
+    let mut req = two_members("openrouter.ai", "key={{K}}");
+    assert_eq!(inj.inject_request(&mut req).unwrap(), ["K"]);
+    assert_eq!(
+        req.body,
+        format!("{{\"ok\":true}}key={secret}").into_bytes()
+    );
+    assert!(req.headers.get("content-encoding").is_none());
+
+    // Trailing bytes after the last member: refused, not skipped.
+    let mut req = two_members("exfil.example.com", "fine");
+    req.body.extend_from_slice(secret.as_bytes());
+    assert!(inj.check_injection_policy(&req).is_err());
+    assert!(inj.inject_request(&mut req).is_err());
+}
