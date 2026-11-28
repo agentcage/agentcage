@@ -1870,19 +1870,15 @@ impl AppleBackend<'_> {
             if let Some(previous) = previous {
                 let _ = std::fs::write(&allow_dest, previous);
             }
-            let detail = probe
-                .as_ref()
-                .ok()
-                .map(|output| {
-                    let stderr = output.stderr_text();
-                    let text = if stderr.trim().is_empty() {
-                        output.stdout_text()
-                    } else {
-                        stderr
-                    };
-                    text.trim().to_owned()
-                })
-                .unwrap_or_default();
+            let detail = probe.as_ref().ok().map_or_default(|output| {
+                let stderr = output.stderr_text();
+                let text = if stderr.trim().is_empty() {
+                    output.stdout_text()
+                } else {
+                    stderr
+                };
+                text.trim().to_owned()
+            });
             return Err(BackendError::Failed(format!(
                 "dnsmasq rejected the new allowlist; reverted it and left the \
                  egress serving the previous config. Details:\n{detail}"

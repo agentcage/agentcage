@@ -107,8 +107,7 @@ pub(crate) fn read_domain_config(raw: &Value) -> (String, Vec<String>, Vec<Strin
         domains
             .and_then(|d| d.get(key))
             .and_then(Value::as_sequence)
-            .map(|items| items.iter().map(scalar_str).collect())
-            .unwrap_or_default()
+            .map_or_default(|items| items.iter().map(scalar_str).collect())
     };
     let has = |key: &str| domains.is_some_and(|d| d.get(key).is_some());
     let passthrough = strings("passthrough");

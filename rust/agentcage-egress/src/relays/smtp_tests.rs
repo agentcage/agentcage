@@ -201,8 +201,7 @@ async fn serve_upstream(stream: TcpStream, up: Json, rec: Arc<Mutex<Recorder>>) 
     }
     let reject: Vec<String> = up
         .get("reject_rcpts")
-        .map(|v| arr(v).iter().map(|s| text(s).to_owned()).collect())
-        .unwrap_or_default();
+        .map_or_default(|v| arr(v).iter().map(|s| text(s).to_owned()).collect());
     let _ = w.write_all(b"220 fake.upstream ESMTP\r\n").await;
     let (mut sender, mut recipients) = (String::new(), Vec::new());
     loop {

@@ -1697,8 +1697,7 @@ fn volumes_to_import(
         .map(|path| {
             let volume = path
                 .file_stem()
-                .map(|stem| stem.to_string_lossy().into_owned())
-                .unwrap_or_default();
+                .map_or_default(|stem| stem.to_string_lossy().into_owned());
             (volume, path)
         })
         .collect();
@@ -1829,8 +1828,7 @@ fn clone_volume_collisions(
 
     let mounted_by = |name: &str| {
         std::fs::read_to_string(ctx.paths.stored_config_path(name))
-            .map(|text| host_volumes(&text))
-            .unwrap_or_default()
+            .map_or_default(|text| host_volumes(&text))
     };
     let deployed = ctx
         .paths

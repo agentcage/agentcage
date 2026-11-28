@@ -76,15 +76,12 @@ fn manifest() -> Vec<(String, String, FixedHost)> {
         .expect("cases")
         .iter()
         .map(|case| {
-            let platform: Vec<String> = case["platform"]
-                .as_array()
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(|item| item.as_str().map(str::to_owned))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let platform: Vec<String> = case["platform"].as_array().map_or_default(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_owned))
+                    .collect()
+            });
             (
                 case["case"].as_str().expect("case").to_owned(),
                 case["kind"].as_str().expect("kind").to_owned(),

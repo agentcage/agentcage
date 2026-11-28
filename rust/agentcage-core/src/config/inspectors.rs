@@ -95,8 +95,7 @@ pub fn plugin_refs(config: &Config) -> Vec<PluginRef> {
                 index,
                 name: entry
                     .get("name")
-                    .map(crate::value_fmt::coerce_to_string)
-                    .unwrap_or_default(),
+                    .map_or_default(crate::value_fmt::coerce_to_string),
                 path: path.to_owned(),
             })
         })
@@ -116,8 +115,7 @@ pub fn validate_plugins(config: &Config) -> Result<(), ConfigError> {
         };
         let name = entry
             .get("name")
-            .map(crate::value_fmt::coerce_to_string)
-            .unwrap_or_default();
+            .map_or_default(crate::value_fmt::coerce_to_string);
         let label = format!("inspectors[{index}] {}", quote_text(&name));
         let Value::String(path) = path else {
             return Err(ConfigError::value(format!(
@@ -196,8 +194,7 @@ pub fn inspector_warnings(config: &Config) -> Vec<String> {
         // a `path: ""` or `path: null` is not a custom inspector.
         let name = entry
             .get("name")
-            .map(crate::value_fmt::coerce_to_string)
-            .unwrap_or_default();
+            .map_or_default(crate::value_fmt::coerce_to_string);
         // A `path:` entry is a custom inspector: staged and mounted on
         // this backend like on the others, and refused by
         // `validate_plugins` if it cannot be.

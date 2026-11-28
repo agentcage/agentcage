@@ -93,13 +93,12 @@ fn get_str(d: &Map<String, Value>, key: &str) -> String {
 fn get_str_list(d: &Map<String, Value>, key: &str) -> Vec<String> {
     d.get(key)
         .and_then(Value::as_array)
-        .map(|items| {
+        .map_or_default(|items| {
             items
                 .iter()
                 .filter_map(|v| v.as_str().map(str::to_owned))
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 impl AuditEntry {
@@ -254,10 +253,7 @@ impl AuditFilter {
                 return false;
             }
         }
-        if self.since.is_some() && !self.after_since(entry) {
-            return false;
-        }
-        true
+        self.since.is_none() || self.after_since(entry)
     }
 
     /// True if the entry is at/after `since`.

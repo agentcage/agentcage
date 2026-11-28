@@ -90,15 +90,12 @@ fn manifest() -> Vec<Case> {
         .map(|case| Case {
             name: case["case"].as_str().expect("case").to_owned(),
             kind: case["kind"].as_str().expect("kind").to_owned(),
-            platform: case["platform"]
-                .as_array()
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(|item| item.as_str().map(str::to_owned))
-                        .collect()
-                })
-                .unwrap_or_default(),
+            platform: case["platform"].as_array().map_or_default(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_owned))
+                    .collect()
+            }),
             stage: case["stage"].as_str().map(str::to_owned),
             isolation: case["isolation"].as_str().unwrap_or_default().to_owned(),
         })

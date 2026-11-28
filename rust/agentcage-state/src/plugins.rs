@@ -105,8 +105,7 @@ impl Paths {
             .iter()
             .map(|plugin| {
                 let digest = fs::read(dir.join(plugin.file_name()))
-                    .map(|bytes| agentcage_core::fingerprint::sha256_hex(&bytes))
-                    .unwrap_or_default();
+                    .map_or_default(|bytes| agentcage_core::fingerprint::sha256_hex(&bytes));
                 (plugin.file_name().to_owned(), digest)
             })
             .collect()

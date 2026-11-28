@@ -27,7 +27,7 @@
 //!
 //! | Tag | Pattern source |
 //! | :-- | :-- |
-//! | `bool` | `yes|Yes|YES|no|No|NO|true|True|TRUE|false|False|FALSE|on|On|ON|off|Off|OFF` |
+//! | `bool` | `yes\|Yes\|YES\|no\|No\|NO\|true\|True\|TRUE\|false\|False\|FALSE\|on\|On\|ON\|off\|Off\|OFF` |
 //! | `float` | decimal-with-dot, `.5`, sexagesimal-with-dot, `±.inf`, `.nan` |
 //! | `int` | `0b…`, `0…` octal, decimal, `0x…`, sexagesimal |
 //! | `merge` | `<<` |

@@ -72,12 +72,11 @@ impl<'a> Skopeo<'a> {
         Ok(doc
             .get("Tags")
             .and_then(Value::as_array)
-            .map(|tags| {
+            .map_or_default(|tags| {
                 tags.iter()
                     .filter_map(Value::as_str)
                     .map(str::to_string)
                     .collect()
-            })
-            .unwrap_or_default())
+            }))
     }
 }

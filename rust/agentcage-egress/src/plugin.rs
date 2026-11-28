@@ -215,13 +215,11 @@ impl Loader {
     /// ignored), else [`DEFAULT_DIR`]; default limits.
     #[must_use]
     pub fn from_env() -> Self {
-        let dirs: Vec<PathBuf> = std::env::var_os(DIRS_ENV)
-            .map(|v| {
-                std::env::split_paths(&v)
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let dirs: Vec<PathBuf> = std::env::var_os(DIRS_ENV).map_or_default(|v| {
+            std::env::split_paths(&v)
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect()
+        });
         let dirs = if dirs.is_empty() {
             vec![PathBuf::from(DEFAULT_DIR)]
         } else {

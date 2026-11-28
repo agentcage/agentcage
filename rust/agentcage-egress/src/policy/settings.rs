@@ -257,8 +257,7 @@ impl Settings {
         // names nothing.
         let api_key_name = api_key
             .split_once(':')
-            .map(|(_, name)| name.to_owned())
-            .unwrap_or_default();
+            .map_or_default(|(_, name)| name.to_owned());
 
         Ok(Self {
             enable: get(cfg, "enable").is_some_and(truthy),

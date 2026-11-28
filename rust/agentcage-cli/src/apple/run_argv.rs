@@ -475,14 +475,14 @@ pub fn cage_argv(
     // into `cpus` / `memory`; `mem_mb` is the pre-0.20.6 metadata
     // fallback and is still read because a cage last deployed by that
     // version has it and nothing else.
-    let cpus = meta.get("cpus").map(scalar_text).unwrap_or_default();
+    let cpus = meta.get("cpus").map_or_default(scalar_text);
     if !cpus.is_empty() && cpus != "0" {
         argv.push("--cpus".to_owned());
         argv.push(normalize_cpus(&cpus));
     }
-    let memory = meta.get("memory").map(scalar_text).unwrap_or_default();
+    let memory = meta.get("memory").map_or_default(scalar_text);
     if memory.is_empty() {
-        let legacy = meta.get("mem_mb").map(scalar_text).unwrap_or_default();
+        let legacy = meta.get("mem_mb").map_or_default(scalar_text);
         if !legacy.is_empty() && legacy != "0" {
             argv.push("--memory".to_owned());
             argv.push(format!("{legacy}M"));

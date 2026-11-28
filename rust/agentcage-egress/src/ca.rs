@@ -401,8 +401,7 @@ fn write_atomic(path: &Path, data: &[u8], mode: u32) -> Result<(), CaError> {
     let io = |e| CaError::Io(path.to_path_buf(), e);
     let name = path
         .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .map_or_default(|n| n.to_string_lossy().into_owned());
     let tmp = path.with_file_name(format!(".{name}.tmp.{}", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
     let mut options = std::fs::OpenOptions::new();

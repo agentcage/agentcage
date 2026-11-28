@@ -49,8 +49,7 @@ fn exec_inner(ctx: &Ctx, matches: &ArgMatches) -> Result<ExitCode, ExitCode> {
     let as_root = matches.get_flag("as_root");
     let command: Vec<String> = matches
         .get_many::<String>("command")
-        .map(|values| values.cloned().collect())
-        .unwrap_or_default();
+        .map_or_default(|values| values.cloned().collect());
 
     let config = resolve(ctx, &name)?;
     if let Some(refusal) = unsupported_backend(&config.isolation, "exec") {

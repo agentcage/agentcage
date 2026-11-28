@@ -208,8 +208,7 @@ fn run(ctx: &Ctx, matches: &ArgMatches) -> Result<(), ExitCode> {
         .unwrap_or_default();
     let inject_to: Vec<String> = matches
         .get_many::<String>("inject_to")
-        .map(|values| values.cloned().collect())
-        .unwrap_or_default();
+        .map_or_default(|values| values.cloned().collect());
     // `--placeholder` and `--inject-to` are only meaningful on a rule
     // that is about to be written, so either one implies `--declare`.
     let declare =

@@ -114,14 +114,11 @@ fn classify_changes(before: &Value, after: &Value) -> Classified {
         rebuild: BTreeSet::new(),
     };
     let keys = |value: &Value| -> BTreeSet<String> {
-        value
-            .as_mapping()
-            .map(|map| {
-                map.keys()
-                    .filter_map(|k| k.as_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default()
+        value.as_mapping().map_or_default(|map| {
+            map.keys()
+                .filter_map(|k| k.as_str().map(str::to_owned))
+                .collect()
+        })
     };
     let mut all = keys(before);
     all.extend(keys(after));

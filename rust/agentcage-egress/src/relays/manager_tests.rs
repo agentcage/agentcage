@@ -34,8 +34,7 @@ async fn upstream() -> (u16, tokio::task::JoinHandle<()>) {
                     let parts: Vec<&[u8]> = l.splitn(3, |&b| b == b' ').collect();
                     let cmd = parts
                         .get(1)
-                        .map(|c| c.trim_ascii_end().to_ascii_uppercase())
-                        .unwrap_or_default();
+                        .map_or_default(|c| c.trim_ascii_end().to_ascii_uppercase());
                     let _ = w
                         .write_all(&[parts[0], b" OK ", &cmd, b" completed\r\n"].concat())
                         .await;

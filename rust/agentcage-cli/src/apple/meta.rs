@@ -55,13 +55,12 @@ impl Meta {
         self.0
             .get(key)
             .and_then(Value::as_array)
-            .map(|items| {
+            .map_or_default(|items| {
                 items
                     .iter()
                     .filter_map(|item| item.as_str().map(str::to_owned))
                     .collect()
             })
-            .unwrap_or_default()
     }
 
     /// `[int(p) for p in (meta.get(key) or [])]`.
@@ -76,7 +75,7 @@ impl Meta {
         self.0
             .get(key)
             .and_then(Value::as_array)
-            .map(|items| {
+            .map_or_default(|items| {
                 items
                     .iter()
                     .filter_map(|item| match item {
@@ -88,7 +87,6 @@ impl Meta {
                     })
                     .collect()
             })
-            .unwrap_or_default()
     }
 
     /// Whether a key is set: absent, null, `false`, `0`, `""` and `[]`
@@ -115,13 +113,12 @@ impl Meta {
         self.0
             .get(key)
             .and_then(Value::as_object)
-            .map(|object| {
+            .map_or_default(|object| {
                 object
                     .iter()
                     .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_owned())))
                     .collect()
             })
-            .unwrap_or_default()
     }
 
     /// The `env:NAME` / `systemd-creds:NAME` tail of a key source.
@@ -133,8 +130,7 @@ impl Meta {
         let source = self.string(key);
         source
             .split_once(':')
-            .map(|(_, name)| name.to_owned())
-            .unwrap_or_default()
+            .map_or_default(|(_, name)| name.to_owned())
     }
 }
 

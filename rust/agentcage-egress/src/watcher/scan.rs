@@ -468,11 +468,7 @@ impl Watcher {
                 .unzip(),
             _ => (Vec::new(), Vec::new()),
         };
-        let baseline = refs
-            .domains
-            .as_ref()
-            .map(|d| d.baseline_list())
-            .unwrap_or_default();
+        let baseline = refs.domains.as_ref().map_or_default(|d| d.baseline_list());
         let digest = build_digest(
             &DigestInput {
                 audit_entries: &entries,

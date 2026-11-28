@@ -290,7 +290,7 @@ async fn serve_upstream(stream: TcpStream, up: Json, rec: Arc<Mutex<Recorder>>) 
         s.strip_suffix(b"\"").unwrap_or(s).to_vec()
     };
     let user = strip(sp[0]);
-    let pwd = sp.get(1).map(|p| strip(p)).unwrap_or_default();
+    let pwd = sp.get(1).map_or_default(|p| strip(p));
     if boolean(up.get("fail_login")) || user != USER.as_bytes() || pwd != PASS.as_bytes() {
         let reply = if boolean(up.get("echo_login")) {
             [
@@ -313,8 +313,7 @@ async fn serve_upstream(stream: TcpStream, up: Json, rec: Arc<Mutex<Recorder>>) 
     let literals = boolean(up.get("literals"));
     let refuse: Vec<Vec<u8>> = up
         .get("refuse_literal")
-        .map(|v| arr(v).iter().map(|s| text(s).as_bytes().to_vec()).collect())
-        .unwrap_or_default();
+        .map_or_default(|v| arr(v).iter().map(|s| text(s).as_bytes().to_vec()).collect());
     loop {
         let mut refused = false;
         let mut cmd = Vec::new();
@@ -359,8 +358,7 @@ async fn serve_upstream(stream: TcpStream, up: Json, rec: Arc<Mutex<Recorder>>) 
         let tag = parts[0].to_vec();
         let name = parts
             .get(1)
-            .map(|c| trim_crlf_end(c).to_ascii_uppercase())
-            .unwrap_or_default();
+            .map_or_default(|c| trim_crlf_end(c).to_ascii_uppercase());
         if literals && name == b"IDLE" {
             let _ = w.write_all(b"+ idling\r\n").await;
             let done = line(&mut r).await;
