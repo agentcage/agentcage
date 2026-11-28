@@ -726,10 +726,10 @@ impl Default for LlmAgentConfig {
 ///
 /// The caged agent can request a new egress domain; the decider (a
 /// senior cybersecurity expert) adjudicates it. On grant, the domain
-/// takes effect immediately in-egress (L7 inspector + dnsmasq zone),
-/// and the reconcile (`cage grants sync` / `domain list`) later
-/// promotes it into the static baseline via the literal `domain add`
-/// chain, so it's permanent. It guards the FRONT DOOR: before a grant.
+/// takes effect immediately in-egress (L7 inspector + dnsmasq zone)
+/// and stays a runtime grant in the overlay. Nothing promotes it into
+/// the static baseline except the operator's own
+/// `cage grants <name> promote`. It guards the FRONT DOOR: before a grant.
 /// Was `domains.auto` through 0.39.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DeciderAgentConfig {

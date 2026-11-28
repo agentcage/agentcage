@@ -115,25 +115,56 @@ directly via the egress `dnsmasq` and see real `A` records.
 
 ## What happens on the host
 
-The host keeps exactly one job: writing the durable `domains.allow` baseline in
-the operator's `cage.yaml`, which lives behind a **read-only** Lima/bind mount
-and must stay authoritative across a guest compromise. That job has no deadline
-anymore, so it needs no daemon:
+The host owns the durable `domains.allow` baseline in the operator's
+`cage.yaml`, which lives behind a **read-only** Lima/bind mount and must stay
+authoritative across a guest compromise. Nothing a grant needs is left on the
+host, so the host does **not** copy grants into that baseline:
 
-- `agentcage cage grants <name> sync` applies the overlay explicitly.
-- The same reconcile runs implicitly from `agentcage domain list`, which is
-  where the lag would otherwise be visible — so what the operator reads is
-  always the truth, and they never have to know `sync` exists. It is a no-op
-  when nothing is pending.
+- `agentcage cage grants <name> sync` prunes: it removes baseline entries whose
+  `domains.expires` TTL has passed, and drops expired grants from the overlay.
+- The same reconcile runs implicitly from `agentcage domain list`, so the list
+  does not show a baseline entry that has already expired. It is a no-op when
+  nothing has expired.
+- `agentcage cage grants <name> promote <domain>` is the only path from the
+  overlay into `cage.yaml`. It is an operator decision about one named domain.
 
-Deliberately NOT hooked into `cage status`: reconciling writes `cage.yaml` and
+Deliberately NOT hooked into `cage status`: pruning writes `cage.yaml` and
 drives the live-reload chain, and a read-only status command should not have
 that side effect.
 
-Enforcement durability does not depend on this. The overlay (`grants.yaml`) is
-the egress's own persistence: it reloads it at startup and re-publishes the DNS
-list, so a granted domain survives an egress restart whether or not the host
-has reconciled yet.
+### Why the reconcile does not promote
+
+Until this changed, the reconcile appended every overlay entry to
+`domains.allow` and removed it from the overlay. That was a leftover from the
+watcher design above, where the host write was what made the name resolve.
+With DNS applied in the egress it had one remaining effect, and it was the
+wrong one: a decision of the in-egress LLM decider became the operator's
+baseline the next time anyone ran `domain list`. A baseline entry is treated
+as vetted by the operator, so the promoted name
+
+- lost the private-peer (DNS-rebinding) guard, which only covers hosts that are
+  reachable *only* through a runtime grant — whoever controls the name's DNS
+  could repoint it at `169.254.169.254` or an RFC 1918 address afterwards;
+- could no longer be revoked by the traffic watcher or given back through
+  `POST /v1/allowlist/removals`;
+- stopped counting against `max_grants` (32), so the cap reset every time the
+  overlay was emptied;
+- became permanent, in a file that outlives the cage.
+
+A runtime grant now stays a runtime grant until it expires, is revoked, or the
+operator promotes it.
+
+### What survives what
+
+The overlay (`grants.yaml`) is the egress's own persistence: it reloads it at
+startup and re-publishes the DNS list.
+
+| Event | Un-promoted runtime grant |
+| :-- | :-- |
+| Egress or cage restart, host reboot | Kept. The egress reloads the overlay. |
+| `agentcage cage update` (rebuild in place) | Kept. The overlay is in the cage's data directory (`~/.local/share/agentcage/<name>/grants/`; inside the guest on the vm backend), which an update does not touch. |
+| `agentcage cage destroy` | Left on disk with the rest of the data directory, but not used again: creating a cage with the same name removes the leftover overlay. On the vm backend it is deleted with the guest. |
+| Recreating the cage (`destroy` then `create`) | Gone. Promote what should outlive the cage, or add it to `cage.yaml`. |
 
 ## Trade-offs
 
@@ -145,8 +176,12 @@ cosmetic — DNS resolution is not egress. This is already the behavior between
 watcher ticks today; it just widens from ≤1 s to "until the operator runs a
 command".
 
-**`domain list` may lag `cage.yaml`.** It reconciles first, so what the operator
-sees is correct; the file on disk is what converges lazily.
+**Runtime grants are not in `cage.yaml`.** `domain list` reads the overlay and
+shows them marked `[runtime grant]`, apart from the baseline, so the operator
+sees what the cage can reach; the file on disk holds only what the operator
+wrote or promoted. A cage whose decider issues permanent grants can therefore
+reach `max_grants` (32) and get `409` until the operator promotes or revokes
+some. That is the cap working as intended.
 
 **The cage can trigger supervisor work.** A grant causes a re-render. This is
 bounded by the policy API's existing per-cage rate limit (1 rps, burst 5) and
@@ -157,7 +192,8 @@ by `max_grants` (32), so the amplification ceiling is a few file writes.
 - The per-cage `<name>-grants.service` systemd user unit.
 - The `io.agentcage.<name>.grants.plist` launchd agent.
 - Every backend's install, enable, stop and uninstall step for them.
-- The host's `grants watch` polling loop (`--once` survives as `grants sync`).
+- The host's `grants watch` polling loop (`--once` survives as `grants sync`,
+  which now only prunes).
 
 Net: one fewer long-lived process per cage, no per-OS service supervision in
 the feature's correctness path, and no `PATH`/`limactl`/GUI-domain class of bug.

@@ -139,15 +139,17 @@ On your host machine, the operator can review and manage these dynamic grants:
 # List all active runtime grants:
 agentcage cage grants my-agent list
 
-# Promote a temporary grant permanently into cage.yaml:
+# Move a runtime grant into cage.yaml, making it a permanent baseline entry:
 agentcage cage grants my-agent promote crates.io
 
 # Revoke a runtime grant immediately:
 agentcage cage grants my-agent revoke crates.io
 
-# Clean up expired grants:
+# Clean up expired grants and expired allowlist entries:
 agentcage cage grants my-agent sync
 ```
+
+A runtime grant is never written to `cage.yaml` on its own. It keeps working across restarts and `agentcage cage update`, shows up in `agentcage domain list` marked `[runtime grant]`, and is gone if the cage is destroyed and recreated. Promote the ones you want to keep; until you do, a grant stays revocable and counts against the cage's limit of 32 runtime grants.
 
 ---
 

@@ -134,7 +134,7 @@ The egress is built so that a failure narrows egress rather than widening it:
 | **Agent Workload** | **Untrusted** | Assumed to be under active adversarial manipulation or prompt injection. |
 | **Egress Gateway** | **Trusted (Hardened)** | Runs minimal, unprivileged proxy and DNS daemons; owns the network boundary. |
 | **Host CLI & State**| **Trusted** | Operator-controlled; holds encrypted secrets and controls quadlet generation. |
-| **Policy Decider** | **Semi-Trusted** | Autonomous LLM gatekeeper; can only grant temporary access, subject to rate limits. |
+| **Policy Decider** | **Semi-Trusted** | Autonomous LLM gatekeeper; can only issue runtime grants, which are capped (32), rate limited, revocable, and never written to `cage.yaml`. Only the operator can promote one into the baseline. |
 | **Traffic Watcher**| **Constrained** | Narrowing-only: can revoke dynamic grants, but cannot add new grants or alter baseline config. |
 
 ---

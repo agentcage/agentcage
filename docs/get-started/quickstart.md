@@ -218,7 +218,7 @@ curl -s -X POST https://agentcage.local/v1/allowlist/requests \
 ### C. Autonomous Decider Evaluation
 If the operator enabled the **Decider Agent** in `cage.yaml`:
 1. The request is evaluated by an in-egress LLM acting as a cybersecurity reviewer.
-2. If approved, the domain is promoted into the active runtime filter within approximately 1 second.
+2. If approved, the domain is added to the active runtime filter within approximately 1 second.
 3. `crates.io` is now immediately reachable.
 
 On your host machine, the operator can inspect or revoke dynamic grants at any time:
@@ -227,7 +227,7 @@ On your host machine, the operator can inspect or revoke dynamic grants at any t
 # View active dynamic grants:
 agentcage cage grants my-agent list
 
-# Promote a grant permanently into cage.yaml:
+# Promote a grant permanently into cage.yaml (grants are never promoted automatically):
 agentcage cage grants my-agent promote crates.io
 
 # Revoke a grant immediately:

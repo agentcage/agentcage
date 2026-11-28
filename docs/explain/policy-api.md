@@ -179,7 +179,8 @@ When the decider grants a domain:
 1. **In memory**: the domain inspector allows it immediately.
 2. **Overlay**: the egress persists the grant to `grants.yaml` in the cage's grants directory (`~/.local/share/agentcage/<name>/grants/` on the host), a YAML list of `{domain, granted_at, expires_at, reason, source}` written with a temp file and a rename. The egress reloads it at start-up, so a grant survives an egress restart.
 3. **DNS**: the egress writes the list of granted names for the supervisor, which re-renders dnsmasq's servers file and sends it `SIGHUP`. The name resolves within about a second. See [Egress-local DNS apply](egress-local-dns-apply.md).
-4. **Lifetime**: the decider chooses 600 seconds (one action), 3600 (one session) or 0 (permanent, the default). Every 30 seconds the egress drops expired grants, persists the overlay, re-publishes DNS and writes a `policy_grant_expired` record. An expired grant is blocked by the domain inspector at once, even before the sweep.
+4. **Lifetime**: the decider chooses 600 seconds (one action), 3600 (one session) or 0 (no expiry, the default). Every 30 seconds the egress drops expired grants, persists the overlay, re-publishes DNS and writes a `policy_grant_expired` record. An expired grant is blocked by the domain inspector at once, even before the sweep.
+5. **It stays a runtime grant.** Nothing copies a grant into `cage.yaml`. A grant with no expiry lasts as long as the overlay does: across egress restarts and `agentcage cage update`, but not across destroying and recreating the cage. While it is a runtime grant it counts against the 32-grant cap, the peer guard applies to it, and the agent, the traffic watcher and the operator can each take it away. Only `agentcage cage grants <name> promote <domain>`, run by the operator, makes it part of the baseline, and from then on it is an ordinary `domains.allow` entry with none of those properties.
 
 On a grant, the domain is still subject to everything else: SNI/Host matching, the inspectors, secret injection rules, the rate limit, and the peer guard, which refuses a grant-only host that resolves to a private address.
 
@@ -193,15 +194,19 @@ Every request, decision and removal is audited (`policy_request`, `policy_intros
 # Baseline and live runtime grants:
 agentcage cage grants <name> list
 
-# Make a runtime grant permanent in cage.yaml:
+# Move a runtime grant into cage.yaml (the only way one gets there):
 agentcage cage grants <name> promote crates.io
 
 # Remove a runtime grant now:
 agentcage cage grants <name> revoke crates.io
 
-# Apply the overlay to cage.yaml explicitly (domain list does this too):
+# Prune expired baseline entries and expired grants (domain list does this too):
 agentcage cage grants <name> sync
 ```
+
+`agentcage domain list <name>` shows runtime grants after the baseline, marked `[runtime grant]`; with `--json` they are in `runtime_grants`, never in `domains`.
+
+Promotion is a deliberate step because it changes what the entry is. A promoted domain is the operator's: the peer guard no longer checks where it resolves, the watcher and the removals endpoint can no longer retract it, and it survives the cage. Releases before this one promoted every grant automatically the next time `domain list` or `grants sync` ran. Entries promoted that way are still in `domains.allow`; the `policy_grant_applied` records in `~/.local/share/agentcage/<name>/policy-audit.jsonl` name them, and `agentcage domain rm <name> <domain>` removes one.
 
 The [traffic watcher](traffic-watcher.md) can also revoke runtime grants after the fact, when it finds them abused.
 
