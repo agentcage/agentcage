@@ -1849,6 +1849,8 @@ impl<'a> VmBackend<'a> {
             true,
         )?;
 
+        self.retire_dns_enabled_network(&instance, name);
+
         let infra = Self::infra_services(name);
         let phase = crate::timing::Phase::start("systemd.start", Some(name));
         for service in &infra {
@@ -1891,6 +1893,63 @@ impl<'a> VmBackend<'a> {
         let outcome = Self::start_cage_service(&instance, &cage);
         drop(phase);
         outcome
+    }
+
+    /// The guest script that removes a cage network which still has
+    /// Podman's DNS, so that starting its unit recreates it without.
+    ///
+    /// The network unit runs `podman network create --ignore`, which
+    /// leaves an existing network as it is, and the guest's networks
+    /// survive a reboot: a cage created before the unit said
+    /// `DisableDNS=true` would keep aardvark-dns on its bridge for ever.
+    /// The egress starts with the guest (`WantedBy=default.target`) and
+    /// podman will not remove a network in use, so both containers are
+    /// stopped first; the deploy that follows starts them again. Stopping
+    /// the network unit is what makes the `systemctl start` that follows
+    /// run it again rather than find it already active.
+    ///
+    /// Prints `recreated` when it removed the network, nothing when the
+    /// network was already without DNS (or absent), and exits non-zero
+    /// when the removal failed.
+    #[must_use]
+    pub fn retire_dns_network_script(name: &str) -> String {
+        let network = shlex_quote(&format!("{name}-net"));
+        let cage = shlex_quote(&format!("{name}-cage.service"));
+        let egress = shlex_quote(&format!("{name}-egress.service"));
+        let unit = shlex_quote(&format!("{name}-net-network.service"));
+        format!(
+            "[ \"$(podman network inspect {network} --format '{{{{.DNSEnabled}}}}' \
+             2>/dev/null)\" = true ] || exit 0; \
+             systemctl --user stop {cage} {egress} 2>/dev/null; \
+             podman network rm {network} >/dev/null 2>&1 || exit 1; \
+             systemctl --user stop {unit} 2>/dev/null; \
+             echo recreated"
+        )
+    }
+
+    /// Run [`Self::retire_dns_network_script`] in the guest, when the
+    /// network unit about to be started turns Podman's DNS off.
+    ///
+    /// Best-effort: a failure is a warning and the deploy goes on with
+    /// the network it has.
+    fn retire_dns_enabled_network(&self, instance: &LimaInstance<'_>, name: &str) {
+        let unit = self.host_quadlet_dir().join(format!("{name}-net.network"));
+        let disables_dns = fs::read_to_string(unit)
+            .is_ok_and(|body| body.lines().any(|line| line.trim() == "DisableDNS=true"));
+        if !disables_dns {
+            return;
+        }
+        match instance.exec(&bash_c(&Self::retire_dns_network_script(name)), false) {
+            Ok(out) if out.success() => {
+                if out.stdout_text().trim() == "recreated" {
+                    println!("Recreating network {name}-net without Podman DNS");
+                }
+            }
+            _ => eprintln!(
+                "warning: network {name}-net still has Podman DNS enabled and could not be \
+                 removed; run 'agentcage cage update {name}' again"
+            ),
+        }
     }
 
     /// The last step of [`Self::deploy_cage`]: start the cage, and

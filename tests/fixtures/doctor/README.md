@@ -96,6 +96,16 @@ none can raise, so there is nothing for a port of `_safe_check` to catch. Those
 two carry `"ported": false` and a reason; `golden_doctor.rs` pins the unported
 set by name, so a third case cannot be excused by flipping the flag.
 
+## The check with no recorded case
+
+`aardvark-dns` was added after the recording. It asks podman for its
+aardvark-dns version (`podman-aardvark` in `command_keys`) and prints a warning
+only for one older than 1.11.0; otherwise it prints nothing. No recorded
+environment declares that probe, so it fails in every one of them and the
+recorded bytes are unchanged. `golden_doctor.rs` covers the warning by adding
+the probe to the healthy Linux environment
+(`an_old_aardvark_dns_adds_one_network_warning`).
+
 ## Python behaviour recorded here that is arguably wrong
 
 Recorded and reproduced rather than fixed, per docs/history/rust-port-plan.md §2.9 — a port

@@ -422,6 +422,35 @@ fn container_exec_returns_the_code_and_stdout() {
     );
 }
 
+/// `true` and `false` are answers; a missing network (non-zero exit) and
+/// anything else podman prints are "it did not say".
+#[test]
+fn network_dns_enabled_reads_the_inspect_field() {
+    let fake = FakeRunner::new();
+    fake.push_all([
+        Reply::ok("true\n"),
+        Reply::ok("false\n"),
+        Reply::status(125),
+        Reply::ok("<no value>\n"),
+    ]);
+    let p = podman(&fake);
+    assert_eq!(p.network_dns_enabled("acme-net").unwrap(), Some(true));
+    assert_eq!(p.network_dns_enabled("acme-net").unwrap(), Some(false));
+    assert_eq!(p.network_dns_enabled("acme-net").unwrap(), None);
+    assert_eq!(p.network_dns_enabled("acme-net").unwrap(), None);
+    fake.assert_call(
+        0,
+        &[
+            "podman",
+            "network",
+            "inspect",
+            "--format",
+            "{{.DNSEnabled}}",
+            "acme-net",
+        ],
+    );
+}
+
 // ---------------------------------------------------------------------
 // network_remove / volume_*  --  TestNetworkRemove, TestVolumeRemove,
 // TestVolumeExists

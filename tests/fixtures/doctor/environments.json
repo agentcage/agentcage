@@ -13,6 +13,12 @@
       "loginctl",
       "show-user"
     ],
+    "podman-aardvark": [
+      "podman",
+      "info",
+      "--format",
+      "{{.Host.NetworkBackendInfo.DNS.Version}}"
+    ],
     "podman-networks": [
       "podman",
       "network",

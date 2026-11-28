@@ -54,13 +54,14 @@ agentcage enforces eight independent defensive rings between the agent workload 
 ---
 
 ### Layer 1: Network Confinement
-- **Internal Network**: Workload containers attach to an unrouted Podman network (`Internal=true`).
+- **Internal Network**: Workload containers attach to an unrouted Podman network (`Internal=true`), created with `DisableDNS=true` so that Podman serves no DNS on the bridge.
 - **Default-Drop Forwarding**: The egress container enforces `iptables -P FORWARD DROP` and `ip6tables -P FORWARD DROP`, and does not start if either fails. On `apple-container` the cage microVM also drops all of its own IPv6 traffic except loopback.
 - **Protocol Drops**: Raw UDP, ICMP, and unapproved TCP ports are dropped at the packet filter level. Ports in `ports.tcp.allow` (default: 80, 443) are redirected to the egress proxy, except those also in `ports.tcp.passthrough`, which are forwarded uninspected.
 - **Forward-proxy ports**: The forward proxy (`HTTPS_PROXY`) only connects to the same inspected ports. A `CONNECT host:22` is refused with a `403`, so the proxy cannot be used to reach a port the packet filter drops.
 
 ### Layer 2: DNS Filtering & Sinkholing
 - **Strict Allowlist**: `dnsmasq` answers queries only for domains matching `domains.allow` or active runtime grants.
+- **One Resolver**: The egress's `dnsmasq` is the only resolver the workload can reach. On the `container` and `vm` backends the cage network has Podman's own DNS (aardvark-dns) turned off, because before aardvark-dns 1.11.0 a resolver on the bridge gateway would forward any name to the host's resolvers.
 - **RFC 5737 Sinkhole**: Unauthorized domains resolve to `198.51.100.1` (TEST-NET-2). This guarantees that HTTP clients connect to the local proxy and receive clear `403 Forbidden` policy responses rather than ambiguous connection timeouts.
 - **SSRF & Wildcard Prevention**: An IP literal never matches a domain allowlist, and names that encode a private address for a wildcard DNS service (e.g. `169-254-169-254.nip.io`) can never be granted at runtime.
 

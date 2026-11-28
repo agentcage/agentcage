@@ -1,4 +1,5 @@
 [Network]
 NetworkName=lifecycle-service-net
 Internal=true
+DisableDNS=true
 Subnet=10.89.110.0/24

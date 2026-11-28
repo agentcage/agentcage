@@ -2,7 +2,7 @@
 //!
 //! # What this is
 //!
-//! Fourteen questions of the form "is this installed, and does it work",
+//! Fifteen questions of the form "is this installed, and does it work",
 //! grouped into four sections, each answered with a mark, a message and
 //! an optional hint. It is the first thing an operator runs when a cage
 //! will not start, so its value is entirely in whether it says the right
@@ -836,6 +836,58 @@ pub fn check_subnet_conflicts(runner: &dyn CommandRunner) -> CheckResult {
     )
 }
 
+/// The first aardvark-dns that refuses to forward a query from an
+/// `Internal=true` network to the host's resolvers.
+const AARDVARK_FIXED: (u32, u32) = (1, 11);
+
+/// The version in an `aardvark-dns 1.4.0`-shaped line, as printed, and
+/// its `(major, minor)`.
+fn aardvark_version(text: &str) -> Option<(&str, (u32, u32))> {
+    text.split_whitespace().find_map(|token| {
+        let mut parts = token.split('.');
+        let major = parts.next()?.parse().ok()?;
+        let minor = parts.next()?.parse().ok()?;
+        Some((token, (major, minor)))
+    })
+}
+
+/// `check_aardvark_dns` — a warning when podman's DNS server predates
+/// 1.11.0, and no result at all otherwise.
+///
+/// A cage network is created with Podman's DNS off, so a cage deployed
+/// by this release does not depend on the answer. It matters for a cage
+/// created by an older release and not yet updated: its bridge gateway
+/// still runs aardvark-dns, and before 1.11.0 that resolver forwards a
+/// workload's query for any external name to the host's resolvers, past
+/// the cage's allowlist.
+///
+/// Silent unless podman names an old version: a podman too old to
+/// report one, a CNI network stack with no aardvark-dns, a failed probe
+/// and a fixed version are all "nothing to say".
+#[must_use]
+pub fn check_aardvark_dns(runner: &dyn CommandRunner) -> Option<CheckResult> {
+    let cmd = Command::new("podman")
+        .args([
+            "info",
+            "--format",
+            "{{.Host.NetworkBackendInfo.DNS.Version}}",
+        ])
+        .captured()
+        .timeout(PODMAN_TIMEOUT);
+    let stdout = probe(runner, &cmd)?;
+    let (version, release) = aardvark_version(&stdout)?;
+    if release >= AARDVARK_FIXED {
+        return None;
+    }
+    Some(CheckResult::new(
+        Level::Warn,
+        format!("aardvark-dns {version} forwards DNS from internal networks (fixed in 1.11.0)"),
+        "cages deployed by this release turn Podman DNS off on their network; run \
+         'agentcage cage update <name>' for each cage created by an older release, \
+         or upgrade aardvark-dns",
+    ))
+}
+
 /// `check_port` — and, when it is taken, who has it.
 #[must_use]
 pub fn check_port(runner: &dyn CommandRunner, host: &dyn DoctorHost, port: u16) -> CheckResult {
@@ -906,7 +958,8 @@ pub fn run(runner: &dyn CommandRunner, host: &dyn DoctorHost) -> Report {
         .push(check_podman(runner, distro, is_macos).identified("podman"));
     // Gated on the previous result, which on macOS is a `pass` even when
     // podman is absent — hence the second condition, not just the first.
-    if prereqs.results[0].level == Level::Pass && !is_macos {
+    let host_podman = prereqs.results[0].level == Level::Pass && !is_macos;
+    if host_podman {
         prereqs
             .results
             .push(check_podman_rootless(runner).identified("podman-rootless"));
@@ -953,6 +1006,11 @@ pub fn run(runner: &dyn CommandRunner, host: &dyn DoctorHost) -> Report {
             check_subnet_conflicts(runner).identified("subnet-conflicts"),
         ],
     };
+    // Host podman only: on macOS the cages' podman is inside a Lima
+    // guest, which the doctor does not enter.
+    if host_podman && let Some(result) = check_aardvark_dns(runner) {
+        network.results.push(result.identified("aardvark-dns"));
+    }
     for port in COMMON_PORTS {
         network
             .results
@@ -1092,6 +1150,47 @@ mod tests {
         assert_eq!(first_pid("users:((\"node\",pid=4242,fd=23))"), Some("4242"));
         assert_eq!(first_pid("no process here"), None);
         assert_eq!(first_pid("pid=,pid=7"), Some("7"));
+    }
+
+    /// Before 1.11.0 is a warning that names the version; 1.11.0 and
+    /// later, no aardvark at all (CNI prints an empty line), a podman
+    /// whose `info` has no such field and a missing podman say nothing.
+    #[test]
+    fn only_an_old_aardvark_dns_is_reported() {
+        use super::check_aardvark_dns;
+        use agentcage_exec::Reply;
+
+        let answer = |reply: Reply| {
+            let fake = FakeRunner::new();
+            fake.push(reply);
+            check_aardvark_dns(&fake)
+        };
+
+        for old in ["aardvark-dns 1.4.0\n", "aardvark-dns 1.10.1\n", "0.9.2\n"] {
+            let result = answer(Reply::ok(old)).expect("an old version warns");
+            assert_eq!(result.level, Level::Warn);
+            assert!(result.message.contains("fixed in 1.11.0"), "{result:?}");
+            assert!(result.hint.contains("cage update"), "{result:?}");
+        }
+        assert!(
+            answer(Reply::ok("aardvark-dns 1.4.0\n"))
+                .expect("warns")
+                .message
+                .starts_with("aardvark-dns 1.4.0 ")
+        );
+
+        for quiet in [
+            Reply::ok("aardvark-dns 1.11.0\n"),
+            Reply::ok("aardvark-dns 1.14.0\n"),
+            Reply::ok("aardvark-dns 2.0.0\n"),
+            Reply::ok("\n"),
+            Reply::ok("<no value>\n"),
+            Reply::status(125),
+            Reply::NotFound,
+            Reply::TimedOut,
+        ] {
+            assert!(answer(quiet).is_none());
+        }
     }
 
     #[test]
