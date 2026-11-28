@@ -56,6 +56,13 @@ const PODMAN_INFO: &str = r#"{"host": {"security": {"rootless": true}}}"#;
 
 /// Stub the calls a deploy makes, in the order it makes them.
 fn stub_deploy(fake: &FakeRunner) {
+    // A first deploy: the cage's network does not exist yet.
+    stub_deploy_with_network(fake, &[Reply::failed(125, "network not found")]);
+}
+
+/// [`stub_deploy`], with `network` answering what `start` asks podman
+/// about the cage's existing network.
+fn stub_deploy_with_network(fake: &FakeRunner, network: &[Reply]) {
     fake.assume_installed();
     // `build_artifacts`: one `podman build` of the egress image.
     fake.push(Reply::success());
@@ -64,13 +71,139 @@ fn stub_deploy(fake: &FakeRunner) {
     fake.push(Reply::ok(""));
     // `install_units`: `systemctl --user daemon-reload`.
     fake.push(Reply::success());
-    // `start`: three restarts and one start.
+    // `start`: is Podman's DNS on for the existing network (and, if so,
+    // its removal)...
+    fake.push_all(network.iter().cloned());
+    // ...then three restarts and one start.
     fake.push_all([
         Reply::success(),
         Reply::success(),
         Reply::success(),
         Reply::success(),
     ]);
+}
+
+const NETWORK_INSPECT: [&str; 6] = [
+    "podman",
+    "network",
+    "inspect",
+    "--format",
+    "{{.DNSEnabled}}",
+    "acme-net",
+];
+
+/// The network unit is `podman network create --ignore`, which leaves an
+/// existing network alone. A cage created before the unit said
+/// `DisableDNS=true` therefore keeps aardvark-dns on its bridge unless
+/// the deploy removes the network first, so that the restart of the
+/// network unit recreates it.
+#[test]
+fn a_network_with_podman_dns_is_removed_before_its_unit_restarts() {
+    let dir = TestDir::new("deploy-retire-dns");
+    let paths = Paths::under(dir.path());
+    let fake = FakeRunner::new();
+    stub_deploy_with_network(&fake, &[Reply::ok("true\n"), Reply::success()]);
+
+    deploy(&paths, &fake, &config("acme"), Some(77));
+
+    let unit = std::fs::read_to_string(paths.quadlet_dir().join("acme-net.network"))
+        .expect("the network unit was installed");
+    assert!(unit.contains("\nDisableDNS=true\n"), "{unit}");
+    // The recreated network keeps its subnet: the unit carries it.
+    assert!(unit.contains("10.89.77.0/24"), "{unit}");
+
+    let calls = fake.argv_sequence();
+    let position = |want: &[&str]| {
+        calls
+            .iter()
+            .position(|argv| argv.as_slice() == want)
+            .unwrap_or_else(|| panic!("{want:?} was not run: {calls:#?}"))
+    };
+    let inspect = position(&NETWORK_INSPECT);
+    let remove = position(&["podman", "network", "rm", "acme-net"]);
+    let restart = position(&["systemctl", "--user", "restart", "acme-net-network.service"]);
+    assert!(inspect < remove && remove < restart, "{calls:#?}");
+    fake.assert_drained();
+}
+
+/// A network that already has no Podman DNS is left where it is.
+#[test]
+fn a_network_without_podman_dns_is_not_removed() {
+    let dir = TestDir::new("deploy-keep-net");
+    let paths = Paths::under(dir.path());
+    let fake = FakeRunner::new();
+    stub_deploy_with_network(&fake, &[Reply::ok("false\n")]);
+
+    deploy(&paths, &fake, &config("acme"), None);
+
+    assert!(
+        fake.argv_sequence().iter().all(|argv| !argv.starts_with(&[
+            "podman".to_owned(),
+            "network".to_owned(),
+            "rm".to_owned()
+        ])),
+        "{:#?}",
+        fake.argv_sequence()
+    );
+    fake.assert_drained();
+}
+
+/// A network podman will not remove (a container is still attached) is
+/// a warning, and the cage is started all the same.
+#[test]
+fn a_network_that_cannot_be_removed_does_not_fail_the_deploy() {
+    let dir = TestDir::new("deploy-net-busy");
+    let paths = Paths::under(dir.path());
+    let fake = FakeRunner::new();
+    stub_deploy_with_network(
+        &fake,
+        &[
+            Reply::ok("true\n"),
+            Reply::failed(2, "network is being used"),
+        ],
+    );
+
+    deploy(&paths, &fake, &config("acme"), None);
+
+    let calls = fake.argv_sequence();
+    assert_eq!(
+        calls.last().expect("calls"),
+        &["systemctl", "--user", "start", "acme-cage.service"]
+    );
+    fake.assert_drained();
+}
+
+/// `cage start` on a cage whose installed unit predates `DisableDNS`
+/// (agentcage was upgraded, the cage not yet updated) asks podman
+/// nothing: removing the network would only have the old unit recreate
+/// it as it was.
+#[test]
+fn a_unit_that_keeps_podman_dns_asks_nothing_about_the_network() {
+    let dir = TestDir::new("deploy-old-unit");
+    let paths = Paths::under(dir.path());
+    std::fs::create_dir_all(paths.quadlet_dir()).unwrap();
+    std::fs::write(
+        paths.quadlet_dir().join("acme-net.network"),
+        "[Network]\nNetworkName=acme-net\nInternal=true\nSubnet=10.89.77.0/24\n",
+    )
+    .unwrap();
+    let fake = FakeRunner::new();
+    fake.assume_installed();
+    fake.push_all([
+        Reply::success(),
+        Reply::success(),
+        Reply::success(),
+        Reply::success(),
+    ]);
+    let backend = ContainerBackend::with_elevation(&paths, &fake, "9.9.9", Elevation::none());
+
+    backend.start("acme", true).expect("the cage starts");
+
+    assert_eq!(
+        fake.argv(0),
+        ["systemctl", "--user", "restart", "acme-net-network.service"]
+    );
+    fake.assert_drained();
 }
 
 fn deploy(paths: &Paths, fake: &FakeRunner, config: &Config, network_octet: Option<u32>) {
@@ -176,6 +309,9 @@ fn the_deploy_sequence_is_pinned() {
             "{{.Name}}",
         ],
         vec!["systemctl", "--user", "daemon-reload"],
+        // Whether an existing network still has Podman's DNS, which the
+        // unit about to be restarted turns off.
+        NETWORK_INSPECT.to_vec(),
         // Network first, then both cert volumes, then the cage. Any
         // other order starts a quadlet whose static IP has no subnet.
         vec!["systemctl", "--user", "restart", "acme-net-network.service"],
@@ -312,6 +448,8 @@ fn an_unqueryable_secret_store_does_not_fail_the_deploy() {
     fake.push(Reply::failed(125, "cannot connect to podman"));
     fake.push_all([
         Reply::success(),
+        // `podman network inspect`, which cannot connect either.
+        Reply::failed(125, "cannot connect to podman"),
         Reply::success(),
         Reply::success(),
         Reply::success(),

@@ -1,4 +1,5 @@
 [Network]
 NetworkName=agents-decider-openai-net
 Internal=true
+DisableDNS=true
 Subnet=10.89.75.0/24

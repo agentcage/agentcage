@@ -345,6 +345,31 @@ impl<'a> Podman<'a> {
         self.ran_ok(&self.cmd(["network", "rm", name]).captured())
     }
 
+    /// Whether Podman's own DNS (aardvark-dns) serves network `name`:
+    /// `podman network inspect --format {{.DNSEnabled}} <name>`.
+    ///
+    /// `None` when podman did not say: the network does not exist, or
+    /// this podman prints something other than `true` or `false`.
+    ///
+    /// # Errors
+    ///
+    /// Only if podman itself could not be run.
+    pub fn network_dns_enabled(&self, name: &str) -> Result<Option<bool>, ExecError> {
+        let out = self.runner.run(
+            &self
+                .cmd(["network", "inspect", "--format", "{{.DNSEnabled}}", name])
+                .captured(),
+        )?;
+        if !out.success() {
+            return Ok(None);
+        }
+        Ok(match out.stdout_trimmed().as_str() {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        })
+    }
+
     /// `podman volume rm <name>`, reporting success as a bool.
     ///
     /// # Errors

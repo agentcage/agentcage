@@ -615,6 +615,66 @@ fn json_does_not_change_the_exit_status() {
     }
 }
 
+/// The one check with no recorded case: it postdates the recording, and
+/// it prints nothing on a host whose aardvark-dns is fixed, absent or
+/// unreported — which is every recorded host, none of which declares the
+/// `podman-aardvark` probe. So the healthy Linux host is given an old
+/// aardvark-dns here, and the report must gain exactly one warning, in
+/// the Network section, without moving the exit status.
+#[test]
+fn an_old_aardvark_dns_adds_one_network_warning() {
+    let doc = fixture();
+    let case = cases(&doc)
+        .iter()
+        .find(|c| str_at(c, "id") == "linux-healthy")
+        .expect("the healthy Linux case");
+    let host = FakeHost::from_json(&case["env"]);
+    let baseline = doctor::run(&runner_for(&doc, &case["env"]), &host);
+    assert!(baseline.results().all(|r| r.id != "aardvark-dns"));
+
+    let with_version = |stdout: &str| {
+        let mut env = case["env"].clone();
+        env["commands"]["podman-aardvark"] = serde_json::json!({"kind": "ok", "stdout": stdout});
+        doctor::run(&runner_for(&doc, &env), &host)
+    };
+
+    let old = with_version("aardvark-dns 1.4.0\n");
+    let added: Vec<&CheckResult> = old.results().filter(|r| r.id == "aardvark-dns").collect();
+    assert_eq!(added.len(), 1);
+    assert_eq!(added[0].level, Level::Warn);
+    assert_eq!(
+        added[0].message,
+        "aardvark-dns 1.4.0 forwards DNS from internal networks (fixed in 1.11.0)"
+    );
+    assert_eq!(old.results().count(), baseline.results().count() + 1);
+    assert_eq!(old.count(Level::Warn), baseline.count(Level::Warn) + 1);
+    assert_eq!(old.exit_code(), baseline.exit_code());
+    let plain = doctor::render(&old, false);
+    let network = plain
+        .split("  Network\n")
+        .nth(1)
+        .expect("a Network section");
+    assert!(network.contains("aardvark-dns 1.4.0"), "{plain}");
+
+    // A fixed version is the recorded output, byte for byte.
+    let fixed = with_version("aardvark-dns 1.11.0\n");
+    assert_eq!(
+        doctor::render(&fixed, false),
+        str_at(&case["expected"], "plain")
+    );
+
+    // And a Mac never asks: its cages' podman is inside a Lima guest.
+    let mac = cases(&doc)
+        .iter()
+        .find(|c| str_at(c, "id") == "macos-healthy")
+        .expect("the healthy macOS case");
+    let mut env = mac["env"].clone();
+    env["commands"]["podman-aardvark"] =
+        serde_json::json!({"kind": "ok", "stdout": "aardvark-dns 1.4.0\n"});
+    let report = doctor::run(&runner_for(&doc, &env), &FakeHost::from_json(&env));
+    assert!(report.results().all(|r| r.id != "aardvark-dns"));
+}
+
 /// Every check carries a stable key, and it is stable.
 ///
 /// A JSON consumer keys on `id`, so it must be present, unique within a
@@ -625,7 +685,8 @@ fn json_does_not_change_the_exit_status() {
 /// schema change rather than a silent one.
 #[test]
 fn every_check_has_a_stable_identifier() {
-    const KNOWN_IDS: [&str; 14] = [
+    const KNOWN_IDS: [&str; 15] = [
+        "aardvark-dns",
         "podman",
         "podman-rootless",
         "lima",

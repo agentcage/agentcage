@@ -340,6 +340,7 @@ impl<'a> ContainerBackend<'a> {
     /// [`BackendError::State`] only from `start`ing the cage service —
     /// the warnings above never fail the deploy.
     pub fn start(&self, name: &str, quiet: bool) -> Result<(), BackendError> {
+        self.retire_dns_enabled_network(name, quiet);
         for unit in [
             format!("{name}-net-network.service"),
             format!("{name}-certs-volume.service"),
@@ -367,6 +368,42 @@ impl<'a> ContainerBackend<'a> {
             println!("Started {name}-cage");
         }
         Ok(())
+    }
+
+    /// Remove a cage network that still has Podman's DNS, so the restart
+    /// in [`Self::start`] recreates it without.
+    ///
+    /// The network unit runs `podman network create --ignore`, which
+    /// leaves an existing network exactly as it is: a cage created
+    /// before the unit said `DisableDNS=true` would keep aardvark-dns on
+    /// its bridge for ever. Nothing is asked of podman unless the
+    /// installed unit says so, and nothing is removed unless podman
+    /// answers that DNS is on. The subnet survives, because the unit
+    /// carries it.
+    ///
+    /// Best-effort: podman refuses to remove a network a container is
+    /// still attached to, and that is a warning, not a failed start.
+    fn retire_dns_enabled_network(&self, name: &str, quiet: bool) {
+        let unit = self.paths.quadlet_dir().join(format!("{name}-net.network"));
+        let disables_dns = std::fs::read_to_string(unit)
+            .is_ok_and(|body| body.lines().any(|line| line.trim() == "DisableDNS=true"));
+        if !disables_dns {
+            return;
+        }
+        let network = format!("{name}-net");
+        if self.podman.network_dns_enabled(&network).ok().flatten() != Some(true) {
+            return;
+        }
+        if self.podman.network_remove(&network).unwrap_or(false) {
+            if !quiet {
+                println!("Recreating network {network} without Podman DNS");
+            }
+        } else {
+            eprintln!(
+                "warning: network {network} still has Podman DNS enabled and could not be \
+                 removed; stop the cage and run 'agentcage cage update {name}' again"
+            );
+        }
     }
 
     /// `stop` — stop both services, warning on each failure.

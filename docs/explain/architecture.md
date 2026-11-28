@@ -66,6 +66,8 @@ The egress image is `alpine:3` with `dnsmasq`, `iptables`, `tini`, util-linux `s
 ### A. The internal bridge (`Internal=true`)
 On Linux and inside the Lima VM, agentcage creates a Podman bridge network with `Internal=true`. Podman attaches no NAT gateway to it, so containers on it have **no route to the host or the internet** of their own.
 
+The network is also created with `DisableDNS=true`, so Podman runs no resolver (aardvark-dns) on the bridge's own address, `10.89.X.1`. That address is on-link for the workload, and aardvark-dns before 1.11.0 forwards external names from an internal network to the host's resolvers, which would be a DNS path around the egress. Nothing in a cage uses Podman's DNS: the two containers have fixed addresses and never look each other up by name, the workload's `/etc/resolv.conf` names the egress, and the egress resolves through its own dnsmasq.
+
 ### B. Gateway routing
 The workload's default gateway is the egress container. The workload has no `CAP_NET_ADMIN` or `CAP_NET_RAW`, so it cannot change its routes.
 
@@ -227,7 +229,7 @@ With `capture.enable_har: true` the egress writes one line per flow to `capture.
 
 ### A. Linux quadlets
 On Linux, agentcage writes systemd user quadlets under `~/.config/containers/systemd/`:
-- `<name>-net.network`: the bridge network, `Internal=true`.
+- `<name>-net.network`: the bridge network, `Internal=true` and `DisableDNS=true`.
 - `<name>-egress.container`: the egress, with `NET_ADMIN` for its iptables setup (and the few capabilities the supervisor needs to start its children, which drop them: dnsmasq keeps only `NET_BIND_SERVICE`, `agentcage-egress` none), the proxy config, DNS allowlist, CA volumes, capture and grants directories, staged secrets and (when used) the custom inspector directory mounted in.
 - `<name>-cage.container`: the workload. Its `ExecStartPre` waits for the egress to publish `agentcage-ca.pem`, which happens only after the proxy is listening.
 

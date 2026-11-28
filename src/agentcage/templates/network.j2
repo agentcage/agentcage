@@ -1,4 +1,12 @@
 [Network]
 NetworkName={{ name }}-net
 Internal=true
+{# No aardvark-dns on this bridge. Nothing here resolves through Podman:
+   the cage's resolv.conf names the egress's dnsmasq by fixed IP and the
+   egress overwrites its own. With Podman's DNS left on, a resolver sits
+   on the gateway (<subnet>.1:53), on-link for the workload, and
+   aardvark-dns before 1.11.0 forwards external names from an internal
+   network to the host's resolvers: DNS out of the cage that never meets
+   the allowlist, the proxy or the audit log. #}
+DisableDNS=true
 Subnet={{ subnet }}

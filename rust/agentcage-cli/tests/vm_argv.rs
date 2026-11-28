@@ -1291,6 +1291,27 @@ fn the_build_and_copy_argv_are_pinned_for_e4() {
     );
 }
 
+/// What a deploy runs in the guest before it starts the network unit.
+///
+/// The unit is `podman network create --ignore`, so a network created
+/// with Podman's DNS on stays that way until it is removed. The order
+/// is the point: nothing happens unless DNS is on; the containers are
+/// stopped before the removal, because podman will not remove a network
+/// in use and the egress starts with the guest; and the network unit is
+/// stopped last, so that the `systemctl start` after this runs it again.
+#[test]
+fn the_guest_script_that_retires_a_dns_enabled_network_is_pinned() {
+    assert_eq!(
+        VmBackend::retire_dns_network_script("demo"),
+        "[ \"$(podman network inspect demo-net --format '{{.DNSEnabled}}' 2>/dev/null)\" = true ] \
+         || exit 0; \
+         systemctl --user stop demo-cage.service demo-egress.service 2>/dev/null; \
+         podman network rm demo-net >/dev/null 2>&1 || exit 1; \
+         systemctl --user stop demo-net-network.service 2>/dev/null; \
+         echo recreated"
+    );
+}
+
 // ─── state queries ───────────────────────────────────────────
 
 #[test]
