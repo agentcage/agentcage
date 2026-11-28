@@ -81412,7 +81412,11 @@
    "steps": [
     {
      "op": "line",
-     "send": "a1 IDLE\r\na2 SEARCH TEXT {20+}\r\nb COMPRESS DEFLATE\r\n\r\n"
+     "send": "a1 IDLE\r\n"
+    },
+    {
+     "op": "line",
+     "send": "a2 SEARCH TEXT {20+}\r\nb COMPRESS DEFLATE\r\n\r\n"
     },
     {
      "op": "sleep",
@@ -81425,6 +81429,9 @@
      [
       "+ idling\r\n"
      ],
+     [
+      "a2 BAD IDLE in progress, expected DONE\r\n"
+     ],
      null
     ],
     "upstream": [
@@ -81432,7 +81439,15 @@
      "a1 IDLE\r\n"
     ],
     "upstream_raw": "a1 IDLE\r\n",
-    "audit": []
+    "audit": [
+     {
+      "kind": "imap_command",
+      "relay": "test-imap",
+      "command": "SEARCH",
+      "decision": "blocked",
+      "reason": "IDLE in progress, expected DONE"
+     }
+    ]
    }
   },
   {

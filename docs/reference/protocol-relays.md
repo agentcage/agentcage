@@ -169,11 +169,26 @@ The relay only forwards a literal's bytes after the upstream has answered the li
 - **`{n+}` (non-synchronising, RFC 7888 `LITERAL+` / `LITERAL-`):** the cage sends the literal without waiting. The relay announces it to the upstream as `{n}`, holds the literal until the upstream's `+` (which the cage does not see), then forwards it. If the upstream refuses, the relay drops the literal and the rest of the command. This costs one round trip per literal.
 - **`~{n}` / `~{n+}` (RFC 3516 `BINARY`):** handled the same way.
 - **Refused commands:** a command the relay refuses never reaches the upstream. For `{n}` the relay answers `NO` in place of the `+`, so the cage never sends the literal. For `{n+}` it reads and drops exactly n bytes, then the rest of the command.
-- **Ordering:** a command with a literal waits until every command forwarded before it has completed, so that the upstream's untagged `+` can only belong to that literal and not to, say, an `IDLE`.
+- **Ordering:** a command with a literal waits until every command forwarded before it has completed, so that the upstream's untagged `+` can only belong to that literal and not to, say, an `IDLE`. The rules under [Command sequence](#command-sequence) keep that count of unanswered commands exact.
 - **Size:** a literal may be at most 64 MiB. A larger one is refused with `NO [TOOBIG]` and a `blocked` audit entry. For `{n}` the session goes on. For `{n+}`, or a literal later in a command that has already been partly forwarded, the relay then closes the session with `* BYE literal too large`.
 - **Malformed:** a line ending in something brace-shaped that is not a literal (`{5-}`, `{ 5}`) is refused with `BAD malformed literal`.
 
 A line whose tag is not a valid IMAP tag (RFC 3501 §9: printable ASCII except `(`, `)`, `{`, `%`, `*`, `"`, `\` and `+`) is answered `* BAD invalid command tag` and not forwarded. An upstream echoing a `+` or `*` tag back would make its reply read as a continuation request or an untagged response.
+
+### Command sequence
+
+The relay knows a command is over by its tagged response, and it relies on that to tell which `+` answers which literal. So it only forwards lines the upstream answers exactly once, under a tag no other unanswered command has. The rest it answers `BAD` itself, without forwarding, with a `blocked` audit entry:
+
+| Line from the cage | Reply | `reason` |
+| --- | --- | --- |
+| A tag with no command (`a1`), which includes `DONE` when no `IDLE` is in progress and a SASL response sent after the relay answered `AUTHENTICATE` itself | `<tag> BAD missing command` | `missing command` |
+| An empty line | `* BAD empty line` | `empty line` |
+| A command whose tag another command, not yet answered, already has | `<tag> BAD tag already in use` | `tag already in use` |
+| A command with the tag `DONE` (in any case) | `<tag> BAD tag DONE not permitted` | `tag DONE not permitted` |
+| `IDLE` with arguments | `<tag> BAD IDLE takes no arguments` | `IDLE takes no arguments` |
+| Anything but `DONE` while an `IDLE` is in progress | `<tag> BAD IDLE in progress, expected DONE` | `IDLE in progress, expected DONE` |
+
+An `IDLE` is in progress from when the relay forwards it until it forwards the cage's `DONE` or the upstream answers the `IDLE` with a tagged response, whichever comes first. A `{n+}` literal on a line refused this way is read and dropped, as for any refused command.
 
 ### Line endings
 
@@ -249,7 +264,7 @@ Relays write structured records to the egress audit stream, the same one HTTP de
 | `relay_init_failed` | none | The relay could not be built, for example because a credential did not resolve. `error` says why. |
 | `relay_start_failed` | none | The listener could not start: port in use, or a malformed `listen`. |
 | `imap_command` | `intercepted` | The cage sent `LOGIN` / `AUTHENTICATE`. |
-| `imap_command` | `blocked` | A command was refused by `write_mode` or a folder list, or because of its form: `reason` is `invalid tag`, `bare CR in command line`, `NUL in command line`, `line too long`, `malformed literal` or `literal too large`. Carries `command` (the refusals before a command is parsed — `invalid tag`, `bare CR in command line`, `NUL in command line` and `line too long` — carry an empty one: the line need not be a command), `reason`, and `mailbox` for folder refusals. |
+| `imap_command` | `blocked` | A command was refused by `write_mode` or a folder list, or because of its form: `reason` is `invalid tag`, `bare CR in command line`, `NUL in command line`, `line too long`, `malformed literal`, `literal too large` or one of the [command sequence](#command-sequence) reasons. Carries `command` (the refusals before a command is parsed — `invalid tag`, `bare CR in command line`, `NUL in command line`, `line too long`, `missing command` and `empty line` — carry an empty one: the line need not be a command), `reason`, and `mailbox` for folder refusals. |
 | `imap_command` | `allowed` | A forwarded command, recorded only while allowed-request logging is on (`logging.allowed_requests`, off by default). |
 | `imap_upstream_unreachable` | none | The upstream connection failed. Carries `upstream` and `error`. |
 | `smtp_command` | `intercepted` | The cage sent `AUTH`. |

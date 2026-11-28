@@ -1369,6 +1369,23 @@ impl Inner {
         state: &mut SessionState,
     ) -> Result<bool, SessionError> {
         let mut lit = client_literal(&line).unwrap_or(None);
+        if tracker.idling() {
+            // The upstream is (or is about to be) in IDLE: it reads what
+            // comes next as the end of the IDLE, not as a command.
+            if is_done(&line) {
+                tracker.done();
+                up_write.write_all(&crlf(&line)).await?;
+                up_write.flush().await?;
+                return Ok(true);
+            }
+            let decision = self.refuse_out_of_step(&line, "IDLE in progress, expected DONE");
+            reply(out, &decision).await?;
+            return self.discard_command(client_reader, out, lit).await;
+        }
+        if let Some(decision) = self.sequence_check(&line, tracker) {
+            reply(out, &decision).await?;
+            return self.discard_command(client_reader, out, lit).await;
+        }
         let mut name: Option<Vec<u8>> = None;
         if let Some(l) = lit
             && self.literal_mailbox(&line, l)
@@ -1400,15 +1417,18 @@ impl Inner {
             .first()
             .map_or_default(|t| t.to_vec());
         let command = command_name(&line);
-        let counted = split_ws(&line, Some(2)).len() >= 2;
         let mut first = true;
         loop {
             let Some(l) = lit else {
+                // Counted before it is written, so its tagged response
+                // cannot arrive first; and every forwarded line is counted
+                // ([`Self::sequence_check`] refused the ones without a
+                // command).
+                if first {
+                    tracker.sent(&tag, command == "IDLE");
+                }
                 up_write.write_all(&crlf(&line)).await?;
                 up_write.flush().await?;
-                if first && counted {
-                    tracker.sent(&tag);
-                }
                 return Ok(true);
             };
             if !first && l.size > MAX_LITERAL_BYTES {
@@ -1433,7 +1453,7 @@ impl Inner {
             }
             let verdict = tracker.expect_continuation(&tag, l.sync && name.is_none());
             if first {
-                tracker.sent(&tag);
+                tracker.sent(&tag, false);
             }
             up_write.write_all(&crlf(&synchronising(&line, l))).await?;
             up_write.flush().await?;
@@ -1485,6 +1505,65 @@ impl Inner {
             };
             lit = next;
         }
+    }
+
+    /// Refuse a line that would put the relay and the upstream out of
+    /// step about which response answers which command. Answered `BAD`
+    /// under the line's tag when it has a usable one, logged without the
+    /// cage's text (a one-word line may be a SASL response).
+    fn refuse_out_of_step(&self, line: &[u8], reason: &'static str) -> Decision {
+        let tag = split_ws(line, Some(1)).first().copied().unwrap_or(b"");
+        relay_log!(
+            warning,
+            LOGGER,
+            "imap relay {}: blocked line ({})",
+            self.cfg.name,
+            reason
+        );
+        self.blocked(&audited_command(line, true), reason);
+        Decision {
+            tag: if line_fault(line).is_none() && valid_tag(tag) {
+                tag.to_vec()
+            } else {
+                b"*".to_vec()
+            },
+            reason: reason.to_owned(),
+            status: "BAD",
+        }
+    }
+
+    /// The decision on a line the [`Tracker`] could not account for:
+    /// `None` lets it on to [`Self::policy_check`].
+    ///
+    /// The relay tells a literal's `+` from everything else only by
+    /// counting: each forwarded command is owed exactly one tagged
+    /// response, and that response names it. So nothing goes upstream
+    /// that the count would miss (a line with no command word, which the
+    /// upstream still answers under its "tag"), that shares a tag with a
+    /// command still unanswered, or that could be answered with a `+` the
+    /// relay does not expect (an `IDLE` announcing a literal).
+    fn sequence_check(&self, line: &[u8], tracker: &Tracker) -> Option<Decision> {
+        let parts = split_ws(line, Some(2));
+        let Some(&tag) = parts.first() else {
+            return Some(self.refuse_out_of_step(line, "empty line"));
+        };
+        if line_fault(line).is_some() || !valid_tag(tag) {
+            return None; // refused by policy_check, with its own reply
+        }
+        if parts.len() < 2 {
+            return Some(self.refuse_out_of_step(line, "missing command"));
+        }
+        if tag.eq_ignore_ascii_case(b"DONE") {
+            // The upstream answers a stray `DONE` line under this tag.
+            return Some(self.refuse_out_of_step(line, "tag DONE not permitted"));
+        }
+        if tracker.is_outstanding(tag) {
+            return Some(self.refuse_out_of_step(line, "tag already in use"));
+        }
+        if parts[1].eq_ignore_ascii_case(b"IDLE") && parts.len() > 2 {
+            return Some(self.refuse_out_of_step(line, "IDLE takes no arguments"));
+        }
+        None
     }
 
     fn audit_inside_command(&self, command: &str, reason: &str) {
@@ -1857,6 +1936,13 @@ impl Inner {
         }
         None
     }
+}
+
+/// Whether `line` is the `DONE` that ends an `IDLE` (RFC 2177).
+fn is_done(line: &[u8]) -> bool {
+    let body = line.strip_suffix(b"\n").unwrap_or(line);
+    let body = body.strip_suffix(b"\r").unwrap_or(body);
+    body.eq_ignore_ascii_case(b"DONE")
 }
 
 fn trim_ascii_end(data: &[u8]) -> &[u8] {
@@ -2349,6 +2435,13 @@ impl ClientOutput<'_> {
 /// nothing else outstanding could ask for one (an IDLE, another literal):
 /// before forwarding a literal line, the client pipe waits until every
 /// other command it forwarded has had its tagged response.
+///
+/// That wait is only as good as the count. Every line the client pipe
+/// forwards as a command is counted, no two outstanding commands share a
+/// tag, and a tagged response nothing outstanding asked for changes
+/// nothing; the one uncounted line is the `DONE` of an `IDLE` the tracker
+/// knows to be in progress, which the upstream answers under the IDLE's
+/// tag.
 #[derive(Debug)]
 struct Tracker {
     state: Mutex<TrackerState>,
@@ -2360,6 +2453,9 @@ struct TrackerState {
     outstanding: HashMap<Vec<u8>, usize>,
     count: usize,
     waiter: Option<(Vec<u8>, oneshot::Sender<bool>, bool)>,
+    /// The tag of a forwarded `IDLE` whose `DONE` has not been forwarded
+    /// and whose tagged response has not been seen.
+    idle: Option<Vec<u8>>,
 }
 
 impl Default for Tracker {
@@ -2382,9 +2478,29 @@ impl Tracker {
         self.lock().count
     }
 
-    /// A command with `tag` was forwarded; the upstream owes a reply.
-    fn sent(&self, tag: &[u8]) {
+    /// Whether a forwarded command with `tag` is still unanswered.
+    fn is_outstanding(&self, tag: &[u8]) -> bool {
+        self.lock().outstanding.contains_key(tag)
+    }
+
+    /// Whether the upstream is in an `IDLE`, as far as the relay knows:
+    /// the next line it reads ends the IDLE and is not a command.
+    fn idling(&self) -> bool {
+        self.lock().idle.is_some()
+    }
+
+    /// The `DONE` of the current `IDLE` was forwarded.
+    fn done(&self) {
+        self.lock().idle = None;
+    }
+
+    /// A command with `tag` is being forwarded; the upstream owes a
+    /// reply. `idle` marks an `IDLE`.
+    fn sent(&self, tag: &[u8], idle: bool) {
         let mut st = self.lock();
+        if idle {
+            st.idle = Some(tag.to_vec());
+        }
         *st.outstanding.entry(tag.to_vec()).or_insert(0) += 1;
         st.count += 1;
         let count = st.count;
@@ -2426,14 +2542,20 @@ impl Tracker {
         }
         let tag = words[0].to_vec();
         let n = st.outstanding.get(&tag).copied().unwrap_or(0);
-        if n > 0 {
-            if n == 1 {
-                st.outstanding.remove(&tag);
-            } else {
-                st.outstanding.insert(tag.clone(), n - 1);
-            }
-            st.count -= 1;
-            self.count.send_replace(st.count);
+        if n == 0 {
+            // Answers nothing the relay forwarded as a command (a stray
+            // `DONE`, say): no command is over, and no literal refused.
+            return true;
+        }
+        if n == 1 {
+            st.outstanding.remove(&tag);
+        } else {
+            st.outstanding.insert(tag.clone(), n - 1);
+        }
+        st.count -= 1;
+        self.count.send_replace(st.count);
+        if st.idle.as_ref() == Some(&tag) {
+            st.idle = None;
         }
         if st.waiter.as_ref().is_some_and(|(t, _, _)| *t == tag)
             && let Some((_, tx, _)) = st.waiter.take()
