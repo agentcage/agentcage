@@ -1686,11 +1686,32 @@ fn pipeline_with(
     Sink,
     std::path::PathBuf,
 ) {
+    pipeline_over(
+        "domains:\n  allow: [localhost]\nrate_limit:\n  requests_per_second: 0\n",
+        secrets,
+        capture,
+        extra,
+        plugins,
+    )
+}
+
+/// [`pipeline_with`], over the `domains:` and `rate_limit:` sections in
+/// `policy` instead of the default ones.
+fn pipeline_over(
+    policy: &str,
+    secrets: bool,
+    capture: bool,
+    extra: &str,
+    plugins: Arc<dyn agentcage_egress::inspect::chain::PluginLoader + Send + Sync>,
+) -> (
+    Arc<agentcage_egress::flow::Pipeline>,
+    Sink,
+    std::path::PathBuf,
+) {
     use agentcage_egress::engine::{Engine, EngineOptions};
     let dir = temp_dir("pipeline");
     std::fs::create_dir_all(&dir).unwrap();
-    let mut yaml =
-        String::from("domains:\n  allow: [localhost]\nrate_limit:\n  requests_per_second: 0\n");
+    let mut yaml = String::from(policy);
     if secrets {
         let _ = write!(
             yaml,
@@ -2638,4 +2659,276 @@ async fn agents_reconnecting_resume_their_tls_session() {
             Some(rustls::HandshakeKind::Resumed)
         ]
     );
+}
+
+// ── One spelling of the request host ─────────────────────────
+
+const BLOCK_LOCALHOST: &str =
+    "domains:\n  block: [localhost]\nrate_limit:\n  requests_per_second: 0\n";
+
+/// The pipeline over `policy` (its `domains:` and `rate_limit:`), and its
+/// audit output.
+fn pipeline_policy(policy: &str) -> (Arc<agentcage_egress::flow::Pipeline>, Sink) {
+    let (handler, audit, _) = pipeline_over(
+        policy,
+        false,
+        false,
+        "",
+        Arc::new(agentcage_egress::inspect::chain::NoPlugins),
+    );
+    (handler, audit)
+}
+
+/// A plain absolute-form request through the forward proxy, naming
+/// `host` in the target and in `Host`: the response head and body.
+async fn forward_plain(eg: &Egress, host: &str, port: u16) -> (String, String) {
+    let mut s = TcpStream::connect(eg.regular).await.unwrap();
+    let request = format!("GET http://{host}:{port}/n HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n");
+    let (head, body) = roundtrip(&mut s, request.as_bytes()).await;
+    (head, String::from_utf8_lossy(&body).into_owned())
+}
+
+/// A plain request on the transparent listener with `host` in `Host`.
+async fn transparent_plain(eg: &Egress, host: &str) -> (String, String) {
+    let mut s = TcpStream::connect(eg.transparent).await.unwrap();
+    let request = format!("GET /n HTTP/1.1\r\nHost: {host}\r\n\r\n");
+    let (head, body) = roundtrip(&mut s, request.as_bytes()).await;
+    (head, String::from_utf8_lossy(&body).into_owned())
+}
+
+/// An HTTP/1 request in a `CONNECT` tunnel to `connect_host`, TLS with
+/// SNI `localhost`, `host` in `Host`.
+async fn tunnel_h1(eg: &Egress, connect_host: &str, host: &str, port: u16) -> (String, String) {
+    let (line, tunnel) = connect(eg.regular, &format!("{connect_host}:{port}")).await;
+    assert_eq!(line, "HTTP/1.1 200 Connection established");
+    let mut tls = client_tls(&eg.ca, &[b"http/1.1"])
+        .connect(sn("localhost"), tunnel)
+        .await
+        .unwrap();
+    let request = format!("GET /n HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n");
+    let (head, body) = roundtrip(&mut tls, request.as_bytes()).await;
+    (head, String::from_utf8_lossy(&body).into_owned())
+}
+
+/// An HTTP/2 request in a `CONNECT` tunnel, TLS with SNI `localhost`,
+/// `host` in `:authority`.
+async fn tunnel_h2(eg: &Egress, host: &str, port: u16) -> (u16, String) {
+    let (_, tunnel) = connect(eg.regular, &format!("localhost:{port}")).await;
+    let tls = client_tls(&eg.ca, &[b"h2"])
+        .connect(sn("localhost"), tunnel)
+        .await
+        .unwrap();
+    h2_get(tls, &format!("{host}:{port}"), "/n", b"").await
+}
+
+const SPELLINGS: [&str; 5] = [
+    "localhost",
+    "LOCALHOST",
+    "localhost.",
+    "LocalHost.",
+    "LOCALHOST..",
+];
+
+#[tokio::test]
+async fn a_blocklisted_host_is_blocked_however_it_is_spelled() {
+    let root = test_root();
+    let plain = mock(Kind::Plain, &root).await;
+    let tls_h1 = mock(Kind::Tls(&[b"http/1.1"]), &root).await;
+    let tls_h2 = mock(Kind::Tls(&[b"h2"]), &root).await;
+    let (handler, audit) = pipeline_policy(BLOCK_LOCALHOST);
+    let ports = vec![plain.addr.port(), tls_h1.addr.port(), tls_h2.addr.port()];
+    let eg = egress(handler, &root, ports, 1 << 20, None).await;
+    let blocked = "domain in blocklist: localhost\"";
+    for host in SPELLINGS {
+        let (head, body) = forward_plain(&eg, host, plain.addr.port()).await;
+        assert!(head.starts_with("HTTP/1.1 403"), "forward {host}: {head}");
+        assert!(body.contains(blocked), "forward {host}: {body}");
+
+        *eg.original_dst.lock().unwrap() = plain.addr;
+        let (head, body) = transparent_plain(&eg, host).await;
+        assert!(
+            head.starts_with("HTTP/1.1 403"),
+            "transparent {host}: {head}"
+        );
+        assert!(body.contains(blocked), "transparent {host}: {body}");
+
+        // The tunnel to the name, and to the address with the name only
+        // in `Host`.
+        for connect_host in [host, "127.0.0.1"] {
+            let (head, body) = tunnel_h1(&eg, connect_host, host, tls_h1.addr.port()).await;
+            assert!(
+                head.starts_with("HTTP/1.1 403"),
+                "CONNECT {connect_host}, Host {host}: {head}"
+            );
+            assert!(body.contains(blocked), "CONNECT {host}: {body}");
+        }
+
+        let (status, body) = tunnel_h2(&eg, host, tls_h2.addr.port()).await;
+        assert_eq!(status, 403, "h2 {host}: {body}");
+        assert!(body.contains(blocked), "h2 {host}: {body}");
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    for up in [&plain, &tls_h1, &tls_h2] {
+        assert_eq!(up.accepted.load(Ordering::SeqCst), 0, "nothing was dialled");
+    }
+    let log = audit.text();
+    assert!(!log.contains("\"allowed\""), "{log}");
+    // A host the list does not name still goes through.
+    let (head, _) = forward_plain(&eg, "127.0.0.1", plain.addr.port()).await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+}
+
+#[tokio::test]
+async fn an_allowlisted_host_is_allowed_however_it_is_spelled() {
+    let root = test_root();
+    let plain = mock(Kind::Plain, &root).await;
+    let tls_h1 = mock(Kind::Tls(&[b"http/1.1"]), &root).await;
+    let tls_h2 = mock(Kind::Tls(&[b"h2"]), &root).await;
+    let (handler, audit) = pipeline_policy(
+        "domains:\n  allow: [localhost]\nrate_limit:\n  requests_per_second: 0\nlogging:\n  allowed_requests: true\n",
+    );
+    let ports = vec![plain.addr.port(), tls_h1.addr.port(), tls_h2.addr.port()];
+    let eg = egress(handler, &root, ports, 1 << 20, None).await;
+    for host in SPELLINGS {
+        let port = plain.addr.port();
+        let (head, body) = forward_plain(&eg, host, port).await;
+        assert!(head.starts_with("HTTP/1.1 200"), "forward {host}: {head}");
+        // The upstream sees the `Host` header as the client wrote it.
+        assert!(
+            body.contains(&format!("\r\nHost: {host}:{port}\r\n")),
+            "forward {host}: {body}"
+        );
+
+        *eg.original_dst.lock().unwrap() = plain.addr;
+        let (head, _) = transparent_plain(&eg, host).await;
+        assert!(
+            head.starts_with("HTTP/1.1 200"),
+            "transparent {host}: {head}"
+        );
+
+        let port = tls_h1.addr.port();
+        let (head, body) = tunnel_h1(&eg, host, host, port).await;
+        assert!(head.starts_with("HTTP/1.1 200"), "CONNECT {host}: {head}");
+        assert!(
+            body.contains(&format!("\r\nHost: {host}:{port}\r\n")),
+            "CONNECT {host}: {body}"
+        );
+
+        let (status, body) = tunnel_h2(&eg, host, tls_h2.addr.port()).await;
+        assert_eq!(status, 200, "h2 {host}: {body}");
+    }
+    // Every record names the host in its one spelling.
+    let log = audit.text();
+    let records: Vec<&str> = log.lines().filter(|l| l.contains("\"/n\"")).collect();
+    assert_eq!(records.len(), SPELLINGS.len() * 4, "{log}");
+    for line in records {
+        assert!(line.contains("\"host\": \"localhost\""), "{line}");
+        assert!(line.contains("\"decision\": \"allowed\""), "{line}");
+        assert!(
+            !line.contains("LOCALHOST") && !line.contains("localhost."),
+            "{line}"
+        );
+    }
+    // A name that only looks like the allowed one is still refused.
+    let (head, body) = forward_plain(&eg, "localhost.evil.example", plain.addr.port()).await;
+    assert!(head.starts_with("HTTP/1.1 403"), "{head}");
+    assert!(body.contains("domain not in allowlist"), "{body}");
+}
+
+#[tokio::test]
+async fn spellings_of_one_host_share_one_rate_limit_bucket() {
+    let root = test_root();
+    let up = mock(Kind::Plain, &root).await;
+    let (handler, _) = pipeline_policy(
+        "domains:\n  allow: [localhost]\nrate_limit:\n  requests_per_second: 0.001\n  burst: 2\n",
+    );
+    let eg = egress(handler, &root, vec![up.addr.port()], 1 << 20, None).await;
+    let mut statuses = Vec::new();
+    for host in [
+        "localhost",
+        "LOCALHOST",
+        "LocalHost",
+        "lOCALHOST",
+        "localhost.",
+    ] {
+        let (head, _) = forward_plain(&eg, host, up.addr.port()).await;
+        statuses.push(head[9..12].to_owned());
+    }
+    assert_eq!(statuses, ["200", "200", "429", "429", "429"]);
+}
+
+#[tokio::test]
+async fn a_host_that_is_not_ascii_is_refused_rather_than_case_folded() {
+    let root = test_root();
+    let up = mock(Kind::Plain, &root).await;
+    // U+212A (the Kelvin sign) lowercases to an ASCII `k`.
+    let (handler, audit) = pipeline_policy(
+        "domains:\n  allow: [kelvin.example]\nrate_limit:\n  requests_per_second: 0\n",
+    );
+    let eg = egress(handler, &root, vec![up.addr.port()], 1 << 20, None).await;
+    *eg.original_dst.lock().unwrap() = up.addr;
+    for host in [
+        "\u{212a}elvin.example",
+        "kelvin*.example",
+        "kelvin .example",
+    ] {
+        let (head, body) = transparent_plain(&eg, host).await;
+        assert!(head.starts_with("HTTP/1.1 400"), "{host:?}: {head}");
+        assert!(
+            body.starts_with("{\"blocked\": true, \"reason\": \"invalid request host "),
+            "{host:?}: {body}"
+        );
+    }
+    let (head, body) = forward_plain(&eg, "\u{212a}elvin.example", up.addr.port()).await;
+    assert!(head.starts_with("HTTP/1.1 400"), "{head}");
+    assert!(body.contains("invalid request host"), "{body}");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(up.accepted.load(Ordering::SeqCst), 0);
+    let log = audit.text();
+    assert_eq!(
+        log.matches("\"reason\": \"invalid request host\"").count(),
+        4,
+        "{log}"
+    );
+    assert_eq!(log.matches("\"decision\": \"blocked\"").count(), 4, "{log}");
+}
+
+#[tokio::test]
+async fn a_blocklisted_sni_is_blocked_when_the_request_names_only_an_address() {
+    let root = test_root();
+    let up = mock(Kind::Tls(&[b"http/1.1"]), &root).await;
+    // HTTP/1.0 without `Host`: the request host stays the destination
+    // address, and the upstream handshake would carry the client's SNI.
+    let no_host = |eg: &Egress, sni: &'static str| {
+        let (transparent, ca) = (eg.transparent, eg.ca.clone());
+        async move {
+            let s = TcpStream::connect(transparent).await.unwrap();
+            let mut tls = client_tls(&ca, &[]).connect(sn(sni), s).await.unwrap();
+            let (head, body) = roundtrip(&mut tls, b"GET /x HTTP/1.0\r\n\r\n").await;
+            (head, String::from_utf8_lossy(&body).into_owned())
+        }
+    };
+    let (handler, audit) = pipeline_policy(BLOCK_LOCALHOST);
+    let eg = egress(handler, &root, vec![], 1 << 20, None).await;
+    *eg.original_dst.lock().unwrap() = up.addr;
+    for sni in ["localhost", "LOCALHOST"] {
+        let (head, body) = no_host(&eg, sni).await;
+        assert!(head.starts_with("HTTP/1.1 403"), "{sni}: {head}");
+        assert!(
+            body.contains("domain in blocklist: localhost\""),
+            "{sni}: {body}"
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(up.accepted.load(Ordering::SeqCst), 0);
+    assert_eq!(audit.text().matches("\"decision\": \"blocked\"").count(), 2);
+
+    // An SNI the list does not name is not affected.
+    let (handler, _) = pipeline_policy(
+        "domains:\n  block: [other.example]\nrate_limit:\n  requests_per_second: 0\n",
+    );
+    let eg = egress(handler, &root, vec![], 1 << 20, None).await;
+    *eg.original_dst.lock().unwrap() = up.addr;
+    let (head, _) = no_host(&eg, "localhost").await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
 }

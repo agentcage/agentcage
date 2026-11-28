@@ -125,6 +125,8 @@ The egress verifies every upstream certificate against the Mozilla root store co
 ### C. Strict SNI ↔ Host matching
 To stop domain fronting (an allowlisted name in the SNI, another host in the `Host` header), the egress requires the TLS SNI and the HTTP `Host` to be the same name (case and a trailing dot ignored, the port in `Host` ignored). A mismatch is a `403`.
 
+**One spelling of the request host.** After that check, the request host is put in one spelling: ASCII-lowercased and with trailing dots stripped. Every gate that follows uses that value: the rate-limit bucket, the peer guard's poison list, the domain allowlist or blocklist and the other inspectors, secret-injection matching, the upstream connection (its SNI and certificate name included) and the audit record. `Example.COM.` and `example.com` are therefore one host to all of them. A host that is neither an IP literal nor a DNS name of ASCII letters, digits, `-` and `_` is refused with a `400` and a `blocked` record rather than case-folded; an internationalised name arrives as punycode, which passes. The `Host` header itself is forwarded as the client wrote it. In blocklist mode, a TLS request that names only an address (no `Host` header) also has its SNI checked against the blocklist.
+
 ### D. The peer guard for runtime grants
 A host that is reachable **only** because of a runtime grant (no baseline entry covers it) is checked at connect time: the egress resolves it, and if any answer is not a globally routable address (RFC 1918, loopback, link-local, CGNAT, ULA, an IPv4-mapped form of any of these, …) it refuses the connection, writes a `private_peer_blocked` record and refuses that host from then on. The egress connects to exactly the addresses it vetted, so the name cannot re-resolve somewhere else between the check and the connect. Baseline entries are the operator's own and are not checked this way, which is what lets an operator allow a LAN host.
 
@@ -157,6 +159,8 @@ Request (forward, transparent or reverse listener)
    ├─ config changed? reload it (mtime check)
    ├─ Policy API host (agentcage.local)? ──▶ answered in-process
    ├─ SNI ≠ Host ────────────────────────▶ 403
+   ├─ host not an IP or an ASCII DNS name ▶ 400
+   │  (else: lowercased, trailing dots stripped)
    ├─ per-host rate limit exceeded ──────▶ 429
    ├─ host poisoned by the peer guard ───▶ 403
    ├─ injection policy: a real secret value
