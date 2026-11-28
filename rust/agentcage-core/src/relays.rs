@@ -15,14 +15,15 @@
 //!
 //! # The oracle is the contract fixture
 //!
-//! `tests/fixtures/contracts/validate_relay_entry.json` holds 130
-//! `(entry, ok, error)` cases covering every refusal branch, plus nine
-//! `order-*` cases pinning which of two problems is reported first.
+//! `tests/fixtures/contracts/validate_relay_entry.json` holds the
+//! `(entry, ok, error)` cases covering every refusal branch, among them
+//! the `order-*` cases pinning which of two problems is reported first.
 //! `tests/contract_relay_entry.rs` asserts this module against it; the
 //! egress takes this module unchanged, so that covers both sides. The
 //! fixture was recorded when the host and the egress were separate
 //! implementations, so it pins the messages deployed configs have
-//! always seen.
+//! always seen. The unknown-key and SMTP allowlist cases were added
+//! later, with the checks.
 //!
 //! # Lenient coercions
 //!
@@ -53,6 +54,8 @@
 
 use std::borrow::Cow;
 
+pub mod address;
+
 use crate::config::ConfigError;
 use crate::value_fmt::{coerce_to_string, display_value, kind_name};
 use crate::yaml::{Mapping, Value, is_truthy};
@@ -70,6 +73,30 @@ pub const KNOWN_RELAY_TYPES: [&str; 2] = ["imap", "smtp"];
 /// destroys mail — see the egress's IMAP relay. Sorted for the same reason as
 /// [`KNOWN_RELAY_TYPES`], and pinned by `shared_constants.json`.
 pub const WRITE_MODES: [&str; 3] = ["full", "none", "organise"];
+
+/// Every key a relay `policy` may hold, for either relay type.
+///
+/// Sorted, because the unknown-key message lists them. A key outside
+/// this set is refused rather than ignored: the relays read an absent
+/// allowlist as "anyone", so a misspelt `recipient_allowlist` used to
+/// open the relay to every recipient without a word.
+pub const POLICY_KEYS: [&str; 12] = [
+    "bypass_inspectors_for_allowlisted",
+    "conn_rate_limit",
+    "folder_allowlist",
+    "folder_denylist",
+    "idle_timeout_seconds",
+    "max_message_bytes",
+    "max_recipients",
+    "readonly",
+    "recipient_allowlist",
+    "send_rate_limit",
+    "sender_allowlist",
+    "write_mode",
+];
+
+/// The keys of the mapping form of `policy.recipient_allowlist`.
+pub const RECIPIENT_ALLOWLIST_KEYS: [&str; 2] = ["addresses", "domains"];
 
 /// The policy keys holding a rate, in the order they are checked.
 const RATE_KEYS: [&str; 2] = ["conn_rate_limit", "send_rate_limit"];
@@ -277,6 +304,7 @@ pub fn validate_relay_entry(
         _ => {}
     }
     if let Some(policy) = mapping_or_skip(entry.get("policy")) {
+        validate_policy_keys(policy, &at)?;
         let mode = policy.get("write_mode");
         if let Some(mode) = mode.filter(|value| !matches!(value, Value::Null)) {
             let lowered = match mode {
@@ -342,6 +370,7 @@ pub fn validate_relay_entry(
                 _ => {}
             }
         }
+        validate_policy_allowlists(policy, &at)?;
     }
 
     // ── auth ────────────────────────────────────────────
@@ -356,6 +385,119 @@ pub fn validate_relay_entry(
     }
 
     Ok(())
+}
+
+/// Refuse a `policy` key no relay reads.
+///
+/// `at` is the entry's path, `protocol_relays[mail]`. The egress's SMTP
+/// loader calls this too, on the policy it is about to run.
+///
+/// # Errors
+///
+/// [`ConfigError::Value`] naming the first key outside [`POLICY_KEYS`].
+pub fn validate_policy_keys(policy: &Mapping, at: &str) -> Result<(), ConfigError> {
+    unknown_key(policy, &POLICY_KEYS, &format!("{at}.policy"))
+}
+
+/// Check the SMTP allowlists of a `policy`: their shape, and that every
+/// entry is an address or domain the relay could match.
+///
+/// `sender_allowlist` is a list of addresses. `recipient_allowlist` is a
+/// mapping of `addresses` and `domains` lists, or a plain list of
+/// addresses. A null or absent value is an empty list, and an empty list
+/// still means "anyone": what this closes is the ways to get one by
+/// mistake — a misspelt key, a string where a list belongs, an entry
+/// such as `*.example.com` or `Ops <ops@example.com>` that matches
+/// nothing.
+///
+/// # Errors
+///
+/// [`ConfigError::Value`] naming the first problem.
+pub fn validate_policy_allowlists(policy: &Mapping, at: &str) -> Result<(), ConfigError> {
+    let senders = format!("{at}.policy.sender_allowlist");
+    let recipients = format!("{at}.policy.recipient_allowlist");
+    check_list(policy.get("sender_allowlist"), &senders, check_address)?;
+    match policy.get("recipient_allowlist") {
+        None | Some(Value::Null) => {}
+        Some(list @ Value::Sequence(_)) => check_list(Some(list), &recipients, check_address)?,
+        Some(Value::Mapping(allowlist)) => {
+            unknown_key(allowlist, &RECIPIENT_ALLOWLIST_KEYS, &recipients)?;
+            check_list(
+                allowlist.get("addresses"),
+                &format!("{recipients}.addresses"),
+                check_address,
+            )?;
+            check_list(
+                allowlist.get("domains"),
+                &format!("{recipients}.domains"),
+                check_allowlist_domain,
+            )?;
+        }
+        Some(other) => {
+            return Err(ConfigError::value(format!(
+                "{recipients} must be a mapping with addresses and domains, or a list of \
+                 addresses (got {})",
+                kind_name(other)
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The first key of `mapping` that is not one of `known`, as an error.
+fn unknown_key(mapping: &Mapping, known: &[&str], path: &str) -> Result<(), ConfigError> {
+    for key in mapping.keys() {
+        if !matches!(key, Value::String(text) if known.contains(&text.as_str())) {
+            return Err(ConfigError::value(format!(
+                "{path} has an unknown key {}. Valid: {}",
+                display_value(key),
+                known.join(", ")
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// A null or absent value, or a list of strings that each pass `check`.
+fn check_list(
+    value: Option<&Value>,
+    path: &str,
+    check: fn(&str) -> Result<(), String>,
+) -> Result<(), ConfigError> {
+    let items = match value {
+        None | Some(Value::Null) => return Ok(()),
+        Some(Value::Sequence(items)) => items,
+        Some(other) => {
+            return Err(ConfigError::value(format!(
+                "{path} must be a list (got {})",
+                kind_name(other)
+            )));
+        }
+    };
+    for item in items {
+        let Value::String(text) = item else {
+            return Err(ConfigError::value(format!(
+                "{path} entries must be strings (got {})",
+                kind_name(item)
+            )));
+        };
+        check(text).map_err(|problem| {
+            ConfigError::value(format!("{path}: {} {problem}", display_value(item)))
+        })?;
+    }
+    Ok(())
+}
+
+fn check_address(text: &str) -> Result<(), String> {
+    address::Mailbox::parse(text)
+        .map(|_| ())
+        .map_err(|error| format!("is not an address like user@example.com ({error})"))
+}
+
+fn check_allowlist_domain(text: &str) -> Result<(), String> {
+    address::check_domain(text).map_err(|error| {
+        format!("is not a domain like example.com, which also covers its subdomains ({error})")
+    })
 }
 
 /// Whether `text` is a rate both relays can parse.
@@ -682,6 +824,70 @@ mod tests {
         // `0 or ""` is a str, so the type check never fires.
         assert!(check(&relay("  ca_file: 0\n")).is_ok());
         assert!(check(&relay("  ca_file: {}\n")).is_ok());
+    }
+
+    /// A misspelt allowlist is refused, not read as "no allowlist".
+    ///
+    /// The relay treats an absent or empty allowlist as "anyone", so
+    /// before these checks `recipient_allowlist: {domain: [...]}` and a
+    /// misspelt `recipient_allowlist` both opened the relay to every
+    /// recipient, in silence. The fixture pins the wording; this is the
+    /// YAML an operator would write.
+    #[test]
+    fn a_misspelt_allowlist_is_refused() {
+        let relay = |policy: &str| {
+            format!(
+                "name: mail\ntype: smtp\nlisten: 'a:1'\nupstream:\n  host: h\n  port: 465\n\
+                 policy:\n{policy}"
+            )
+        };
+        assert_eq!(
+            message(&relay(
+                "  recipient_allowlist:\n    domain: [example.com]\n"
+            )),
+            "protocol_relays[mail].policy.recipient_allowlist has an unknown key 'domain'. \
+             Valid: addresses, domains"
+        );
+        assert_eq!(
+            message(&relay(
+                "  recipient_allowlists:\n    domains: [example.com]\n"
+            )),
+            "protocol_relays[mail].policy has an unknown key 'recipient_allowlists'. Valid: \
+             bypass_inspectors_for_allowlisted, conn_rate_limit, folder_allowlist, \
+             folder_denylist, idle_timeout_seconds, max_message_bytes, max_recipients, \
+             readonly, recipient_allowlist, send_rate_limit, sender_allowlist, write_mode"
+        );
+        // YAML reads an unquoted `1` key as a number: no relay reads it.
+        assert_eq!(
+            message(&relay("  1: x\n")).split(". Valid").next(),
+            Some("protocol_relays[mail].policy has an unknown key 1")
+        );
+        assert_eq!(
+            message(&relay("  sender_allowlist: agent@example.com\n")),
+            "protocol_relays[mail].policy.sender_allowlist must be a list (got str)"
+        );
+        assert_eq!(
+            message(&relay(
+                "  recipient_allowlist:\n    domains: ['*.example.com']\n"
+            )),
+            "protocol_relays[mail].policy.recipient_allowlist.domains: '*.example.com' is not \
+             a domain like example.com, which also covers its subdomains (domain is not \
+             dot-separated labels of letters, digits and hyphens)"
+        );
+        // Written out, an empty allowlist still means "anyone".
+        assert!(
+            check(&relay(
+                "  sender_allowlist: []\n  recipient_allowlist: {}\n"
+            ))
+            .is_ok()
+        );
+        assert!(
+            check(&relay(
+                "  sender_allowlist: [Agent@Example.com]\n  recipient_allowlist:\n    \
+                 addresses: [ops@example.com]\n    domains: [Example.COM]\n"
+            ))
+            .is_ok()
+        );
     }
 
     /// A non-string `type:` reaches the message as coerced text, not

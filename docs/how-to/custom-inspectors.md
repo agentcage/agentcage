@@ -271,7 +271,7 @@ Rules for both relay types:
 
 - **Upstream TLS is implicit TLS or nothing.** `tls: true` starts the TLS handshake as soon as the connection opens (SMTPS on 465, IMAPS on 993). `tls: false` is plaintext end to end. Neither relay speaks STARTTLS: not upstream, so a submission port like 587 or IMAP on 143 does not work with `tls: true`, and not to the agent either.
 - **Rate limits are `"<count>/<unit>"`.** The unit is lowercase `sec`/`s`, `min`/`m` or `hour`/`h`, for example `"10/min"` or `"20/hour"`. Any other spelling, such as `"10/minute"`, is not accepted. `cage create` does not catch it: the relay refuses to start and logs a `relay_init_failed` audit record. `send_rate_limit` (SMTP) counts messages the upstream accepted and defaults to `"20/hour"`. `conn_rate_limit` (both) defaults to `"30/min"`.
-- **Policy keys are per protocol.** `write_mode`/`readonly`, `folder_allowlist` and `folder_denylist` apply to IMAP. `sender_allowlist`, `recipient_allowlist`, `max_message_bytes` and `max_recipients` apply to SMTP. A key on the wrong relay type is ignored.
+- **Policy keys are per protocol.** `write_mode`/`readonly`, `folder_allowlist` and `folder_denylist` apply to IMAP. `sender_allowlist`, `recipient_allowlist`, `max_message_bytes` and `max_recipients` apply to SMTP. A key on the wrong relay type is ignored. A key that neither type reads, such as a misspelt `recipient_allowlist`, is refused at `cage create`.
 
 If the agent tries to email an address outside `recipient_allowlist`, the relay refuses that `RCPT TO` with a `550`. A message whose body trips an inspector (a leaked secret, for instance) is refused with a `550` at the end of `DATA`. Both refusals are written to the egress audit log as `smtp_command` and `smtp_data` records.
 

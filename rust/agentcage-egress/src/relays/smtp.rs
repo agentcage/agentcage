@@ -15,14 +15,22 @@
 //! CONNECT         -> 220 greeting
 //! EHLO/HELO       -> 250 capability list (no STARTTLS)
 //! AUTH PLAIN/...  -> 235 (forged; the relay authenticates upstream)
-//! MAIL FROM:<a>   -> sender_allowlist; 250 / 550
-//! RCPT TO:<a>     -> recipient_allowlist; per recipient 250 / 550
+//! MAIL FROM:<a>   -> strict address syntax, 501; sender_allowlist;
+//!                    250 / 550
+//! RCPT TO:<a>     -> strict address syntax, 501; recipient_allowlist;
+//!                    per recipient 250 / 550
 //! DATA            -> 354; body to "\r\n.\r\n"; size cap, inspectors,
 //!                    then delivered upstream
 //! RSET            -> 250; transaction cleared
 //! NOOP / VRFY     -> 250 / 252
 //! QUIT            -> 221; close
 //! ```
+//!
+//! Envelope addresses are parsed with the strict RFC 5321 grammar of
+//! [`agentcage_core::relays::address`] before any policy decision, and
+//! what goes upstream is the parsed address written out again, never the
+//! cage's text. A command line with a bare CR, a bare LF or a NUL in it
+//! is refused whole.
 //!
 //! The upstream connection is opened lazily, on the first message that
 //! passes policy, and reused for the rest of the session; it
@@ -44,10 +52,11 @@ use super::{
     relay_log, s,
 };
 use crate::audit::AuditSink;
-use crate::config::{Mapping, Value};
+use crate::config::Value;
 use crate::inspect::{Action, Context, Inspector, Phase, Verdict, run_chain, shannon_entropy};
 use crate::json::Json;
-use agentcage_core::value_fmt::{kind_name, quote_text};
+use agentcage_core::relays::address::{Mailbox, parse_path_argument};
+use agentcage_core::value_fmt::quote_text;
 
 const LOGGER: &str = "agentcage.relays.smtp";
 
@@ -65,8 +74,11 @@ pub(crate) struct SmtpConfig {
     pub(crate) upstream: Upstream,
     pub(crate) user_source: String,
     pub(crate) password_source: String,
+    /// Permitted senders, each a [`Mailbox::key`].
     pub(crate) sender_allowlist: Vec<String>,
+    /// Permitted recipients, each a [`Mailbox::key`].
     pub(crate) recipient_addresses: Vec<String>,
+    /// Permitted recipient domains, lower-cased.
     pub(crate) recipient_domains: Vec<String>,
     pub(crate) max_message_bytes: i64,
     pub(crate) max_recipients: i64,
@@ -76,27 +88,31 @@ pub(crate) struct SmtpConfig {
     pub(crate) bypass: Vec<String>,
 }
 
-/// `[s.lower() for s in (value or [])]`.
-fn lowered(value: Option<&Value>) -> Result<Vec<String>, String> {
-    let Some(v) = value.filter(|v| agentcage_core::yaml::is_truthy(v)) else {
-        return Ok(Vec::new());
-    };
-    let items: Vec<&Value> = match v {
-        Value::Sequence(items) => items.iter().collect(),
-        Value::Mapping(m) => m.keys().collect(),
-        Value::String(text) => {
-            return Ok(text.chars().map(|c| c.to_lowercase().collect()).collect());
-        }
-        other => return Err(format!("'{}' object is not iterable", kind_name(other))),
-    };
-    items
+/// A list of strings from the policy. The allowlists were validated just
+/// before, so anything else here is a bug, and is an error rather than an
+/// empty list (which would mean "anyone").
+fn strings<'a>(value: Option<&'a Value>, what: &str) -> Result<Vec<&'a str>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Sequence(items)) => items
+            .iter()
+            .map(|item| match item {
+                Value::String(text) => Ok(text.as_str()),
+                _ => Err(format!("{what} entries must be strings")),
+            })
+            .collect(),
+        Some(_) => Err(format!("{what} must be a list")),
+    }
+}
+
+/// The addresses of an allowlist as the keys the relay compares.
+fn address_keys(value: Option<&Value>, what: &str) -> Result<Vec<String>, String> {
+    strings(value, what)?
         .into_iter()
-        .map(|item| match item {
-            Value::String(text) => Ok(text.to_lowercase()),
-            other => Err(format!(
-                "'{}' object has no attribute 'lower'",
-                kind_name(other)
-            )),
+        .map(|text| {
+            Mailbox::parse(text)
+                .map(|mailbox| mailbox.key())
+                .map_err(|e| format!("{what}: {} is not an address ({e})", quote_text(text)))
         })
         .collect()
 }
@@ -110,22 +126,27 @@ impl SmtpConfig {
         let auth = mapping_or_empty(entry.get("auth"))?;
         let policy = mapping_or_empty(entry.get("policy"))?;
         let pget = |key: &str| policy.and_then(|p| p.get(key));
+        // The host validated this entry, and so did the relay manager.
+        // The allowlists are checked here again all the same: an empty
+        // one means "anyone", so a key or an entry this loader would
+        // skip must stop the relay, not open it.
+        if let Some(policy) = policy {
+            let at = format!("protocol_relays[{name}]");
+            agentcage_core::relays::validate_policy_keys(policy, &at)
+                .and_then(|()| agentcage_core::relays::validate_policy_allowlists(policy, &at))
+                .map_err(|e| e.to_string())?;
+        }
+        let sender_allowlist = address_keys(pget("sender_allowlist"), "sender_allowlist")?;
         // A bare list is shorthand for `{addresses: [...]}`.
-        let rcpt = match pget("recipient_allowlist") {
-            Some(Value::Sequence(items)) if !items.is_empty() => {
-                let mut m = Mapping::new();
-                m.insert(
-                    Value::String("addresses".into()),
-                    Value::Sequence(items.clone()),
-                );
-                Some(m)
-            }
-            other => mapping_or_empty(other)?.cloned(),
+        let (addresses, domains) = match pget("recipient_allowlist") {
+            Some(Value::Mapping(m)) => (m.get("addresses"), m.get("domains")),
+            list => (list, None),
         };
-        let rget = |key: &str| rcpt.as_ref().and_then(|r| r.get(key));
-        let sender_allowlist = lowered(pget("sender_allowlist"))?;
-        let recipient_addresses = lowered(rget("addresses"))?;
-        let recipient_domains = lowered(rget("domains"))?;
+        let recipient_addresses = address_keys(addresses, "recipient_allowlist.addresses")?;
+        let recipient_domains: Vec<String> = strings(domains, "recipient_allowlist.domains")?
+            .into_iter()
+            .map(str::to_ascii_lowercase)
+            .collect();
         let int_or = |key: &str, default: i64| match pget(key) {
             Some(v) => super::coerce_int(v),
             None => Ok(default),
@@ -165,25 +186,39 @@ impl SmtpConfig {
 
 // ── Pure helpers ────────────────────────────────────────
 
-/// The address in a `MAIL FROM:` / `RCPT TO:` argument: the first
-/// `<...>`, else a bare address with an `@` (RFC 5321 lenient handling).
+/// The address in a `MAIL FROM:` / `RCPT TO:` argument, in the form the
+/// relay forwards: `None` for the null path `<>` and for anything that is
+/// not exactly one RFC 5321 path with valid parameters.
 #[must_use]
 pub fn extract_address(arg: &str) -> Option<String> {
-    // `<([^>]+)>`, searched: the first `<` followed by at least one
-    // non-`>` and a `>` (an empty `<>` moves on to the next `<`).
-    let mut from = 0;
-    while let Some(open) = arg[from..].find('<').map(|i| i + from) {
-        let rest = &arg[open + 1..];
-        match rest.find('>') {
-            Some(0) => from = open + 1,
-            Some(close) => {
-                return Some(rest[..close].trim_matches(super::is_strip_space).to_owned());
-            }
-            None => break,
-        }
-    }
-    let s = arg.trim_matches(super::is_strip_space);
-    (!s.is_empty() && s.contains('@')).then(|| s.to_owned())
+    parse_path_argument(arg.as_bytes())
+        .ok()?
+        .mailbox
+        .map(|mailbox| mailbox.address())
+}
+
+/// What is wrong with a command line's bytes, if anything: a CR, LF or
+/// NUL inside it. `line` is the command without its line ending. Such a
+/// byte never belongs in a command, and a server that ends lines at a
+/// bare CR or LF would read what follows it as a second command.
+fn forbidden_byte(line: &[u8]) -> Option<&'static str> {
+    line.iter().find_map(|b| match b {
+        b'\r' => Some("bare CR in command line"),
+        b'\n' => Some("bare LF in command line"),
+        0 => Some("NUL in command line"),
+        _ => None,
+    })
+}
+
+/// `arg` after `keyword` (`FROM:` or `TO:`, in any case).
+fn after_keyword<'a>(arg: &'a [u8], keyword: &[u8]) -> Option<&'a [u8]> {
+    let (head, rest) = arg.split_at_checked(keyword.len())?;
+    head.eq_ignore_ascii_case(keyword).then_some(rest)
+}
+
+/// A cage's argument as an audit record shows it: lossy text, cut short.
+fn shown(arg: &[u8]) -> String {
+    String::from_utf8_lossy(arg).chars().take(200).collect()
 }
 
 /// `text` with each non-empty credential replaced by `[redacted]`.
@@ -676,7 +711,18 @@ impl Inner {
                 return Ok(());
             }
             // Commands are case-insensitive; arguments may not be.
-            let stripped = trim_crlf(&line);
+            let stripped = without_line_ending(&line);
+            if let Some(reason) = forbidden_byte(stripped) {
+                self.emit(vec![
+                    ("kind", s("smtp_command")),
+                    ("relay", s(name)),
+                    ("decision", s("blocked")),
+                    ("argument", s(shown(stripped))),
+                    ("reason", s(reason)),
+                ]);
+                write_line(w, format!("500 5.5.2 {reason}").as_bytes()).await?;
+                continue;
+            }
             let (cmd_b, arg_b) = match stripped.iter().position(|&b| b == b' ') {
                 Some(i) => (&stripped[..i], &stripped[i + 1..]),
                 None => (stripped, &b""[..]),
@@ -739,27 +785,40 @@ impl Inner {
                     write_line(w, b"252 cannot VRFY user, but will accept for delivery").await?;
                 }
                 "MAIL" => {
-                    if !arg_upper.starts_with("FROM:") {
+                    let Some(path) = after_keyword(arg_b, b"FROM:") else {
                         write_line(w, b"501 syntax: MAIL FROM:<address>").await?;
                         continue;
-                    }
-                    let sender =
-                        extract_address(char_slice(&arg, 5).trim_matches(super::is_strip_space));
-                    if let Some(reason) = self.sender_decision(sender.as_deref()) {
+                    };
+                    // Parsed before any policy decision; the parameters
+                    // are checked for syntax and, as before, not passed
+                    // on.
+                    let sender = match parse_path_argument(path) {
+                        Ok(parsed) => parsed.mailbox,
+                        Err(e) => {
+                            self.malformed("MAIL", path, e.reason());
+                            write_line(
+                                w,
+                                format!("501 5.1.7 malformed sender address: {e}").as_bytes(),
+                            )
+                            .await?;
+                            continue;
+                        }
+                    };
+                    if let Some(reason) = self.sender_decision(sender.as_ref()) {
                         write_line(w, format!("550 {reason}").as_bytes()).await?;
                         continue;
                     }
                     txn = Transaction {
-                        sender: sender.unwrap_or_default(),
+                        sender: sender.map_or_default(|m| m.address()),
                         ..Transaction::default()
                     };
                     write_line(w, b"250 2.1.0 sender ok").await?;
                 }
                 "RCPT" => {
-                    if !arg_upper.starts_with("TO:") {
+                    let Some(path) = after_keyword(arg_b, b"TO:") else {
                         write_line(w, b"501 syntax: RCPT TO:<address>").await?;
                         continue;
-                    }
+                    };
                     if txn.sender.is_empty() {
                         write_line(w, b"503 MAIL FROM first").await?;
                         continue;
@@ -783,13 +842,23 @@ impl Inner {
                         write_line(w, b"452 4.5.3 too many recipients").await?;
                         continue;
                     }
-                    let rcpt =
-                        extract_address(char_slice(&arg, 3).trim_matches(super::is_strip_space));
-                    if let Some(reason) = self.recipient_decision(rcpt.as_deref()) {
+                    let rcpt = match parse_path_argument(path) {
+                        Ok(parsed) => parsed.mailbox,
+                        Err(e) => {
+                            self.malformed("RCPT", path, e.reason());
+                            write_line(
+                                w,
+                                format!("501 5.1.3 malformed recipient address: {e}").as_bytes(),
+                            )
+                            .await?;
+                            continue;
+                        }
+                    };
+                    if let Some(reason) = self.recipient_decision(rcpt.as_ref()) {
                         write_line(w, format!("550 5.7.1 {reason}").as_bytes()).await?;
                         continue;
                     }
-                    txn.recipients.push(rcpt.unwrap_or_default());
+                    txn.recipients.push(rcpt.map_or_default(|m| m.address()));
                     write_line(w, b"250 2.1.5 recipient ok").await?;
                 }
                 "DATA" => {
@@ -1044,9 +1113,22 @@ impl Inner {
         Ok(DataRead::Body(body, oversize))
     }
 
-    fn sender_decision(&self, sender: Option<&str>) -> Option<String> {
+    /// Record a `MAIL` or `RCPT` whose argument did not parse.
+    fn malformed(&self, command: &str, arg: &[u8], reason: &str) {
+        self.emit(vec![
+            ("kind", s("smtp_command")),
+            ("relay", s(self.cfg.name.as_str())),
+            ("command", s(command)),
+            ("decision", s("blocked")),
+            ("argument", s(shown(arg))),
+            ("reason", s(format!("malformed address: {reason}"))),
+        ]);
+    }
+
+    /// Why `sender` (`None`: the null path `<>`) may not send, if so.
+    fn sender_decision(&self, sender: Option<&Mailbox>) -> Option<String> {
         let name = self.cfg.name.as_str();
-        let Some(sender) = sender.filter(|s| !s.is_empty()) else {
+        let Some(sender) = sender else {
             self.emit(vec![
                 ("kind", s("smtp_command")),
                 ("relay", s(name)),
@@ -1056,25 +1138,31 @@ impl Inner {
             ]);
             return Some("missing or malformed sender".to_owned());
         };
-        if self.cfg.sender_allowlist.is_empty()
-            || self.cfg.sender_allowlist.contains(&sender.to_lowercase())
+        if self.cfg.sender_allowlist.is_empty() || self.cfg.sender_allowlist.contains(&sender.key())
         {
             return None;
         }
+        let sender = sender.address();
         self.emit(vec![
             ("kind", s("smtp_command")),
             ("relay", s(name)),
             ("command", s("MAIL")),
             ("decision", s("blocked")),
-            ("sender", s(sender)),
+            ("sender", s(sender.as_str())),
             ("reason", s("sender not in sender_allowlist")),
         ]);
         Some(format!("sender {sender} not permitted"))
     }
 
-    fn recipient_decision(&self, rcpt: Option<&str>) -> Option<String> {
+    /// Why `rcpt` (`None`: the null path `<>`) may not be written to, if
+    /// so. Exact addresses compare by [`Mailbox::key`]; domains compare
+    /// label by label on the parsed domain. A domain entry does not cover
+    /// a local part with a routing character (`user%other@domain`): the
+    /// upstream may deliver that somewhere else, so it has to be listed
+    /// as an address.
+    fn recipient_decision(&self, rcpt: Option<&Mailbox>) -> Option<String> {
         let name = self.cfg.name.as_str();
-        let Some(rcpt) = rcpt.filter(|r| !r.is_empty()) else {
+        let Some(rcpt) = rcpt else {
             self.emit(vec![
                 ("kind", s("smtp_command")),
                 ("relay", s(name)),
@@ -1089,24 +1177,24 @@ impl Inner {
         if addrs.is_empty() && domains.is_empty() {
             return None;
         }
-        let rl = rcpt.to_lowercase();
-        if addrs.contains(&rl) {
+        let in_domain = domains.iter().any(|d| rcpt.in_domain(d));
+        let routed = in_domain && rcpt.has_routing_local_part();
+        if addrs.contains(&rcpt.key()) || (in_domain && !routed) {
             return None;
         }
-        let domain = rl.rsplit_once('@').map_or("", |(_, d)| d);
-        if domains
-            .iter()
-            .any(|d| domain == d || domain.ends_with(&format!(".{d}")))
-        {
-            return None;
-        }
+        let reason = if routed {
+            "recipient local part has %, ! or @, which a domain entry does not cover"
+        } else {
+            "recipient not in recipient_allowlist"
+        };
+        let rcpt = rcpt.address();
         self.emit(vec![
             ("kind", s("smtp_command")),
             ("relay", s(name)),
             ("command", s("RCPT")),
             ("decision", s("blocked")),
-            ("recipient", s(rcpt)),
-            ("reason", s("recipient not in recipient_allowlist")),
+            ("recipient", s(rcpt.as_str())),
+            ("reason", s(reason)),
         ]);
         Some(format!("recipient {rcpt} not permitted"))
     }
@@ -1224,17 +1312,13 @@ enum DataRead {
     Shutdown,
 }
 
-/// `arg[n:]`, by characters, not bytes.
-fn char_slice(text: &str, n: usize) -> &str {
-    text.char_indices().nth(n).map_or("", |(i, _)| &text[i..])
-}
-
-fn trim_crlf(data: &[u8]) -> &[u8] {
-    let end = data
-        .iter()
-        .rposition(|&b| b != b'\r' && b != b'\n')
-        .map_or(0, |i| i + 1);
-    &data[..end]
+/// A command line without its one line ending: CRLF, or the bare LF
+/// lenient clients end a command with. Any other CR or LF stays in, for
+/// [`forbidden_byte`] to refuse.
+fn without_line_ending(line: &[u8]) -> &[u8] {
+    line.strip_suffix(b"\r\n")
+        .or_else(|| line.strip_suffix(b"\n"))
+        .unwrap_or(line)
 }
 
 // ── The upstream client ─────────────────────────────────

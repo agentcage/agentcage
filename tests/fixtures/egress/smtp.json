@@ -308,7 +308,7 @@
   },
   {
    "arg": "<> <real@example.com>",
-   "address": "real@example.com"
+   "address": null
   },
   {
    "arg": "noat",
@@ -316,19 +316,19 @@
   },
   {
    "arg": "<a<b@example.com>",
-   "address": "a<b@example.com"
+   "address": null
   },
   {
    "arg": "  < spaced@example.com >  ",
-   "address": "spaced@example.com"
+   "address": null
   },
   {
    "arg": "<unterminated@example.com",
-   "address": "<unterminated@example.com"
+   "address": null
   },
   {
    "arg": "x <y@z> <w@v>",
-   "address": "y@z"
+   "address": null
   }
  ],
  "sessions": [
@@ -862,7 +862,7 @@
      ],
      [
       [
-       "550 missing or malformed sender\r\n"
+       "501 5.1.7 malformed sender address: no @domain\r\n"
       ]
      ],
      [
@@ -894,7 +894,8 @@
       "relay": "test-smtp",
       "command": "MAIL",
       "decision": "blocked",
-      "reason": "missing sender"
+      "argument": "noat",
+      "reason": "malformed address: no @domain"
      }
     ],
     "contexts": []

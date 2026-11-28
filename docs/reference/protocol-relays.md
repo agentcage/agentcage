@@ -233,15 +233,28 @@ The upstream login is `EHLO agentcage.local` followed by `AUTH PLAIN`. That conn
 
 | Key | Default | Accepted values |
 | :-- | :-- | :-- |
-| `policy.sender_allowlist` | `[]` (any sender) | A list of addresses. `MAIL FROM` is refused (`550`) unless it matches one exactly, case-insensitive. |
-| `policy.recipient_allowlist` | `{}` (any recipient) | A mapping with `addresses` (exact, case-insensitive) and `domains` (the domain or any subdomain: `example.com` matches `ops.example.com`). A plain list is shorthand for `addresses`. Each `RCPT TO` that matches neither is refused (`550 5.7.1`). |
+| `policy.sender_allowlist` | `[]` (any sender) | A list of addresses (`user@example.com`). `MAIL FROM` is refused (`550`) unless it matches one exactly, case-insensitive. |
+| `policy.recipient_allowlist` | `{}` (any recipient) | A mapping with `addresses` (exact, case-insensitive) and `domains` (the domain or any subdomain, compared label by label: `example.com` matches `ops.example.com` and not `badexample.com`). A plain list is shorthand for `addresses`. No other key is accepted. Each `RCPT TO` that matches neither is refused (`550 5.7.1`). A recipient at an address literal (`user@[192.0.2.1]`) matches no domain. Neither does one whose local part has `%`, `!` or a quoted `@` (`user%other.test@example.com`), because some mail servers route such an address on to the other domain: list it under `addresses` if you need it. |
 | `policy.max_recipients` | `10` | Recipients per message. The one over the cap gets `452 4.5.3`. |
 | `policy.max_message_bytes` | `5242880` (5 MiB) | Message size after dot-unstuffing. Larger messages get `552 5.3.4`. |
 | `policy.send_rate_limit` | `"20/hour"` | A [rate string](#rate-strings). Over the limit, `DATA` gets `451 4.7.0`. A message that is not delivered (too large, blocked by an inspector, refused upstream, or timed out) gives its slot back, so the limit counts deliveries the upstream accepted. |
 | `policy.bypass_inspectors_for_allowlisted` | `[secrets, entropy, content-type]` | Inspector names skipped when a `recipient_allowlist` is set. Recipients outside the allowlist were already refused, so every remaining one matched it. `[]` keeps every inspector on for trusted recipients too. With no recipient allowlist, nothing is skipped. |
 | `policy.idle_timeout_seconds` | `300` | Applies to every read from the cage and from the upstream. An idle cage gets `421 4.4.2` and the connection closes. A stalled `DATA` gets `451 4.4.2`. |
 
-With neither `sender_allowlist` nor `recipient_allowlist` set, the relay sends mail from any sender to any recipient. Set both.
+With neither `sender_allowlist` nor `recipient_allowlist` set, the relay sends mail from any sender to any recipient. Set both. An empty list also means "anyone". A misspelt key can't produce one by accident: see [Validation](#validation).
+
+### Envelope addresses
+
+The relay parses the address in `MAIL FROM` and `RCPT TO` before it applies the allowlists, and accepts exactly one RFC 5321 mailbox:
+
+- The form is `<local@domain>`. A bare `local@domain` without the angle brackets is also accepted, and so are spaces between the colon and the address.
+- The local part is a dot-atom (`first.last`, `user+tag`) or a quoted string (`"odd name"`). It may hold non-ASCII characters. Quotes that are not needed are dropped, so `"ops"@example.com` and `ops@example.com` are the same address.
+- The domain is dot-separated labels of ASCII letters, digits and hyphens, without a trailing dot. Write an internationalised domain in its `xn--` form. An address literal (`[192.0.2.1]`, `[IPv6:2001:db8::1]`) is accepted.
+- ESMTP parameters after the address (`SIZE=1000`, `BODY=8BITMIME`, `SMTPUTF8`) must each be `KEYWORD` or `KEYWORD=value`. The relay checks their syntax and does not pass them upstream.
+
+Anything else gets `501` and is not added to the transaction: a comment, whitespace or a control character in the address, a second `@`, text after the closing `>`, a source route (`<@relay:user@domain>`), or bytes that are not UTF-8. The null sender `MAIL FROM:<>` gets `550`. A command line with a bare CR, a bare LF or a NUL in it gets `500 5.5.2`, whatever the command.
+
+The relay sends the upstream the address it parsed, written as `MAIL FROM:<local@domain>` or `RCPT TO:<local@domain>`, never the text the cage sent.
 
 Every message body goes through the egress's inspector chain before it is forwarded. That's the same chain HTTP requests use, minus the domain inspector (`recipient_allowlist` does that job here). The `secrets` inspector blocks on relays unless `secrets.action` says otherwise. A block answers `550 5.7.0 <reason>`. A `flag` delivers the message and records `smtp_data_flag`.
 
@@ -259,7 +272,8 @@ Commands before `EHLO`/`HELO` get `503`. If the upstream fails during delivery, 
 - **Required keys:** `name`, `type` or `listen` is missing or empty, or `type` is not `imap` or `smtp`.
 - **Upstream:** `upstream` has no `host`, its `port` is outside `1`–`65535`, or the port is a YAML boolean.
 - **TLS:** `ca_file` and `ca_pem` are both set, `ca_pem` holds no `-----BEGIN CERTIFICATE-----` block, or `ca_file`, `ca_pem` or `tls_servername` is set with `tls: false`.
-- **Policy:** `policy` is not a mapping, `write_mode` is not one of the three modes, `readonly` contradicts `write_mode`, or a folder list is not a list.
+- **Policy:** `policy` is not a mapping or has a key that neither relay type reads (a misspelt `recipient_allowlist`, for example), `write_mode` is not one of the three modes, `readonly` contradicts `write_mode`, or a folder list is not a list.
+- **Allowlists:** `sender_allowlist` is not a list, `recipient_allowlist` is neither a list nor a mapping, or it has a key other than `addresses` and `domains`. An entry is not a string, an address entry is not `local@domain`, or a domain entry is not a plain domain (`*.example.com`, `.example.com` and `example.com.` are refused: `example.com` already covers its subdomains).
 - **Credentials:** a credential source names an unknown scheme, uses `cmd:` or `podman:`, or has an empty `NAME`.
 - **Rate limits:** `conn_rate_limit` or `send_rate_limit` is not a [rate string](#rate-strings).
 - **Ports:** the listen port collides with an inspected `ports.tcp.allow` port.
@@ -280,7 +294,7 @@ Relays write structured records to the egress audit stream, the same one HTTP de
 | `imap_command` | `allowed` | A forwarded command, recorded only while allowed-request logging is on (`logging.allowed_requests`, off by default). |
 | `imap_upstream_unreachable` | none | The upstream connection failed. Carries `upstream` and `error`. |
 | `smtp_command` | `intercepted` | The cage sent `AUTH`. |
-| `smtp_command` | `blocked` | A refused sender or recipient, too many recipients, the send rate limit, an oversize message or a `DATA` timeout. Carries `command`, `reason`, and the `sender` / `recipient` where relevant. |
+| `smtp_command` | `blocked` | A refused sender or recipient, a malformed address, a command line with a bare CR, LF or NUL, too many recipients, the send rate limit, an oversize message or a `DATA` timeout. Carries `command`, `reason`, and the `sender` / `recipient` where relevant. A malformed address or command line carries `argument` instead: the first 200 characters of what the cage sent. |
 | `smtp_session` | `closed` | The cage was idle past `idle_timeout_seconds`. |
 | `smtp_data` | `allowed` | Delivered. Recorded while allowed-request logging is on (`logging.allowed_requests`, off by default), and always for a message an inspector flagged. Carries `sender`, `recipients` (those the upstream accepted), `recipients_rejected_upstream`, `size` and `upstream_status`. |
 | `smtp_data` | `blocked` | An inspector blocked the body. Carries `inspector`, `reason`, `severity`, `sender`, `recipients` and `size`. |
