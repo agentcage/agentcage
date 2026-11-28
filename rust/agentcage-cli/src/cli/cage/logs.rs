@@ -81,8 +81,7 @@ fn run(ctx: &Ctx, matches: &ArgMatches) -> Result<ExitCode, ExitCode> {
     // both, and the order is the order the units reach journalctl's argv.
     let selected: Vec<String> = matches
         .get_many::<String>("services")
-        .map(|values| values.cloned().collect())
-        .unwrap_or_default();
+        .map_or_default(|values| values.cloned().collect());
     let selected: Vec<String> = if selected.is_empty() {
         crate::cli::args::SERVICES
             .iter()

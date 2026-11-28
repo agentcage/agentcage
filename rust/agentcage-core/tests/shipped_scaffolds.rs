@@ -301,8 +301,7 @@ fn rendered(scaffold: &str) -> Value {
 fn strs(value: &Value) -> Vec<&str> {
     value
         .as_sequence()
-        .map(|s| s.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default()
+        .map_or_default(|s| s.iter().filter_map(Value::as_str).collect())
 }
 
 fn tmpfs_targets(cfg: &Value) -> Vec<&str> {

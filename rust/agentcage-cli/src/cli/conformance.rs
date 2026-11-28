@@ -193,8 +193,7 @@ fn built() -> Command {
 fn long_help_of(cmd: &Command) -> String {
     cmd.get_long_about()
         .or_else(|| cmd.get_about())
-        .map(ToString::to_string)
-        .unwrap_or_default()
+        .map_or_default(ToString::to_string)
 }
 
 // ── tree navigation ─────────────────────────────────────────────────
@@ -304,7 +303,7 @@ fn every_help_text_matches_the_recorded_surface() {
 
         let first_line = expected.lines().next().unwrap_or_default();
         assert_eq!(
-            cmd.get_about().map(ToString::to_string).unwrap_or_default(),
+            cmd.get_about().map_or_default(ToString::to_string),
             first_line,
             "`{label}` summary line (what the parent's Commands listing prints)"
         );
@@ -493,14 +492,11 @@ fn check_default_and_choices(where_: &str, click: &Value, arg: &Arg) {
         Some(value) => assert_eq!(actual_default, vec![value], "{where_} default"),
     }
 
-    let expected_choices: Vec<String> = click["type"]["choices"]
-        .as_array()
-        .map(|c| {
-            c.iter()
-                .map(|v| v.as_str().expect("choice").to_string())
-                .collect()
-        })
-        .unwrap_or_default();
+    let expected_choices: Vec<String> = click["type"]["choices"].as_array().map_or_default(|c| {
+        c.iter()
+            .map(|v| v.as_str().expect("choice").to_string())
+            .collect()
+    });
     let actual_choices: Vec<String> = arg
         .get_possible_values()
         .iter()
@@ -616,10 +612,7 @@ fn the_aliases_help_section_is_reproduced() {
             .map(|v| v.as_str().expect("path element").to_string())
             .collect();
         let cmd = find(&root, &path).expect("node exists");
-        let after = cmd
-            .get_after_help()
-            .map(ToString::to_string)
-            .unwrap_or_default();
+        let after = cmd.get_after_help().map_or_default(ToString::to_string);
 
         if aliases.is_empty() {
             assert!(
@@ -812,8 +805,7 @@ fn read_param(matches: &clap::ArgMatches, dest: &str, expected: &Value) -> Value
                 .try_get_many::<String>(dest)
                 .ok()
                 .flatten()
-                .map(|values| values.map(|v| Value::String(v.clone())).collect())
-                .unwrap_or_default(),
+                .map_or_default(|values| values.map(|v| Value::String(v.clone())).collect()),
         ),
         Value::String(_) => matches
             .try_get_one::<String>(dest)

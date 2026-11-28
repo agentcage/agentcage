@@ -319,8 +319,7 @@ fn to_command(argv: &[String]) -> Command {
 fn many(matches: &ArgMatches, id: &str) -> Vec<String> {
     matches
         .get_many::<String>(id)
-        .map(|values| values.cloned().collect())
-        .unwrap_or_default()
+        .map_or_default(|values| values.cloned().collect())
 }
 
 #[cfg(test)]

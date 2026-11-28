@@ -379,7 +379,7 @@ pub fn plan(cfg: &Config, plugins: &dyn PluginLoader) -> Result<(Vec<Slot>, Vec<
                 kind_name(entry)
             ));
         };
-        let name = entry.get("name").map(coerce_to_string).unwrap_or_default();
+        let name = entry.get("name").map_or_default(coerce_to_string);
         let path = entry
             .get("path")
             .filter(|p| truthy(p))

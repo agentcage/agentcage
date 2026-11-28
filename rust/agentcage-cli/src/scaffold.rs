@@ -298,7 +298,7 @@ impl Scaffolds {
     /// for a scaffold without them.
     #[must_use]
     pub fn auth(&self, name: &str) -> Vec<AuthAlternative> {
-        self.meta(name).map(|meta| meta.auth).unwrap_or_default()
+        self.meta(name).map_or_default(|meta| meta.auth)
     }
 }
 

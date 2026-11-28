@@ -148,8 +148,7 @@ pub fn is_checkable(reference: &str) -> bool {
 pub fn egress_base_refs() -> BTreeSet<String> {
     let text = agentcage_assets::tree("data")
         .find(|(path, _)| *path == agentcage_assets::egress::CONTAINERFILE_REL)
-        .map(|(_, file)| String::from_utf8_lossy(file.bytes).into_owned())
-        .unwrap_or_default();
+        .map_or_default(|(_, file)| String::from_utf8_lossy(file.bytes).into_owned());
     crate::deploy::containerfile_text_image_refs(&text, &[])
         .into_iter()
         .filter(|reference| is_checkable(reference))

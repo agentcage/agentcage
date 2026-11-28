@@ -28,8 +28,7 @@ fn run(ctx: &Ctx, matches: &ArgMatches) -> Result<(), ExitCode> {
         .clone();
     let keys: Vec<String> = matches
         .get_many::<String>("keys")
-        .map(|values| values.cloned().collect())
-        .unwrap_or_default();
+        .map_or_default(|values| values.cloned().collect());
 
     check_cage(ctx, &name, false)?;
 

@@ -682,11 +682,7 @@ fn run_seeding(
         "seeding failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    Some(
-        fs::read_to_string(&log)
-            .map(|t| t.lines().map(str::to_owned).collect())
-            .unwrap_or_default(),
-    )
+    Some(fs::read_to_string(&log).map_or_default(|t| t.lines().map(str::to_owned).collect()))
 }
 
 /// REGRESSION (#311): `tar xp` replays the host source's root-owned 0755

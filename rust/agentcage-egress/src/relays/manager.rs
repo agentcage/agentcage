@@ -63,8 +63,7 @@ impl Relay {
         let rtype = match entry {
             Value::Mapping(m) => m
                 .get("type")
-                .map(agentcage_core::value_fmt::coerce_to_string)
-                .unwrap_or_default(),
+                .map_or_default(agentcage_core::value_fmt::coerce_to_string),
             _ => String::new(),
         };
         match rtype.as_str() {

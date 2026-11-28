@@ -216,7 +216,7 @@ fn request_context(
 fn restore_body(req: &mut Request, ctx: &mut Context, moved: bool) {
     if moved {
         // Unshared again once the chain is done with it: no copy.
-        req.body = ctx.body_bytes.take().map(Vec::from).unwrap_or_default();
+        req.body = ctx.body_bytes.take().map_or_default(Vec::from);
     }
 }
 
@@ -419,8 +419,7 @@ impl Pipeline {
         let reason = results
             .iter()
             .find(|r| r.action == Action::Block)
-            .map(|r| r.reason.clone())
-            .unwrap_or_default();
+            .map_or_default(|r| r.reason.clone());
         let resp = json_response(403, block_body(true, &reason, &req.host));
         let mut rec = record(req, direction, Decision::Blocked, &reason, results);
         source.clone_into(&mut rec.source);
@@ -642,7 +641,7 @@ impl Pipeline {
             let ctx = context(req, &resp.headers, content.0, flow.direction);
             let (results, mut ctx) =
                 run_inspectors(&flow.live, ctx, Phase::Response, false).await?;
-            let body = ctx.body_bytes.take().map(Vec::from).unwrap_or_default();
+            let body = ctx.body_bytes.take().map_or_default(Vec::from);
             if content.1 {
                 decoded = Some(body);
             } else {
@@ -1019,12 +1018,12 @@ impl FlowHandler for Pipeline {
             Refusal::RequestBodyTooLarge { limit } => (
                 413,
                 format!("request body exceeds the egress limit of {limit} bytes"),
-                req.map(|r| r.host.clone()).unwrap_or_default(),
+                req.map_or_default(|r| r.host.clone()),
             ),
             Refusal::BodyBudgetExhausted { limit } => (
                 503,
                 UpstreamError::BodyBudgetExhausted { limit: *limit }.to_string(),
-                req.map(|r| r.host.clone()).unwrap_or_default(),
+                req.map_or_default(|r| r.host.clone()),
             ),
         };
         if let Some(req) = req {

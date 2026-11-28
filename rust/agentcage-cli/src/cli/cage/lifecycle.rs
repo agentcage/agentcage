@@ -1596,13 +1596,12 @@ fn read_domain_config(raw: &agentcage_core::yaml::Value) -> DomainReport {
         domains
             .and_then(|d| d.get(key))
             .and_then(|v| v.as_sequence())
-            .map(|items| {
+            .map_or_default(|items| {
                 items
                     .iter()
                     .filter_map(|item| item.as_str().map(str::to_owned))
                     .collect()
             })
-            .unwrap_or_default()
     };
     let has = |key: &str| domains.is_some_and(|d| d.get(key).is_some());
     let passthrough = sequence("passthrough");

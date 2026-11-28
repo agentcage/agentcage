@@ -81,15 +81,12 @@ fn manifest() -> Vec<Case> {
         .map(|case| Case {
             name: case["case"].as_str().expect("case").to_owned(),
             kind: case["kind"].as_str().expect("kind").to_owned(),
-            platform: case["platform"]
-                .as_array()
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(|item| item.as_str().map(str::to_owned))
-                        .collect()
-                })
-                .unwrap_or_default(),
+            platform: case["platform"].as_array().map_or_default(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_owned))
+                    .collect()
+            }),
             config_timeout_start_sec: case["config_timeout_start_sec"].as_i64(),
             unit_timeout_start_sec: case["unit_timeout_start_sec"].as_i64(),
         })
@@ -437,8 +434,7 @@ fn every_case_reproduces_its_units() {
                 .files
                 .iter()
                 .find(|(name, _)| name.ends_with("-cage.container"))
-                .map(|(_, body)| body.clone())
-                .unwrap_or_default();
+                .map_or_default(|(_, body)| body.clone());
             let line = format!("TimeoutStartSec={expected}");
             assert!(
                 cage_unit.lines().any(|l| l == line),

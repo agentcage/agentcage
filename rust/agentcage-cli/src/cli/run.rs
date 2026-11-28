@@ -159,12 +159,10 @@ pub(crate) fn main(ctx: &Ctx, matches: &ArgMatches) -> ExitCode {
     }
     let extra_args: Vec<String> = matches
         .get_many::<String>("extra_args")
-        .map(|values| values.cloned().collect())
-        .unwrap_or_default();
+        .map_or_default(|values| values.cloned().collect());
     let secrets: Vec<String> = matches
         .get_many::<String>("secrets")
-        .map(|values| values.cloned().collect())
-        .unwrap_or_default();
+        .map_or_default(|values| values.cloned().collect());
     let options = Options {
         scaffold: matches
             .get_one::<String>("scaffold")
@@ -1008,8 +1006,7 @@ fn store_secrets(
             .secret_injection
             .iter()
             .find(|rule| &rule.env == key)
-            .map(|rule| rule.source.split(':').next().unwrap_or_default())
-            .unwrap_or_default();
+            .map_or_default(|rule| rule.source.split(':').next().unwrap_or_default());
         let store = agentcage_cli::secrets::resolve_store(
             config,
             &host,
@@ -1311,14 +1308,12 @@ mod tests {
     }
 
     fn list(dir: &Path) -> Vec<String> {
-        std::fs::read_dir(dir)
-            .map(|entries| {
-                entries
-                    .flatten()
-                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                    .collect()
-            })
-            .unwrap_or_default()
+        std::fs::read_dir(dir).map_or_default(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
     }
 
     /// Every flag is independent; the helper keeps the tests focused.

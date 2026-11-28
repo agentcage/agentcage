@@ -59,8 +59,7 @@ fn manifest() -> Vec<(String, String, FixedHost)> {
         .map(|case| {
             let platform: Vec<&str> = case["platform"]
                 .as_array()
-                .map(|items| items.iter().filter_map(|item| item.as_str()).collect())
-                .unwrap_or_default();
+                .map_or_default(|items| items.iter().filter_map(|item| item.as_str()).collect());
             let isolation = match (platform.first(), platform.get(1)) {
                 (Some(&"Darwin"), Some(&"arm64")) => "apple-container",
                 (Some(&"Darwin"), _) => "vm",

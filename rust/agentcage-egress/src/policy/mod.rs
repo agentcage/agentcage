@@ -941,8 +941,7 @@ impl PolicyApi {
         self.env
             .now_utc()
             .checked_sub_seconds(-ttl)
-            .map(|t| t.isoformat())
-            .unwrap_or_default()
+            .map_or_default(|t| t.isoformat())
     }
 
     /// Reconcile first (so a host-side revoke already on disk cannot be

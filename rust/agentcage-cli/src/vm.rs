@@ -660,8 +660,7 @@ impl<'a> VmBackend<'a> {
             let body = fs::read(&path).map_err(BackendError::Assets)?;
             let filename = path
                 .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
+                .map_or_default(|name| name.to_string_lossy().into_owned());
             instance.exec(
                 &bash_c(&format!(
                     "echo '{}' | base64 -d > {}/{}",
@@ -820,22 +819,19 @@ impl<'a> VmBackend<'a> {
         // --- systemd-creds encrypted blobs ---
         let creds_dir = self.paths.creds_dir(name);
         if creds_dir.is_dir() {
-            let mut files: Vec<PathBuf> = fs::read_dir(&creds_dir)
-                .map(|entries| {
-                    entries
-                        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-                        .filter(|path| path.extension().is_some_and(|ext| ext == "cred"))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let mut files: Vec<PathBuf> = fs::read_dir(&creds_dir).map_or_default(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                    .filter(|path| path.extension().is_some_and(|ext| ext == "cred"))
+                    .collect()
+            });
             // `Path.iterdir()` order is the filesystem's; sorted here
             // for the same reason `push_quadlets` sorts.
             files.sort();
             for cred in files {
                 let key = cred
                     .file_stem()
-                    .map(|stem| stem.to_string_lossy().into_owned())
-                    .unwrap_or_default();
+                    .map_or_default(|stem| stem.to_string_lossy().into_owned());
                 let secret = format!("{name}.{key}");
                 match self.bridge_one_cred(&instance, &cred, &secret) {
                     Ok(()) => out
@@ -1736,8 +1732,7 @@ impl<'a> VmBackend<'a> {
         let declared = &config.container.build.containerfile;
         let basename = Path::new(declared)
             .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
+            .map_or_default(|name| name.to_string_lossy().into_owned());
         let state_dir = self.paths.deployment_dir(deploy_name);
 
         let mut containerfile = state_dir.join(&basename);
@@ -1774,8 +1769,7 @@ impl<'a> VmBackend<'a> {
         println!("Building {} inside VM...", config.container.image);
         let name = containerfile
             .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
+            .map_or_default(|name| name.to_string_lossy().into_owned());
         Self::exec_build(
             instance,
             &self.cage_build_argv(&config.container.image, &name, flags),
@@ -2009,8 +2003,7 @@ impl<'a> VmBackend<'a> {
     fn unit_state(instance: &LimaInstance<'_>, unit: &str) -> String {
         instance
             .exec(&Self::systemctl_argv("is-active", unit), false)
-            .map(|out| out.stdout_trimmed())
-            .unwrap_or_default()
+            .map_or_default(|out| out.stdout_trimmed())
     }
 
     /// `_wait_user_session_ready` — can rootless podman run a container

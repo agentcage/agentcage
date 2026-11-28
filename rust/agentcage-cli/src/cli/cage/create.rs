@@ -48,8 +48,7 @@ fn run(ctx: &Ctx, matches: &ArgMatches) -> Result<(), ExitCode> {
     }
     let secrets: Vec<String> = matches
         .get_many::<String>("secrets")
-        .map(|values| values.cloned().collect())
-        .unwrap_or_default();
+        .map_or_default(|values| values.cloned().collect());
 
     let mut config = load_and_validate(&config_path)?;
     warn_about_rw_host_binds(&config);

@@ -40,15 +40,12 @@ fn json_text(value: &Value) -> String {
 }
 
 fn strings(value: Option<&Value>) -> Vec<String> {
-    value
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .map(|v| v.as_str().expect("spec is a string").to_string())
-                .collect()
-        })
-        .unwrap_or_default()
+    value.and_then(Value::as_array).map_or_default(|items| {
+        items
+            .iter()
+            .map(|v| v.as_str().expect("spec is a string").to_string())
+            .collect()
+    })
 }
 
 fn mount_pairs(value: &Value) -> Vec<MountTarget> {

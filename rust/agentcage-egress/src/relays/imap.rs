@@ -1398,8 +1398,7 @@ impl Inner {
 
         let tag = split_ws(&line, Some(1))
             .first()
-            .map(|t| t.to_vec())
-            .unwrap_or_default();
+            .map_or_default(|t| t.to_vec());
         let command = command_name(&line);
         let counted = split_ws(&line, Some(2)).len() >= 2;
         let mut first = true;
