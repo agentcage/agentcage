@@ -10,7 +10,13 @@
 //!   (zlib, else raw), `deflateraw`, `br`, `zstd`, `identity` and `none`.
 //!   Anything else, including stacked encodings (`gzip, br`) and
 //!   `x-gzip`, is an error, as it always was, and the
-//!   pipeline fails closed on it (plan D1).
+//!   pipeline fails closed on it (plan D1). This is the lenient view, for
+//!   bodies that come from an upstream server.
+//! * [`decoded_request_body`] is the same for a body the cage sends, but
+//!   [`Strictness::Strict`]: the request is forwarded raw, so the decoded
+//!   view must be exactly what the upstream's decoder will produce, and a
+//!   body that leaves room for disagreement (bytes after the end of the
+//!   stream, a stream cut short, a zstd skippable frame) is an error.
 //! * [`get_text`] turns the decoded body into text the way
 //!   `get_text(strict=False)` did: a byte-order mark wins, then the
 //!   `charset` parameter, then `utf-8` for JSON, HTML (unless a `<meta>`
@@ -68,7 +74,31 @@ impl std::fmt::Display for DecodeError {
 
 impl std::error::Error for DecodeError {}
 
-/// The body with its `Content-Encoding` removed.
+/// How much slack a decoder gives a body that is not exactly one
+/// well-formed stream.
+///
+/// The egress inspects a decoded copy of a body and forwards the raw
+/// bytes, so whatever the decoder skips, the inspectors never see.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Strictness {
+    /// For a body the cage sends. The decoded bytes are everything a
+    /// conforming decoder on the other side can get out of the body:
+    /// every gzip member and every zstd frame is decoded, and bytes after
+    /// the end of the stream, a stream cut short and a zstd skippable
+    /// frame are errors.
+    Strict,
+    /// For a body an upstream server sends, as earlier releases decoded
+    /// every body (pinned by `tests/fixtures/egress/get_text.json`, and
+    /// matched by the streaming decoder in [`stream`]): only the first
+    /// gzip member is read, bytes after a gzip, zlib or raw DEFLATE
+    /// stream are ignored, a gzip or zstd stream cut short decodes as far
+    /// as it goes, and zstd skippable frames are skipped.
+    Lenient,
+}
+
+/// The body with its `Content-Encoding` removed, leniently
+/// ([`Strictness::Lenient`]): the view of a body an upstream server sent.
+/// A body the cage sends is read with [`decoded_request_body`].
 ///
 /// No header, or an empty one, returns `raw` untouched. Duplicate
 /// headers are folded with `", "` first, so two of them are a stacked
@@ -78,8 +108,36 @@ impl std::error::Error for DecodeError {}
 ///
 /// The encoding is unsupported or the body is corrupt in it.
 pub fn decoded_body<'a>(headers: &Headers, raw: &'a [u8]) -> Result<Cow<'a, [u8]>, DecodeError> {
+    decoded_body_with(headers, raw, Strictness::Lenient)
+}
+
+/// The body of a request with its `Content-Encoding` removed, strictly
+/// ([`Strictness::Strict`]): what the inspectors read is what the
+/// upstream will decode, or the body is refused.
+///
+/// # Errors
+///
+/// As [`decoded_body`], and the body is not exactly one complete stream
+/// in its encoding.
+pub fn decoded_request_body<'a>(
+    headers: &Headers,
+    raw: &'a [u8],
+) -> Result<Cow<'a, [u8]>, DecodeError> {
+    decoded_body_with(headers, raw, Strictness::Strict)
+}
+
+/// [`decoded_body`] with the strictness named.
+///
+/// # Errors
+///
+/// As [`decoded_body`]; see [`Strictness`] for what counts as corrupt.
+pub fn decoded_body_with<'a>(
+    headers: &Headers,
+    raw: &'a [u8],
+    strictness: Strictness,
+) -> Result<Cow<'a, [u8]>, DecodeError> {
     match headers.get("content-encoding") {
-        Some(ce) if !ce.is_empty() => decode_content(raw, &ce),
+        Some(ce) if !ce.is_empty() => decode_content_with(raw, &ce, strictness),
         _ => Ok(Cow::Borrowed(raw)),
     }
 }
@@ -92,12 +150,27 @@ pub fn decoded_body_lenient<'a>(headers: &Headers, raw: &'a [u8]) -> Cow<'a, [u8
     decoded_body(headers, raw).unwrap_or(Cow::Borrowed(raw))
 }
 
-/// Remove one named Content-Encoding (matched case-insensitively).
+/// Remove one named Content-Encoding (matched case-insensitively),
+/// leniently.
 ///
 /// # Errors
 ///
 /// As [`decoded_body`].
 pub fn decode_content<'a>(raw: &'a [u8], encoding: &str) -> Result<Cow<'a, [u8]>, DecodeError> {
+    decode_content_with(raw, encoding, Strictness::Lenient)
+}
+
+/// [`decode_content`] with the strictness named.
+///
+/// # Errors
+///
+/// As [`decoded_body_with`].
+pub fn decode_content_with<'a>(
+    raw: &'a [u8],
+    encoding: &str,
+    strictness: Strictness,
+) -> Result<Cow<'a, [u8]>, DecodeError> {
+    let strict = strictness == Strictness::Strict;
     let encoding = encoding.to_lowercase();
     let corrupt = |detail: String| DecodeError::Corrupt {
         encoding: encoding.clone(),
@@ -105,10 +178,11 @@ pub fn decode_content<'a>(raw: &'a [u8], encoding: &str) -> Result<Cow<'a, [u8]>
     };
     match encoding.as_str() {
         "none" | "identity" => Ok(Cow::Borrowed(raw)),
-        "gzip" => decode_gzip(raw).map(Cow::Owned).map_err(corrupt),
-        "deflate" | "deflateraw" => decode_deflate(raw).map(Cow::Owned).map_err(corrupt),
+        "gzip" => decode_gzip(raw, strict).map(Cow::Owned).map_err(corrupt),
+        "deflate" | "deflateraw" => decode_deflate(raw, strict).map(Cow::Owned).map_err(corrupt),
+        // Strict either way: one complete stream, nothing after it.
         "br" => decode_brotli(raw).map(Cow::Owned).map_err(corrupt),
-        "zstd" => decode_zstd(raw).map(Cow::Owned).map_err(corrupt),
+        "zstd" => decode_zstd(raw, strict).map(Cow::Owned).map_err(corrupt),
         _ => Err(DecodeError::Unsupported(encoding.clone())),
     }
 }
@@ -153,15 +227,19 @@ fn adler32(data: &[u8]) -> u32 {
     (b << 16) | a
 }
 
-/// A zlib stream. `lenient` is the streaming decoder's view (a stream
-/// cut short decodes as far as it goes, the checksum unchecked); strict
-/// is the one-shot decoder's (it must be complete).
-fn inflate_zlib(input: &[u8], lenient: bool) -> Result<Vec<u8>, String> {
+const TRUNCATED: &str = "incomplete or truncated stream";
+const TRAILING: &str = "trailing data after the end of the stream";
+
+/// A zlib stream. `truncated_ok` is the streaming decoder's view (a
+/// stream cut short decodes as far as it goes, the checksum unchecked);
+/// without it the stream must be complete, as for the one-shot decoder.
+/// `trailing_ok` ignores whatever follows the checksum.
+fn inflate_zlib(input: &[u8], truncated_ok: bool, trailing_ok: bool) -> Result<Vec<u8>, String> {
     let truncated = |out: Vec<u8>| {
-        if lenient {
+        if truncated_ok {
             Ok(out)
         } else {
-            Err("incomplete or truncated stream".to_owned())
+            Err(TRUNCATED.to_owned())
         }
     };
     if input.len() < 2 {
@@ -192,43 +270,76 @@ fn inflate_zlib(input: &[u8], lenient: bool) -> Result<Vec<u8>, String> {
     if adler32(&out) != want {
         return Err("incorrect data check".into());
     }
+    if !trailing_ok && trailer.len() > 4 {
+        return Err(TRAILING.into());
+    }
     Ok(out)
 }
 
-/// `gzip`: zlib's automatic header detection, streaming. A gzip member
-/// or a zlib stream; only the first member is read, trailing bytes are
-/// ignored, and a stream cut short (even mid-header) decodes as far as it
-/// goes without an error.
-fn decode_gzip(input: &[u8]) -> Result<Vec<u8>, String> {
-    if input.len() < 2 {
-        return Ok(Vec::new());
-    }
-    if input[..2] != [0x1f, 0x8b] {
-        return inflate_zlib(input, true);
-    }
-    let Some(body) = gzip_header_len(input)? else {
-        return Ok(Vec::new());
+/// `gzip`: a gzip member or a zlib stream (zlib's automatic header
+/// detection).
+///
+/// Lenient is the streaming reader's view: only the first member is read,
+/// trailing bytes are ignored, and a stream cut short (even mid-header)
+/// decodes as far as it goes without an error. `strict` decodes every
+/// member, as gzip decoders do (RFC 1952 section 2.2), and the body must
+/// be exactly a run of complete members, or one complete zlib stream.
+fn decode_gzip(input: &[u8], strict: bool) -> Result<Vec<u8>, String> {
+    const MAGIC: [u8; 2] = [0x1f, 0x8b];
+    let truncated = |out: Vec<u8>| {
+        if strict {
+            Err(TRUNCATED.to_owned())
+        } else {
+            Ok(out)
+        }
     };
-    let (out, end) = inflate_raw(&input[body..])?;
-    let Some(end) = end else { return Ok(out) };
-    let trailer = &input[body + end..];
-    if trailer.len() >= 4 {
-        let crc = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
-        let mut hasher = crc32fast::Hasher::new();
-        hasher.update(&out);
-        if hasher.finalize() != crc {
-            return Err("incorrect data check".into());
+    if input.is_empty() || (!strict && input.len() < 2) {
+        return Ok(Vec::new());
+    }
+    if !input.starts_with(&MAGIC) {
+        return inflate_zlib(input, !strict, !strict);
+    }
+    let mut out = Vec::new();
+    let mut rest = input;
+    loop {
+        let Some(body) = gzip_header_len(rest)? else {
+            return truncated(out);
+        };
+        let (member, end) = inflate_raw(&rest[body..])?;
+        let trailer = end.map_or(&[][..], |end| &rest[body + end..]);
+        if trailer.len() >= 4 {
+            let crc = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
+            let mut hasher = crc32fast::Hasher::new();
+            hasher.update(&member);
+            if hasher.finalize() != crc {
+                return Err("incorrect data check".into());
+            }
+        }
+        if trailer.len() >= 8 {
+            let size = u32::from_le_bytes([trailer[4], trailer[5], trailer[6], trailer[7]]);
+            // ISIZE is the length modulo 2^32.
+            #[allow(clippy::cast_possible_truncation)]
+            if size != member.len() as u32 {
+                return Err("incorrect length check".into());
+            }
+        }
+        if out.is_empty() {
+            out = member;
+        } else {
+            out.extend_from_slice(&member);
+        }
+        if trailer.len() < 8 {
+            // The member's data or its trailer is cut short.
+            return truncated(out);
+        }
+        rest = &trailer[8..];
+        if !strict || rest.is_empty() {
+            return Ok(out);
+        }
+        if !rest.starts_with(&MAGIC) {
+            return Err(TRAILING.into());
         }
     }
-    if trailer.len() >= 8 {
-        let size = u32::from_le_bytes([trailer[4], trailer[5], trailer[6], trailer[7]]);
-        // ISIZE is the length modulo 2^32.
-        #[allow(clippy::cast_possible_truncation)]
-        if size != out.len() as u32 {
-            return Err("incorrect length check".into());
-        }
-    }
-    Ok(out)
 }
 
 /// The length of a gzip member header, `None` when `input` ends inside
@@ -284,17 +395,19 @@ fn gzip_header_len(input: &[u8]) -> Result<Option<usize>, String> {
 }
 
 /// `deflate`: a complete zlib stream, else a complete raw DEFLATE
-/// stream (servers send both under this name); trailing bytes ignored.
-fn decode_deflate(input: &[u8]) -> Result<Vec<u8>, String> {
+/// stream (servers send both under this name). Trailing bytes are
+/// ignored unless `strict`, which makes them an error.
+fn decode_deflate(input: &[u8], strict: bool) -> Result<Vec<u8>, String> {
     if input.is_empty() {
         return Ok(Vec::new());
     }
-    if let Ok(out) = inflate_zlib(input, false) {
+    if let Ok(out) = inflate_zlib(input, false, !strict) {
         return Ok(out);
     }
     match inflate_raw(input)? {
+        (_, Some(end)) if strict && end != input.len() => Err(TRAILING.into()),
         (out, Some(_)) => Ok(out),
-        (_, None) => Err("incomplete or truncated stream".into()),
+        (_, None) => Err(TRUNCATED.into()),
     }
 }
 
@@ -344,7 +457,10 @@ fn decode_brotli(input: &[u8]) -> Result<Vec<u8>, String> {
 /// as the streaming reader did; the cut frame's output is dropped (the
 /// reader kept the blocks it had completed, which differs only for a
 /// frame of more than one block).
-fn decode_zstd(input: &[u8]) -> Result<Vec<u8>, String> {
+///
+/// `strict` refuses a skippable frame (not every decoder skips them) and
+/// input that ends inside a frame.
+fn decode_zstd(input: &[u8], strict: bool) -> Result<Vec<u8>, String> {
     use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
 
     let mut out = Vec::new();
@@ -355,6 +471,9 @@ fn decode_zstd(input: &[u8]) -> Result<Vec<u8>, String> {
         };
         let magic = u32::from_le_bytes([magic[0], magic[1], magic[2], magic[3]]);
         if magic & 0xffff_fff0 == 0x184d_2a50 {
+            if strict {
+                return Err("skippable frame".into());
+            }
             let Some(len) = rest.get(4..8) else {
                 return Ok(out);
             };
@@ -376,7 +495,7 @@ fn decode_zstd(input: &[u8]) -> Result<Vec<u8>, String> {
                     .map_err(|e| e.to_string())
             });
         if let Err(e) = result {
-            if cursor.is_empty() {
+            if cursor.is_empty() && !strict {
                 // Ran out of input inside the frame: truncated.
                 return Ok(out);
             }
@@ -1130,6 +1249,248 @@ mod tests {
     fn every_supported_codec_is_reachable_by_its_own_name() {
         for codec in SUPPORTED_CODECS {
             assert_eq!(resolve_codec(codec), Some(*codec));
+        }
+    }
+
+    fn gz(data: &[u8]) -> Vec<u8> {
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut e, data).unwrap();
+        e.finish().unwrap()
+    }
+
+    fn zlib(data: &[u8]) -> Vec<u8> {
+        let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut e, data).unwrap();
+        e.finish().unwrap()
+    }
+
+    fn raw_deflate(data: &[u8]) -> Vec<u8> {
+        let mut e = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut e, data).unwrap();
+        e.finish().unwrap()
+    }
+
+    fn strict(raw: &[u8], encoding: &str) -> Result<Vec<u8>, DecodeError> {
+        decode_content_with(raw, encoding, Strictness::Strict).map(Cow::into_owned)
+    }
+
+    fn lenient(raw: &[u8], encoding: &str) -> Result<Vec<u8>, DecodeError> {
+        decode_content_with(raw, encoding, Strictness::Lenient).map(Cow::into_owned)
+    }
+
+    /// The body of a corpus case, by name.
+    fn corpus_body(name: &str) -> Vec<u8> {
+        let c = corpus();
+        let case = items(&c, "cases")
+            .iter()
+            .find(|case| case.get("name").and_then(Json::as_str) == Some(name))
+            .unwrap_or_else(|| panic!("no corpus case {name}"));
+        bytes_of(case.get("body").unwrap())
+    }
+
+    #[test]
+    fn strict_gzip_decodes_every_member() {
+        let mut body = gz(b"{\"ok\":true}");
+        body.extend(gz(b"second member"));
+        body.extend(gz(b""));
+        body.extend(gz(b", third"));
+        assert_eq!(
+            strict(&body, "gzip").unwrap(),
+            b"{\"ok\":true}second member, third"
+        );
+        // The lenient view stops after the first member.
+        assert_eq!(lenient(&body, "gzip").unwrap(), b"{\"ok\":true}");
+        // Through the header, as the request path reads it.
+        let mut headers = Headers::new();
+        headers.add("Content-Encoding", "GZip");
+        assert_eq!(
+            decoded_request_body(&headers, &body).unwrap().as_ref(),
+            b"{\"ok\":true}second member, third"
+        );
+        assert_eq!(
+            decoded_body(&headers, &body).unwrap().as_ref(),
+            b"{\"ok\":true}"
+        );
+    }
+
+    #[test]
+    fn strict_gzip_refuses_trailing_data() {
+        let one = gz(b"hello");
+        for tail in [
+            &b"x"[..],
+            b"\0",
+            b"garbage",
+            b"\x1f",
+            b"\x1f\x8b",
+            b"\0\0\0\0",
+        ] {
+            let mut body = one.clone();
+            body.extend_from_slice(tail);
+            assert!(strict(&body, "gzip").is_err(), "{tail:?}");
+            if tail != b"\x1f\x8b" {
+                assert_eq!(lenient(&body, "gzip").unwrap(), b"hello", "{tail:?}");
+            }
+        }
+        // A zlib stream under the gzip name: complete, nothing after it.
+        let z = zlib(b"hello");
+        assert_eq!(strict(&z, "gzip").unwrap(), b"hello");
+        let mut body = z;
+        body.push(0);
+        assert!(strict(&body, "gzip").is_err());
+        assert_eq!(lenient(&body, "gzip").unwrap(), b"hello");
+    }
+
+    #[test]
+    fn strict_gzip_refuses_a_cut_stream() {
+        let data = b"hello hello hello hello hello world".repeat(20);
+        let one = gz(&data);
+        let mut two = one.clone();
+        two.extend(gz(b"second"));
+        // Every proper prefix but the empty body and the whole first
+        // member: cut in a header, in the data or in a trailer.
+        for cut in (1..two.len()).filter(|&cut| cut != one.len()) {
+            assert!(strict(&two[..cut], "gzip").is_err(), "cut at {cut}");
+        }
+        assert_eq!(strict(&one, "gzip").unwrap(), data);
+        assert_eq!(strict(b"", "gzip").unwrap(), b"");
+        // A bad checksum in a later member is an error too.
+        let n = two.len();
+        two[n - 6] ^= 0xff;
+        assert!(strict(&two, "gzip").is_err());
+        // Lenient: a cut stream decodes as far as it goes.
+        assert!(lenient(&one[..one.len() / 2], "gzip").is_ok());
+        let z = zlib(&data);
+        for cut in 1..z.len() {
+            assert!(strict(&z[..cut], "gzip").is_err(), "zlib cut at {cut}");
+        }
+    }
+
+    #[test]
+    fn strict_deflate_refuses_trailing_data_and_a_cut_stream() {
+        let data = b"hello hello hello hello hello world".repeat(20);
+        for (name, body) in [("zlib", zlib(&data)), ("raw", raw_deflate(&data))] {
+            for encoding in ["deflate", "deflateraw"] {
+                assert_eq!(strict(&body, encoding).unwrap(), data, "{name}");
+                for cut in 1..body.len() {
+                    assert!(
+                        strict(&body[..cut], encoding).is_err(),
+                        "{name} cut at {cut}"
+                    );
+                }
+                let mut trailing = body.clone();
+                trailing.extend_from_slice(b"garbage");
+                assert!(strict(&trailing, encoding).is_err(), "{name}");
+                assert_eq!(lenient(&trailing, encoding).unwrap(), data, "{name}");
+                // A second stream after the first is trailing data.
+                let mut twice = body.clone();
+                twice.extend_from_slice(&body);
+                assert!(strict(&twice, encoding).is_err(), "{name}");
+            }
+        }
+        assert_eq!(strict(b"", "deflate").unwrap(), b"");
+    }
+
+    #[test]
+    fn strict_zstd_refuses_skippable_frames_and_a_cut_stream() {
+        let frame = corpus_body("encoding/zstd");
+        let whole = lenient(&frame, "zstd").unwrap();
+        assert!(!whole.is_empty());
+        assert_eq!(strict(&frame, "zstd").unwrap(), whole);
+        // Frames after one another are one body to every decoder.
+        let two = corpus_body("encoding/zstd-two-frames");
+        assert_eq!(
+            strict(&two, "zstd").unwrap(),
+            lenient(&two, "zstd").unwrap()
+        );
+        let mut twice = frame.clone();
+        twice.extend_from_slice(&frame);
+        assert_eq!(
+            strict(&twice, "zstd").unwrap(),
+            [&whole[..], &whole[..]].concat()
+        );
+
+        // A skippable frame: before, after, alone, or cut short.
+        let skippable = corpus_body("encoding/zstd-skippable");
+        assert!(lenient(&skippable, "zstd").is_ok());
+        assert!(strict(&skippable, "zstd").is_err());
+        let skip = [&[0x50, 0x2a, 0x4d, 0x18, 3, 0, 0, 0][..], b"abc"].concat();
+        assert_eq!(lenient(&skip, "zstd").unwrap(), b"");
+        assert!(strict(&skip, "zstd").is_err());
+        assert!(strict(&skip[..6], "zstd").is_err());
+        assert!(strict(&skip[..9], "zstd").is_err());
+        let after = [&frame[..], &skip[..]].concat();
+        assert_eq!(lenient(&after, "zstd").unwrap(), whole);
+        assert!(strict(&after, "zstd").is_err());
+
+        // Cut short anywhere, or followed by anything.
+        let truncated = corpus_body("encoding/zstd-truncated");
+        assert!(lenient(&truncated, "zstd").is_ok());
+        assert!(strict(&truncated, "zstd").is_err());
+        for cut in 1..frame.len() {
+            assert!(strict(&frame[..cut], "zstd").is_err(), "cut at {cut}");
+            let cut_second = [&frame[..], &frame[..cut]].concat();
+            assert!(strict(&cut_second, "zstd").is_err(), "second cut at {cut}");
+        }
+        let trailing = [&frame[..], b"garbage"].concat();
+        assert!(strict(&trailing, "zstd").is_err());
+        assert_eq!(strict(b"", "zstd").unwrap(), b"");
+    }
+
+    /// Strict only ever refuses more: where it decodes a corpus body, the
+    /// lenient view is a prefix of it (equal unless there are further
+    /// gzip members), and what the lenient decoder refuses stays refused.
+    #[test]
+    fn strict_decoding_agrees_with_lenient_wherever_it_accepts() {
+        let c = corpus();
+        let mut both = 0;
+        for case in items(&c, "cases") {
+            let name = case.get("name").and_then(Json::as_str).unwrap();
+            let headers = headers_of(case.get("headers").unwrap());
+            let body = bytes_of(case.get("body").unwrap());
+            let lenient = decoded_body(&headers, &body);
+            match decoded_request_body(&headers, &body) {
+                Ok(strict) => {
+                    let lenient = lenient.unwrap_or_else(|e| panic!("{name}: {e}"));
+                    assert!(strict.starts_with(&lenient), "{name}");
+                    both += 1;
+                }
+                Err(_) if lenient.is_ok() => {}
+                Err(e) => assert_eq!(Some(&e), lenient.as_ref().err(), "{name}"),
+            }
+        }
+        assert!(both >= 20, "{both}");
+        for (name, strict_ok) in [
+            ("encoding/gzip", true),
+            ("encoding/gzip-all-header-fields", true),
+            ("encoding/gzip-two-members", true),
+            ("encoding/gzip-truncated-body", false),
+            ("encoding/gzip-no-trailer", false),
+            ("encoding/gzip-half-trailer", false),
+            ("encoding/gzip-header-only", false),
+            ("encoding/gzip-one-byte", false),
+            ("encoding/gzip-trailing-garbage", false),
+            ("encoding/gzip-zlib-trailing", false),
+            ("encoding/gzip-zlib-truncated", false),
+            ("encoding/gzip-zlib-no-adler", false),
+            ("encoding/deflate-raw-trailing", false),
+            ("encoding/deflate-zlib-trailing", false),
+            ("encoding/zstd", true),
+            ("encoding/zstd-skippable", false),
+            ("encoding/zstd-truncated", false),
+        ] {
+            let c = corpus();
+            let case = items(&c, "cases")
+                .iter()
+                .find(|case| case.get("name").and_then(Json::as_str) == Some(name))
+                .unwrap_or_else(|| panic!("no corpus case {name}"));
+            let headers = headers_of(case.get("headers").unwrap());
+            let body = bytes_of(case.get("body").unwrap());
+            assert!(decoded_body(&headers, &body).is_ok(), "{name}");
+            assert_eq!(
+                decoded_request_body(&headers, &body).is_ok(),
+                strict_ok,
+                "{name}"
+            );
         }
     }
 

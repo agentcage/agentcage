@@ -107,7 +107,7 @@ impl Headers {
 /// An HTTP request after framing, before or after injection.
 ///
 /// `body` is the raw body as received (still Content-Encoded); the decoded
-/// view is [`crate::text::decoded_body`].
+/// view is [`crate::text::decoded_request_body`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Request {
     /// The method, as sent.

@@ -191,7 +191,7 @@ Every response the egress generates is JSON in one shape:
 | `413` | `true` | The request body is larger than the egress's per-body limit | `blocked` |
 | `429` | `true` | The host's token bucket is empty (`rate limit exceeded`) | `blocked` |
 | `502` | `false` | The upstream failed: refused, unresolvable, TLS failure, protocol error, a response body over the limit | `upstream_error` |
-| `502` | `false` | An internal error on the flow (a body that cannot be decoded, an injection that cannot be applied) | `internal_error` |
+| `502` | `false` | An internal error on the flow (a body that cannot be decoded, which for a request includes a compressed body that is cut short or has bytes after the end of its stream; an injection that cannot be applied) | `internal_error` |
 | `503` | `false` | The egress is already buffering its whole body budget; retry later | `upstream_error` or `blocked` |
 
 **Fail closed.** No error path lets a request through unfiltered: an internal error is a `502`, a custom inspector that traps or runs out of budget counts as a block, and a config edit that does not load leaves the last good config running (with one `config_reload_failed` record per bad version). If the config fails at boot, the egress refuses every request until a good version lands.

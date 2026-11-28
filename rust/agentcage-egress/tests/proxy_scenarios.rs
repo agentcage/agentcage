@@ -1707,6 +1707,85 @@ fn pipeline_with(
     )
 }
 
+fn gzip_member(data: &[u8]) -> Vec<u8> {
+    let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    std::io::Write::write_all(&mut e, data).unwrap();
+    e.finish().unwrap()
+}
+
+/// POST `body` as `Content-Encoding: gzip` through the forward proxy.
+async fn post_gzip(eg: &Egress, port: u16, body: &[u8]) -> (String, Vec<u8>) {
+    let mut s = TcpStream::connect(eg.regular).await.unwrap();
+    let mut request = format!(
+        "POST http://localhost:{port}/up HTTP/1.1\r\nHost: localhost:{port}\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    request.extend_from_slice(body);
+    roundtrip(&mut s, &request).await
+}
+
+/// A compressed request body is inspected in full or not forwarded: the
+/// upstream's gzip decoder reads every member, so the inspectors must
+/// too, and a body they cannot read to its end is refused.
+#[tokio::test]
+async fn a_compressed_request_is_inspected_whole_or_refused() {
+    const KEY: &str = "AKIAABCDEFGHIJKLMNOP";
+    let root = test_root();
+    let up = mock(Kind::Plain, &root).await;
+    let p = up.addr.port();
+    let (handler, audit, _) = pipeline_with(
+        false,
+        false,
+        "secrets:\n  action: block\n",
+        Arc::new(agentcage_egress::inspect::chain::NoPlugins),
+    );
+    let eg = egress(handler, &root, vec![p], 1 << 20, None).await;
+
+    // Nothing to object to: forwarded.
+    let mut clean = gzip_member(b"{\"ok\":true}");
+    clean.extend(gzip_member(b"{\"also\":\"fine\"}"));
+    let (head, _) = post_gzip(&eg, p, &clean).await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let forwarded = up.accepted.load(Ordering::SeqCst);
+    assert!(forwarded >= 1);
+
+    // The secret in the first member is blocked; so is the same secret
+    // hidden in a second member behind an innocent first one.
+    let first = gzip_member(format!("{{\"key\":\"{KEY}\"}}").as_bytes());
+    let (head, body) = post_gzip(&eg, p, &first).await;
+    assert!(head.starts_with("HTTP/1.1 403"), "{head}");
+    let blocked = String::from_utf8_lossy(&body).into_owned();
+    assert!(blocked.contains("aws_access_key"), "{blocked}");
+
+    let mut hidden = gzip_member(b"{\"ok\":true}");
+    hidden.extend(gzip_member(format!("{{\"key\":\"{KEY}\"}}").as_bytes()));
+    let (head, body) = post_gzip(&eg, p, &hidden).await;
+    assert!(head.starts_with("HTTP/1.1 403"), "{head}");
+    assert_eq!(String::from_utf8_lossy(&body), blocked);
+
+    // Bytes after the last member, and a member cut short, cannot be
+    // inspected: the request is refused with a 502 and audited.
+    let mut trailing = gzip_member(b"{\"ok\":true}");
+    trailing.extend_from_slice(format!("{{\"key\":\"{KEY}\"}}").as_bytes());
+    let cut = &hidden[..hidden.len() - 4];
+    for body in [&trailing[..], cut] {
+        let before = audit.text().matches("internal error").count();
+        let (head, reply) = post_gzip(&eg, p, body).await;
+        assert!(head.starts_with("HTTP/1.1 502"), "{head}");
+        let reply = String::from_utf8_lossy(&reply).into_owned();
+        assert!(reply.contains("invalid gzip body"), "{reply}");
+        assert_eq!(
+            audit.text().matches("internal error").count(),
+            before + 1,
+            "{}",
+            audit.text()
+        );
+    }
+    // None of the four reached the upstream.
+    assert_eq!(up.accepted.load(Ordering::SeqCst), forwarded);
+}
+
 /// Read a response head, then its body (chunked or `Content-Length`)
 /// without keeping it: its length, the first `keep` bytes, the time to
 /// the first body byte and to the end.

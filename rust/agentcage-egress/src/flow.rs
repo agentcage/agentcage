@@ -200,12 +200,14 @@ fn context(
 ///
 /// # Errors
 ///
-/// The body's Content-Encoding cannot be removed.
+/// The body's Content-Encoding cannot be removed, or the body is not
+/// exactly one complete stream in it: the request goes upstream raw, so
+/// the inspectors must read everything the upstream's decoder will.
 fn request_context(
     req: &mut Request,
     direction: AuditDirection,
 ) -> Result<(Context, bool), text::DecodeError> {
-    let (content, moved) = match text::decoded_body(&req.headers, &req.body)? {
+    let (content, moved) = match text::decoded_request_body(&req.headers, &req.body)? {
         Cow::Owned(decoded) => (decoded, false),
         Cow::Borrowed(_) => (std::mem::take(&mut req.body), true),
     };
