@@ -1921,9 +1921,14 @@ agents:
         let store: BTreeSet<String> = ["MAIL_USER".to_owned()].into_iter().collect();
         let egress = render_egress("container", Some(&store), &CredHost(&["WATCHER_KEY"]));
 
-        // In the store, or sealed in a `.cred` blob: rendered.
+        // In the store: a `Secret=` line. Sealed in a `.cred` blob: the
+        // unit's decrypt step, and no `Secret=` line (see
+        // `a_cred_blob_is_decrypted_to_tmpfs_and_never_into_the_podman_store`).
         assert!(egress.contains("Secret=c.MAIL_USER,type=env,target=MAIL_USER\n"));
-        assert!(egress.contains("Secret=c.WATCHER_KEY,type=env,target=WATCHER_KEY\n"));
+        assert!(
+            egress.contains("decrypt --name \"WATCHER_KEY\""),
+            "{egress}"
+        );
         // `env:`-named but in neither: left out, so the egress starts
         // and the relay / decider fail closed on the missing value.
         assert!(!egress.contains("MAIL_PW"), "{egress}");
@@ -1931,12 +1936,89 @@ agents:
 
         // With the store unknown, everything is emitted, as before.
         let unknown = render_egress("container", None, &TestHost);
-        for name in ["MAIL_USER", "MAIL_PW", "DECIDER_KEY", "WATCHER_KEY"] {
+        for name in ["MAIL_USER", "MAIL_PW", "DECIDER_KEY"] {
             assert!(
                 unknown.contains(&format!("Secret=c.{name},type=env,target={name}\n")),
                 "{name}: {unknown}"
             );
         }
+        assert!(
+            unknown.contains("decrypt --name \"WATCHER_KEY\""),
+            "{unknown}"
+        );
+    }
+
+    /// **A systemd-creds value never reaches the podman secret store.**
+    ///
+    /// That store's default `file` driver keeps values unencrypted on
+    /// disk. The unit used to pipe every decrypted blob into `podman
+    /// secret create` at each start and never remove it, so a value the
+    /// operator had encrypted sat in cleartext for as long as the cage
+    /// existed. Now the blob is decrypted straight into the tmpfs
+    /// staging directory the egress already reads first, the unit drops
+    /// what earlier units left in the store, and it removes what it
+    /// staged when it stops.
+    #[test]
+    fn a_cred_blob_is_decrypted_to_tmpfs_and_never_into_the_podman_store() {
+        let store: BTreeSet<String> = ["MAIL_USER".to_owned()].into_iter().collect();
+        let egress = render_egress("container", Some(&store), &CredHost(&["WATCHER_KEY"]));
+        let staged = "%t/agentcage/c/secrets";
+
+        // Nothing creates a podman secret, and the creds-backed name is
+        // neither mounted from the store nor read back from it.
+        assert!(!egress.contains("secret create"), "{egress}");
+        assert!(!egress.contains("Secret=c.WATCHER_KEY"), "{egress}");
+        assert!(
+            !egress.contains("--showsecret --format \"{{.SecretData}}\" \"c.WATCHER_KEY\""),
+            "{egress}"
+        );
+
+        // Decrypted into the tmpfs file, under a restrictive umask, with
+        // a failure failing the start (no `-` prefix) and leaving no
+        // empty file (a tombstone) behind.
+        let decrypt = egress
+            .lines()
+            .find(|line| line.contains("decrypt --name \"WATCHER_KEY\""))
+            .expect("a decrypt step");
+        assert_eq!(
+            decrypt,
+            format!(
+                "ExecStartPre=/bin/bash -c 'umask 077; f=\"{staged}/WATCHER_KEY\"; \
+                 if systemd-creds --user decrypt --name \"WATCHER_KEY\" \
+                 \"/cfg/agentcage/cages/c/creds/WATCHER_KEY.cred\" - > \"$f.tmp\"; \
+                 then mv -f \"$f.tmp\" \"$f\"; else rm -f \"$f.tmp\"; exit 1; fi'"
+            )
+        );
+
+        // The leftover of an earlier unit is dropped, best-effort.
+        assert!(
+            egress.contains(
+                "ExecStartPre=-/bin/bash -c 'for s in \"c.WATCHER_KEY\"; do podman secret rm \
+                 \"$s\" >/dev/null 2>&1; done; exit 0'\n"
+            ),
+            "{egress}"
+        );
+
+        // In order: the directory, the decrypt, then the chown that hands
+        // the files to the egress's uid.
+        let position = |needle: &str| egress.find(needle).unwrap_or_else(|| panic!("{needle}"));
+        assert!(position("mkdir -p") < position("decrypt --name"));
+        assert!(position("decrypt --name") < position("chown -R 200:200"));
+
+        // And what was staged is removed when the egress stops.
+        assert!(
+            egress.contains(&format!(
+                "ExecStopPost=-/bin/bash -c 'podman unshare rm -rf \"{staged}\"'\n"
+            )),
+            "{egress}"
+        );
+
+        // A value that lives in the podman store (the plaintext opt-in)
+        // keeps both of its channels.
+        assert!(
+            egress.contains("--showsecret --format \"{{.SecretData}}\" \"c.MAIL_USER\""),
+            "{egress}"
+        );
     }
 
     /// On vm the guest never decrypts a `.cred` blob: it is sealed to

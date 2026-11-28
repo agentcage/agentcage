@@ -881,10 +881,15 @@ fn deploy(
 
     let podman = agentcage_exec::tools::podman::Podman::new(ctx.runner.as_ref());
 
-    // `--set-secret`. Container mode writes the host podman store; the
-    // vm backend has none, so values are staged for it to create inside
-    // the VM; apple-container persists through the cage's configured
-    // at-rest store, which is what its `start()` reads back.
+    // `--set-secret`. Container mode stores through the cage's at-rest
+    // store, the writer `secret set` and `cage create -s` use, so the
+    // value is encrypted with systemd-creds, or refused when the host
+    // cannot encrypt and `secrets.allow_plaintext` is unset — it used
+    // to go to the podman store unconditionally, which keeps it
+    // unencrypted on disk. The vm backend has no host store, so values
+    // are staged for it to create inside the VM; apple-container
+    // persists through the cage's configured at-rest store, which is
+    // what its `start()` reads back.
     let parsed = agentcage_cli::run::parse_set_secrets(&options.secrets)?;
     let provided: std::collections::BTreeSet<String> =
         parsed.iter().map(|(key, _)| key.clone()).collect();
@@ -894,37 +899,32 @@ fn deploy(
         "apple-container" => {
             store_secrets(ctx, config, cage_name, &parsed)?;
         }
-        _ => {
-            for (key, value) in &parsed {
-                let full = format!("{cage_name}.{key}");
-                if podman.secret_exists(&full).unwrap_or(false) {
-                    let _ = podman.secret_remove(&full);
-                }
-                podman
-                    .secret_create(&full, value)
-                    .map_err(|error| format!("Failed to set secret '{key}': {error}"))?;
-            }
-        }
+        _ => store_container_secrets(ctx, config, cage_name, &parsed)?,
     }
 
-    // `env:` / `cmd:` / `systemd-creds:` sources are materialized into
-    // the podman store now, so the quadlet's `Secret=` resolves at boot.
-    // Container mode only: the vm backend bridges its own after it
-    // starts. The pre-flight above already proved every expected secret
-    // is obtainable, so nothing is stripped and a resolve-time failure
-    // is loud.
+    // `env:` / `cmd:` sources are materialized into the same at-rest
+    // store now, so the units rendered below find them. Container mode
+    // only: the vm backend bridges its own after it starts. The
+    // pre-flight above already proved every expected secret is
+    // obtainable, so nothing is stripped and a resolve-time failure is
+    // loud.
     if config.isolation == "container" {
         let env = agentcage_cli::secrets::SystemEnv;
         let host = agentcage_cli::secrets::SecretHost::detect(ctx.runner.as_ref(), &env);
-        host.resolve_and_populate(
-            &podman,
-            config,
-            cage_name,
-            &ctx.paths.deployment_dir(cage_name),
-            &provided,
-            true,
-        )
-        .map_err(|error| error.message().clone())?;
+        let populated = host
+            .resolve_and_populate(
+                &podman,
+                config,
+                cage_name,
+                &ctx.paths.deployment_dir(cage_name),
+                &provided,
+                true,
+                agentcage_cli::secrets::Platform::host(),
+            )
+            .map_err(|error| error.message().clone())?;
+        for warning in &populated.warnings {
+            eprintln!("{warning}");
+        }
     }
 
     let used_octets = services::collect_used_octets(&ctx.paths, cage_name);
@@ -993,6 +993,39 @@ fn deploy(
         let _spinner = output::Spinner::start("Starting cage...");
         run_steps()
     }
+}
+
+/// `--set-secret` on the container backend: through
+/// [`SecretWriter`](crate::cli::secret::set::SecretWriter), which is
+/// `secret set` and `cage create -s`.
+///
+/// So the value is encrypted with systemd-creds where the host can,
+/// goes to the podman store only under `secrets.allow_plaintext` (or
+/// `backend: plaintext`), and is refused otherwise. This used to be a
+/// bare `podman secret create`, and that store's default `file` driver
+/// keeps the value unencrypted on disk, so `run -s` wrote cleartext on
+/// a cage that had not opted into it.
+fn store_container_secrets(
+    ctx: &Ctx,
+    config: &Config,
+    cage_name: &str,
+    parsed: &[(String, String)],
+) -> Result<(), String> {
+    let env = agentcage_cli::secrets::SystemEnv;
+    let writer = crate::cli::secret::set::SecretWriter::new(
+        ctx.runner.as_ref(),
+        &env,
+        config,
+        cage_name,
+        ctx.paths.deployment_dir(cage_name),
+    );
+    for (key, value) in parsed {
+        // The writer has already said why, with the fix.
+        writer
+            .set(key, value)
+            .map_err(|_| format!("Failed to set secret '{key}'"))?;
+    }
+    Ok(())
 }
 
 /// `--set-secret` on apple-container: through the cage's configured
@@ -1249,6 +1282,10 @@ mod tests {
         // it; the build is where the staged context is observed.
         fake.on(["podman", "image", "exists"], Reply::status(1));
         fake.on(["podman", "info", "--format", "json"], Reply::ok("{}"));
+        // `-s` goes through the cage's at-rest store, which refuses when
+        // the host cannot encrypt: a systemd new enough for
+        // `systemd-creds`, so the run gets as far as the build.
+        fake.on(["systemctl", "--version"], Reply::ok("systemd 256\n"));
         fake.default_reply(Reply::success());
         let snapshot = TestDir::new("run-call-site-snapshot");
         let watcher = CapturingBuild {
@@ -1341,6 +1378,109 @@ mod tests {
             dry_run,
             project_scaffold: false,
         }
+    }
+
+    /// A container cage's config and a `-s` pair, for the three tests
+    /// below.
+    fn container_cage(allow_plaintext: bool) -> (Config, Vec<(String, String)>) {
+        let mut config = Config {
+            name: "demo".to_owned(),
+            isolation: "container".to_owned(),
+            ..Config::default()
+        };
+        config.secrets.allow_plaintext = allow_plaintext;
+        (
+            config,
+            vec![("API_KEY".to_owned(), "sk-not-a-real-key".to_owned())],
+        )
+    }
+
+    fn ctx_over(dir: &TestDir, fake: &FakeRunner) -> Ctx {
+        Ctx {
+            paths: Paths::under(dir.path()),
+            runner: Box::new(fake.clone()),
+            version: "9.9.9".to_owned(),
+        }
+    }
+
+    fn podman_secret_creates(fake: &FakeRunner) -> Vec<Vec<String>> {
+        fake.argv_sequence()
+            .into_iter()
+            .filter(|argv| argv.len() > 2 && argv[..3] == ["podman", "secret", "create"])
+            .collect()
+    }
+
+    /// `run -s KEY=VALUE` on a host that cannot encrypt, for a cage
+    /// that did not set `secrets.allow_plaintext`: refused, and nothing
+    /// reaches the podman store. It used to be a bare `podman secret
+    /// create`, whatever the cage's `secrets:` block said.
+    #[test]
+    fn set_secret_never_reaches_the_podman_store_without_the_plaintext_opt_in() {
+        let dir = TestDir::new("run-secret-refused");
+        let fake = FakeRunner::new();
+        fake.assume_installed().stub_missing("systemd-creds");
+        let ctx = ctx_over(&dir, &fake);
+        let (config, parsed) = container_cage(false);
+
+        let error = super::store_container_secrets(&ctx, &config, "demo", &parsed)
+            .expect_err("no encrypting backend and no opt-in");
+
+        assert_eq!(error, "Failed to set secret 'API_KEY'");
+        assert_eq!(fake.call_count(), 0, "{:?}", fake.argv_sequence());
+    }
+
+    /// With a working `systemd-creds` the value is encrypted to a
+    /// `.cred` blob, on stdin, and never `podman secret create`d.
+    #[test]
+    fn set_secret_is_encrypted_with_systemd_creds_when_the_host_can() {
+        let dir = TestDir::new("run-secret-encrypted");
+        let fake = FakeRunner::new();
+        fake.assume_installed();
+        fake.on(["systemctl", "--version"], Reply::ok("systemd 256\n"));
+        // No leftover podman secret of the same name.
+        fake.on(["podman", "secret", "inspect"], Reply::status(1));
+        fake.default_reply(Reply::success());
+        let ctx = ctx_over(&dir, &fake);
+        let (config, parsed) = container_cage(false);
+
+        super::store_container_secrets(&ctx, &config, "demo", &parsed).expect("stored");
+
+        let encrypt = fake
+            .calls()
+            .into_iter()
+            .find(|call| {
+                let argv = call.raw_argv();
+                argv[0] == "systemd-creds" && argv.contains(&"API_KEY".to_owned())
+            })
+            .expect("a systemd-creds encrypt for the key");
+        assert_eq!(encrypt.stdin_text().as_deref(), Some("sk-not-a-real-key"));
+        assert!(
+            !encrypt
+                .raw_argv()
+                .iter()
+                .any(|arg| arg.contains("sk-not-a-real-key"))
+        );
+        assert!(podman_secret_creates(&fake).is_empty());
+    }
+
+    /// `secrets.allow_plaintext` is the opt-in that still reaches the
+    /// podman store.
+    #[test]
+    fn set_secret_reaches_the_podman_store_under_allow_plaintext() {
+        let dir = TestDir::new("run-secret-plaintext");
+        let fake = FakeRunner::new();
+        fake.assume_installed().stub_missing("systemd-creds");
+        fake.on(["podman", "secret", "inspect"], Reply::status(1));
+        fake.default_reply(Reply::success());
+        let ctx = ctx_over(&dir, &fake);
+        let (config, parsed) = container_cage(true);
+
+        super::store_container_secrets(&ctx, &config, "demo", &parsed).expect("stored");
+
+        assert_eq!(
+            podman_secret_creates(&fake),
+            [["podman", "secret", "create", "demo.API_KEY", "-"]]
+        );
     }
 
     #[test]

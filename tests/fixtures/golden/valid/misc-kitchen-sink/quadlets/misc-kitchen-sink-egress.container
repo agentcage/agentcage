@@ -140,18 +140,16 @@ PublishPort=127.0.0.1:3000:3000
 # inbound traffic to the cage.
 Environment="AGENTCAGE_INBOUND_PORTS=3000"
 Environment="AGENTCAGE_CAGE_IP=10.89.189.2"
-Secret=misc-kitchen-sink.FAKE_API_KEY,type=env,target=FAKE_API_KEY
-Secret=misc-kitchen-sink.FAKE_DECIDER_KEY,type=env,target=FAKE_DECIDER_KEY
 Volume=%t/agentcage/misc-kitchen-sink/secrets:/home/acproxy/secrets:ro,Z
 
 [Service]
-ExecStartPre=/bin/bash -o pipefail -c 'podman secret rm "misc-kitchen-sink.FAKE_API_KEY" 2>/dev/null || true; systemd-creds --user decrypt --name "FAKE_API_KEY" "{{XDG_CONFIG_HOME}}/agentcage/cages/misc-kitchen-sink/creds/FAKE_API_KEY.cred" - | podman secret create "misc-kitchen-sink.FAKE_API_KEY" -'
-ExecStartPre=/bin/bash -o pipefail -c 'podman secret rm "misc-kitchen-sink.FAKE_DECIDER_KEY" 2>/dev/null || true; systemd-creds --user decrypt --name "FAKE_DECIDER_KEY" "{{XDG_CONFIG_HOME}}/agentcage/cages/misc-kitchen-sink/creds/FAKE_DECIDER_KEY.cred" - | podman secret create "misc-kitchen-sink.FAKE_DECIDER_KEY" -'
 ExecStartPre=/bin/bash -c 'umask 077; mkdir -p "%t/agentcage/misc-kitchen-sink/secrets"'
 ExecStartPre=-/bin/bash -c 'podman unshare chown -R 0:0 "%t/agentcage/misc-kitchen-sink/secrets"'
-ExecStartPre=-/bin/bash -c 'umask 077; f="%t/agentcage/misc-kitchen-sink/secrets/FAKE_API_KEY"; if v=$(podman secret inspect --showsecret --format "{{.SecretData}}" "misc-kitchen-sink.FAKE_API_KEY" 2>/dev/null); then printf %%s "$v" > "$f"; else rm -f "$f"; fi'
-ExecStartPre=-/bin/bash -c 'umask 077; f="%t/agentcage/misc-kitchen-sink/secrets/FAKE_DECIDER_KEY"; if v=$(podman secret inspect --showsecret --format "{{.SecretData}}" "misc-kitchen-sink.FAKE_DECIDER_KEY" 2>/dev/null); then printf %%s "$v" > "$f"; else rm -f "$f"; fi'
+ExecStartPre=-/bin/bash -c 'for s in "misc-kitchen-sink.FAKE_API_KEY" "misc-kitchen-sink.FAKE_DECIDER_KEY"; do podman secret rm "$s" >/dev/null 2>&1; done; exit 0'
+ExecStartPre=/bin/bash -c 'umask 077; f="%t/agentcage/misc-kitchen-sink/secrets/FAKE_API_KEY"; if systemd-creds --user decrypt --name "FAKE_API_KEY" "{{XDG_CONFIG_HOME}}/agentcage/cages/misc-kitchen-sink/creds/FAKE_API_KEY.cred" - > "$f.tmp"; then mv -f "$f.tmp" "$f"; else rm -f "$f.tmp"; exit 1; fi'
+ExecStartPre=/bin/bash -c 'umask 077; f="%t/agentcage/misc-kitchen-sink/secrets/FAKE_DECIDER_KEY"; if systemd-creds --user decrypt --name "FAKE_DECIDER_KEY" "{{XDG_CONFIG_HOME}}/agentcage/cages/misc-kitchen-sink/creds/FAKE_DECIDER_KEY.cred" - > "$f.tmp"; then mv -f "$f.tmp" "$f"; else rm -f "$f.tmp"; exit 1; fi'
 ExecStartPre=-/bin/bash -c 'podman unshare chown -R 200:200 "%t/agentcage/misc-kitchen-sink/secrets"'
+ExecStopPost=-/bin/bash -c 'podman unshare rm -rf "%t/agentcage/misc-kitchen-sink/secrets"'
 ExecStartPre=/bin/bash -c 'mp=$(podman volume inspect agentcage-certs-misc-kitchen-sink --format "{{.Mountpoint}}") && podman unshare chown 200:200 "$mp"'
 ExecStartPre=/bin/bash -c 'podman unshare chown 200:200 "{{XDG_DATA_HOME}}/agentcage/misc-kitchen-sink/capture" 2>/dev/null || chmod 1777 "{{XDG_DATA_HOME}}/agentcage/misc-kitchen-sink/capture"'
 # The grants overlay dir is a TRUE DUAL-WRITER across the rootless user

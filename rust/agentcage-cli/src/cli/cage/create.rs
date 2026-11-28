@@ -154,21 +154,30 @@ fn run(ctx: &Ctx, matches: &ArgMatches) -> Result<(), ExitCode> {
         store_secrets(ctx, &config, &name, &secrets)?;
     }
 
-    // `env:` and `cmd:` sources are materialized into the podman store
-    // now, so the quadlet's `Secret=` directives resolve at boot.
+    // `env:` and `cmd:` sources are materialized into the cage's
+    // at-rest store now (a `.cred` blob, or the podman store under
+    // `allow_plaintext`), so the units rendered below find them.
     if config.isolation == "container" {
         let host = agentcage_cli::secrets::SecretHost::detect(ctx.runner.as_ref(), &env);
         let skip = std::collections::BTreeSet::new();
-        if let Err(error) = host.resolve_and_populate(
+        match host.resolve_and_populate(
             &podman,
             &config,
             &name,
             &ctx.paths.deployment_dir(&name),
             &skip,
             true,
+            agentcage_cli::secrets::Platform::host(),
         ) {
-            eprintln!("error: {}", error.message());
-            return Err(ExitCode::from(EXIT_FAILURE));
+            Ok(populated) => {
+                for warning in &populated.warnings {
+                    eprintln!("{warning}");
+                }
+            }
+            Err(error) => {
+                eprintln!("error: {}", error.message());
+                return Err(ExitCode::from(EXIT_FAILURE));
+            }
         }
     }
 

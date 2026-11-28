@@ -89,7 +89,7 @@ Real credentials never enter the workload sandbox:
 - **Wire Injection**: The proxy replaces this placeholder with the real secret **only** on outbound requests targeting the authorized domain (`inject_to`) and inside credential-bearing headers (`Authorization`, `x-api-key`).
 - **Response Redaction**: The proxy redacts any real secret value (or a token a transform minted) back to its placeholder in responses, WebSocket messages, the capture file and every audit record, including its percent-encoded, JSON-escaped and base64 forms. Streamed responses are redacted as they stream.
 - **Literal-Value Blocking**: A request that carries a real secret value to a host outside that secret's `inject_to` is blocked before anything is forwarded.
-- **Encrypted At-Rest Storage**: Real credentials on the host are encrypted using `systemd-creds` (Linux TPM2 / host key) or the macOS Keychain.
+- **Encrypted At-Rest Storage**: Real credentials on the host are encrypted using `systemd-creds` (Linux TPM2 / host key) or the macOS Keychain. On the container backend a `systemd-creds` value is decrypted only into a tmpfs file for the running egress and never written to the unencrypted Podman secret store. Cleartext at rest needs `secrets.allow_plaintext: true`. The vm backend keeps a cleartext copy inside its Lima guest; see [Where a value is in cleartext](../reference/secrets.md#where-a-value-is-in-cleartext).
 
 ### Layer 6: Process Confinement
 - **Unprivileged User**: The agent workload executes as an unprivileged user (UID 1000).

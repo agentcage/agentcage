@@ -491,12 +491,22 @@ impl<'a> ContainerBackend<'a> {
             }
         }
 
-        if !keep_secrets {
-            let prefix = format!("{name}.");
-            for secret in self.podman.secret_list(&prefix).unwrap_or_default() {
-                if self.podman.secret_remove(&secret).unwrap_or(false) {
-                    removed.push(format!("secret:{secret}"));
-                }
+        // `keep_secrets` keeps the value, not every copy of it. A podman
+        // secret whose key also has a `.cred` blob is a cleartext
+        // leftover of a value that is kept encrypted: units rendered by
+        // earlier releases piped every decrypted systemd-creds value
+        // into `podman secret create` and never removed it. It goes
+        // either way; the blob is what `--keep-secrets` preserves.
+        let prefix = format!("{name}.");
+        for secret in self.podman.secret_list(&prefix).unwrap_or_default() {
+            let shadows_cred = secret
+                .strip_prefix(&prefix)
+                .is_some_and(|key| self.paths.cred_path(name, key).is_file());
+            if keep_secrets && !shadows_cred {
+                continue;
+            }
+            if self.podman.secret_remove(&secret).unwrap_or(false) {
+                removed.push(format!("secret:{secret}"));
             }
         }
         Ok(removed)

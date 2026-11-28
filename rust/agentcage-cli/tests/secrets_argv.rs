@@ -811,7 +811,10 @@ fn resolve_and_populate_materializes_every_scheme_in_order() {
     std::fs::create_dir_all(temp.path().join("creds")).unwrap();
     std::fs::write(temp.path().join("creds/CRED_KEY.cred"), b"blob").unwrap();
 
-    let mut cfg = common::config("container", "auto", "auto", false);
+    // `backend: plaintext` is the explicit opt-in that sends a resolved
+    // value to the podman store; the encrypting and the refusing paths
+    // are the three tests after this one.
+    let mut cfg = common::config("container", "plaintext", "auto", false);
     for (env, source) in [
         ("ENV_KEY", "env:HOST_VAR"),
         ("CMD_KEY", "cmd:print-it"),
@@ -843,14 +846,30 @@ fn resolve_and_populate_materializes_every_scheme_in_order() {
     let skip: BTreeSet<String> = ["SKIPPED".to_string()].into_iter().collect();
 
     let out = host
-        .resolve_and_populate(&podman, &cfg, "acme", temp.path(), &skip, true)
+        .resolve_and_populate(
+            &podman,
+            &cfg,
+            "acme",
+            temp.path(),
+            &skip,
+            true,
+            Platform::Other,
+        )
         .unwrap();
 
     assert_eq!(
         out.resolved.iter().map(String::as_str).collect::<Vec<_>>(),
         ["CMD_KEY", "CRED_KEY", "ENV_KEY"]
     );
-    assert!(out.warnings.is_empty());
+    // The operator is told, at every deploy, which values are cleartext.
+    assert_eq!(
+        out.warnings,
+        [
+            "warning: secret 'acme.ENV_KEY' stored UNENCRYPTED at rest.",
+            "warning: secret 'acme.CMD_KEY' stored UNENCRYPTED at rest.",
+        ]
+    );
+    assert!(out.encrypted.is_empty());
 
     fake.assert_argv(&[
         &["podman", "secret", "inspect", "acme.ENV_KEY"],
@@ -867,6 +886,206 @@ fn resolve_and_populate_materializes_every_scheme_in_order() {
         argv_is_clean(&call.raw_argv());
     }
     fake.assert_drained();
+}
+
+/// One `env:` rule and one `cmd:` rule, for the three tests below.
+fn env_and_cmd_rules(cfg: &mut agentcage_core::config::types::Config) {
+    use agentcage_core::config::types::SecretInjectionRule;
+    for (env, source) in [("ENV_KEY", "env:HOST_VAR"), ("CMD_KEY", "cmd:print-it")] {
+        cfg.secret_injection.push(SecretInjectionRule {
+            env: env.to_owned(),
+            source: source.to_owned(),
+            ..SecretInjectionRule::default()
+        });
+    }
+}
+
+/// No `podman secret create` in a recorded sequence.
+fn no_podman_secret_was_created(fake: &FakeRunner) {
+    for argv in fake.argv_sequence() {
+        assert!(
+            !(argv.first().map(String::as_str) == Some("podman")
+                && argv.iter().any(|a| a == "create")),
+            "a value reached the unencrypted podman store: {argv:?}"
+        );
+    }
+}
+
+/// **The fail-closed half.** A host that cannot encrypt, and a cage that
+/// did not set `secrets.allow_plaintext`: a resolved `env:` value is
+/// refused, with the reason `cage create -s` gives, and nothing is
+/// written anywhere.
+///
+/// It used to be written to the podman store unconditionally. That
+/// store's default `file` driver keeps the value unencrypted on disk
+/// (`secretsdata.json`), so the documented "refuses to store credentials
+/// in cleartext unless `allow_plaintext`" did not hold for a rule with a
+/// `source:`.
+#[test]
+fn a_resolved_source_is_refused_without_an_encrypting_backend_or_the_opt_in() {
+    let mut cfg = common::config("container", "auto", "auto", false);
+    env_and_cmd_rules(&mut cfg);
+
+    let fake = FakeRunner::new();
+    fake.stub_missing("systemd-creds");
+    let env = MapEnv::new().with("HOST_VAR", VALUE);
+    let host = SecretHost::new(&fake, &env, true);
+    let podman = Podman::new(&fake);
+    let temp = TempDir::new("populate-refused");
+
+    for strict in [true, false] {
+        let err = host
+            .resolve_and_populate(
+                &podman,
+                &cfg,
+                "acme",
+                temp.path(),
+                &BTreeSet::new(),
+                strict,
+                Platform::Other,
+            )
+            .unwrap_err();
+        assert!(err.is_store_error(), "{err}");
+        let message = err.to_string();
+        assert!(
+            message.starts_with(
+                "refusing to store secret 'ENV_KEY': no encrypting secret backend is \
+                 available and secrets.allow_plaintext is not set"
+            ),
+            "{message}"
+        );
+        assert!(!message.contains(VALUE), "{message}");
+    }
+    assert_eq!(fake.call_count(), 0, "{:?}", fake.argv_sequence());
+    assert!(!temp.path().join("creds").exists());
+}
+
+/// **The encrypting half.** With a working `systemd-creds`, a resolved
+/// `env:` / `cmd:` value becomes a `.cred` blob, on stdin, and the only
+/// podman calls are the ones that drop a stale cleartext copy of it.
+#[test]
+fn a_resolved_source_is_encrypted_with_systemd_creds_when_the_host_can() {
+    let mut cfg = common::config("container", "auto", "auto", false);
+    env_and_cmd_rules(&mut cfg);
+
+    let fake = FakeRunner::new();
+    fake.stub_which("systemd-creds", "/usr/bin/systemd-creds");
+    // The capability probe, once: `systemctl --version`, then `--user`.
+    fake.push_all([Reply::ok("systemd 256 (256.11)\n"), Reply::success()]);
+    // ENV_KEY: encrypt, then a leftover podman secret exists -> rm.
+    fake.push_all([Reply::success(), Reply::status(0), Reply::success()]);
+    // CMD_KEY: the shell, encrypt, no leftover.
+    fake.push_all([Reply::ok("cmd-value\n"), Reply::success(), Reply::status(1)]);
+
+    let env = MapEnv::new().with("HOST_VAR", VALUE);
+    let host = SecretHost::new(&fake, &env, true);
+    let podman = Podman::new(&fake);
+    let temp = TempDir::new("populate-encrypted");
+
+    let out = host
+        .resolve_and_populate(
+            &podman,
+            &cfg,
+            "acme",
+            temp.path(),
+            &BTreeSet::new(),
+            true,
+            Platform::Other,
+        )
+        .unwrap();
+
+    let names = |set: &BTreeSet<String>| set.iter().cloned().collect::<Vec<_>>();
+    assert_eq!(names(&out.resolved), ["CMD_KEY", "ENV_KEY"]);
+    assert_eq!(names(&out.encrypted), ["CMD_KEY", "ENV_KEY"]);
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+
+    let cred = |key: &str| {
+        temp.path()
+            .join(format!("creds/{key}.cred"))
+            .display()
+            .to_string()
+    };
+    let (env_cred, cmd_cred) = (cred("ENV_KEY"), cred("CMD_KEY"));
+    fake.assert_argv(&[
+        &["systemctl", "--version"],
+        &[
+            "systemd-creds",
+            "--user",
+            "encrypt",
+            "--name",
+            "_probe",
+            "-",
+            "-",
+        ],
+        &[
+            "systemd-creds",
+            "--user",
+            "encrypt",
+            "--name",
+            "ENV_KEY",
+            "-",
+            &env_cred,
+        ],
+        &["podman", "secret", "inspect", "acme.ENV_KEY"],
+        &["podman", "secret", "rm", "acme.ENV_KEY"],
+        &["/bin/sh", "-c", "print-it"],
+        &[
+            "systemd-creds",
+            "--user",
+            "encrypt",
+            "--name",
+            "CMD_KEY",
+            "-",
+            &cmd_cred,
+        ],
+        &["podman", "secret", "inspect", "acme.CMD_KEY"],
+    ]);
+    assert_eq!(fake.call(2).stdin_text().as_deref(), Some(VALUE));
+    for call in fake.calls() {
+        argv_is_clean(&call.raw_argv());
+    }
+    no_podman_secret_was_created(&fake);
+    fake.assert_drained();
+}
+
+/// **The opt-in half.** `secrets.allow_plaintext` on a host that cannot
+/// encrypt is the one way a resolved value reaches the podman store
+/// under `backend: auto`, and it says so.
+#[test]
+fn a_resolved_source_goes_to_the_podman_store_only_under_allow_plaintext() {
+    let mut cfg = common::config("container", "auto", "auto", true);
+    env_and_cmd_rules(&mut cfg);
+    cfg.secret_injection.truncate(1);
+
+    let fake = FakeRunner::new();
+    fake.stub_missing("systemd-creds");
+    // Absent -> create.
+    fake.push_all([Reply::status(1), Reply::success()]);
+    let env = MapEnv::new().with("HOST_VAR", VALUE);
+    let host = SecretHost::new(&fake, &env, true);
+    let podman = Podman::new(&fake);
+
+    let out = host
+        .resolve_and_populate(
+            &podman,
+            &cfg,
+            "acme",
+            Path::new("/x"),
+            &BTreeSet::new(),
+            true,
+            Platform::Other,
+        )
+        .unwrap();
+    assert_eq!(
+        out.warnings,
+        ["warning: secret 'acme.ENV_KEY' stored UNENCRYPTED at rest."]
+    );
+    assert!(out.encrypted.is_empty());
+    fake.assert_argv(&[
+        &["podman", "secret", "inspect", "acme.ENV_KEY"],
+        &["podman", "secret", "create", "acme.ENV_KEY", "-"],
+    ]);
+    assert_eq!(fake.call(1).stdin_text().as_deref(), Some(VALUE));
 }
 
 /// The container backend's half of "a relay or agent credential is the
@@ -914,7 +1133,15 @@ fn relay_and_agent_credentials_name_the_store_entry_not_the_host_env() {
     // No `.cred` blobs under the state dir, and strict.
     let temp = TempDir::new("populate-relay-agent");
     let out = host
-        .resolve_and_populate(&podman, &cfg, "acme", temp.path(), &BTreeSet::new(), true)
+        .resolve_and_populate(
+            &podman,
+            &cfg,
+            "acme",
+            temp.path(),
+            &BTreeSet::new(),
+            true,
+            Platform::Other,
+        )
         .expect("the store holds them; nothing here needs the host env");
     assert!(out.resolved.is_empty(), "{:?}", out.resolved);
     assert!(out.warnings.is_empty(), "{:?}", out.warnings);
@@ -942,7 +1169,15 @@ fn a_failed_resolution_is_fatal_or_a_warning_depending_on_strict() {
     let skip = BTreeSet::new();
 
     let err = host
-        .resolve_and_populate(&podman, &cfg, "acme", Path::new("/x"), &skip, true)
+        .resolve_and_populate(
+            &podman,
+            &cfg,
+            "acme",
+            Path::new("/x"),
+            &skip,
+            true,
+            Platform::Other,
+        )
         .unwrap_err();
     assert_eq!(
         err.to_string(),
@@ -950,7 +1185,15 @@ fn a_failed_resolution_is_fatal_or_a_warning_depending_on_strict() {
     );
 
     let out = host
-        .resolve_and_populate(&podman, &cfg, "acme", Path::new("/x"), &skip, false)
+        .resolve_and_populate(
+            &podman,
+            &cfg,
+            "acme",
+            Path::new("/x"),
+            &skip,
+            false,
+            Platform::Other,
+        )
         .unwrap();
     assert_eq!(
         out.warnings,

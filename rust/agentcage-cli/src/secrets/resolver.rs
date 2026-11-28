@@ -51,7 +51,7 @@ use agentcage_exec::tools::systemctl::Systemctl;
 use agentcage_exec::{Command, CommandRunner, ExecError};
 
 use super::SecretError;
-use super::store::PodmanSecrets;
+use super::store::{Platform, PodmanSecrets, plaintext_store_for, resolve_store};
 
 /// Somewhere to read environment variables from.
 ///
@@ -152,7 +152,8 @@ impl Backend {
 /// [`Resolution::value`].
 #[derive(Clone, PartialEq, Eq)]
 pub enum Resolution {
-    /// The value is in hand; the caller creates the podman secret.
+    /// The value is in hand; the caller stores it through the cage's
+    /// at-rest store.
     Resolved(String),
     /// A `.cred` blob is on disk and the unit decrypts it at start.
     QuadletHandled,
@@ -199,9 +200,15 @@ pub struct Populated {
     /// `provided_keys` so they survive the rule-strip filter.
     pub resolved: BTreeSet<String>,
     /// Non-fatal failures, in encounter order, for the `strict=False`
-    /// path. Already carrying the `warning: ` prefix, so the
-    /// caller only chooses a stream.
+    /// path, and the note that a value was stored unencrypted under
+    /// `secrets.allow_plaintext`. Already carrying the `warning: `
+    /// prefix, so the caller only chooses a stream.
     pub warnings: Vec<String>,
+    /// Env names whose value went to an encrypting store, a `.cred`
+    /// blob on the container backend. The egress unit has to carry a
+    /// decrypt step for each, so a caller that starts already-installed
+    /// units converges them first when this is not empty.
+    pub encrypted: BTreeSet<String>,
 }
 
 /// The host's secret facilities: a runner, an environment, and the two
@@ -473,10 +480,21 @@ impl<'a> SecretHost<'a> {
     }
 
     /// `resolve_and_populate` -- materialize every `secret_injection`
-    /// rule's `source:` into the podman store.
+    /// rule's `source:` into the cage's at-rest store.
     ///
     /// Returns the env names that were handled, so the caller can keep
     /// them out of the rule-strip filter.
+    ///
+    /// # Which store
+    ///
+    /// The one [`resolve_store`] picks for the cage, the same choice
+    /// `secret set` and `cage create -s` make: `systemd-creds` when the
+    /// host can encrypt, the podman store only under
+    /// `secrets.allow_plaintext` (or `backend: plaintext`), and a
+    /// refusal otherwise. A resolved `env:` / `cmd:` value used to be
+    /// written to the podman store unconditionally, whose default
+    /// `file` driver keeps it unencrypted on disk, whatever the cage's
+    /// `secrets:` block said.
     ///
     /// # Why the agents and relays are not in here
     ///
@@ -501,8 +519,14 @@ impl<'a> SecretHost<'a> {
     /// With `strict`, [`SecretError::Value`] on the first resolution
     /// failure, so `cage create` / `cage start` abort before the unit is
     /// launched with a missing secret. Without it, failures become
-    /// [`Populated::warnings`]. A podman failure is always an error:
-    /// `strict` is about *resolution* only.
+    /// [`Populated::warnings`]. A store refusal or failure is always an
+    /// error: `strict` is about *resolution* only.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the cage (config, name, state dir), its podman, and the \
+                  three knobs the callers differ in; a struct would only \
+                  rename them"
+    )]
     pub fn resolve_and_populate(
         &self,
         podman: &dyn PodmanSecrets,
@@ -511,6 +535,7 @@ impl<'a> SecretHost<'a> {
         state_dir: &Path,
         skip: &BTreeSet<String>,
         strict: bool,
+        platform: Platform,
     ) -> Result<Populated, SecretError> {
         let mut out = Populated::default();
 
@@ -533,34 +558,96 @@ impl<'a> SecretHost<'a> {
                     continue;
                 }
             };
-            Self::store_resolution(podman, deploy_name, &rule.env, &result, &mut out.resolved)?;
+            match &result {
+                Resolution::Resolved(value) => {
+                    let target = StoreTarget {
+                        podman,
+                        cfg,
+                        deploy_name,
+                        state_dir,
+                        platform,
+                    };
+                    self.store_resolved(&target, &rule.env, value, &mut out)?;
+                    out.resolved.insert(rule.env.clone());
+                }
+                Resolution::QuadletHandled => {
+                    out.resolved.insert(rule.env.clone());
+                }
+                Resolution::Existing => {}
+            }
         }
 
         Ok(out)
     }
 
-    /// A resolved value becomes a podman secret, a quadlet-handled one
-    /// is only recorded.
-    fn store_resolution(
-        podman: &dyn PodmanSecrets,
-        deploy_name: &str,
+    /// Store one resolved value through the cage's at-rest store,
+    /// fail-closed.
+    ///
+    /// The shape of `SecretWriter::set`, the writer behind `secret set`
+    /// and `cage create -s`: [`resolve_store`] with no scheme (`env:`
+    /// and `cmd:` say where a value comes *from*, not where it is
+    /// kept), and a fall back to the plaintext store only when an
+    /// encrypting backend failed at runtime *and* the operator set
+    /// `secrets.allow_plaintext`.
+    fn store_resolved(
+        &self,
+        target: &StoreTarget<'_>,
         env: &str,
-        result: &Resolution,
-        resolved: &mut BTreeSet<String>,
+        value: &str,
+        out: &mut Populated,
     ) -> Result<(), SecretError> {
-        match result {
-            Resolution::Resolved(value) => {
-                let full = format!("{deploy_name}.{env}");
-                replace_podman_secret(podman, &full, value)?;
-                resolved.insert(env.to_string());
+        let &StoreTarget {
+            podman,
+            cfg,
+            deploy_name,
+            state_dir,
+            platform,
+        } = target;
+        let mut store = resolve_store(cfg, self, Some(podman), "", platform).map_err(|e| {
+            SecretError::store(format!(
+                "refusing to store secret '{env}': {}. Enable an encrypting backend \
+                 (systemd-creds with a TPM2/host/per-user key) or, to accept \
+                 unencrypted at-rest storage, set `secrets.allow_plaintext: true` \
+                 in cage.yaml.",
+                e.message()
+            ))
+        })?;
+        if let Err(error) = store.set(deploy_name, env, value, state_dir) {
+            if !cfg.secrets.allow_plaintext || store.name() == "plaintext" {
+                return Err(SecretError::store(format!(
+                    "failed to store secret '{env}': {}",
+                    error.message()
+                )));
             }
-            Resolution::QuadletHandled => {
-                resolved.insert(env.to_string());
-            }
-            Resolution::Existing => {}
+            out.warnings.push(format!(
+                "warning: {} storage failed: {}",
+                store.name(),
+                error.message()
+            ));
+            store = plaintext_store_for(cfg, Some(podman));
+            store.set(deploy_name, env, value, state_dir).map_err(|e| {
+                SecretError::store(format!("failed to store secret '{env}': {}", e.message()))
+            })?;
+        }
+        if store.name() == "plaintext" {
+            out.warnings.push(format!(
+                "warning: secret '{deploy_name}.{env}' stored UNENCRYPTED at rest."
+            ));
+        } else {
+            out.encrypted.insert(env.to_owned());
         }
         Ok(())
     }
+}
+
+/// Where [`SecretHost::resolve_and_populate`] stores a resolved value:
+/// the arguments [`resolve_store`] and [`super::SecretStore::set`] take.
+struct StoreTarget<'a> {
+    podman: &'a dyn PodmanSecrets,
+    cfg: &'a Config,
+    deploy_name: &'a str,
+    state_dir: &'a Path,
+    platform: Platform,
 }
 
 /// The `cmd:` scheme's time limit.

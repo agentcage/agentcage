@@ -71,10 +71,22 @@ Secrets are stored outside the cage directory in host-level secure vaults:
 | :--- | :--- | :--- |
 | **Linux (systemd ≥ 250)** | `systemd-creds` | Encrypted using host TPM2 or root systemd credential key. Saved to `~/.config/agentcage/cages/<name>/creds/`. |
 | **macOS (All versions)** | macOS Keychain | Stored securely in the user's login Keychain under service `agentcage.<name>`. |
-| **Fallback (Plaintext)** | File storage (`0600`) | Stored in cleartext only if `secrets.allow_plaintext: true` is explicitly configured. |
+| **Fallback (Plaintext)** | Podman secret store on Linux, a `0600` file on apple-container | Stored in cleartext only if `secrets.allow_plaintext: true` (or `secrets.backend: plaintext`) is explicitly configured. Podman's default `file` secret driver does not encrypt: it keeps values base64-encoded in a `0600` `secretsdata.json` under the user's container storage. |
 
 ### Strict Fail-Closed Guarantee
-agentcage defaults to **fail-closed** encryption. If `systemd-creds` or the macOS Keychain is unavailable, `agentcage secret set` will refuse to store credentials in cleartext unless the operator explicitly sets `secrets.allow_plaintext: true` in `cage.yaml`.
+agentcage defaults to **fail-closed** encryption. If `systemd-creds` or the macOS Keychain is unavailable, agentcage refuses to store credentials in cleartext unless the operator explicitly sets `secrets.allow_plaintext: true` in `cage.yaml`.
+
+On the container backend this holds for every way a value reaches the store: `agentcage secret set`, `cage create -s`, `run -s`, a rule's `source: env:` or `source: cmd:` (resolved at `cage create`, `cage start` and `run`), and the secrets in a `cage restore`. With neither an encrypting backend nor `allow_plaintext`, each of them stops with `no encrypting secret backend is available and secrets.allow_plaintext is not set`. A restore carries on without the refused secrets and names them.
+
+A rule with `source: podman:` reads a secret you created in the Podman store yourself. That value is cleartext at rest, whatever the `secrets:` block says.
+
+### Where a value is in cleartext
+
+A `systemd-creds` secret on the container backend is on disk only as its encrypted `.cred` file. When the egress starts, its unit decrypts each one into a `0600` file in a per-cage directory on the runtime tmpfs (`$XDG_RUNTIME_DIR/agentcage/<name>/secrets/`), which is mounted read-only into the egress container and never into the cage. The unit removes that directory when the egress stops. The value does not pass through the Podman secret store.
+
+While a cage runs, the cleartext is therefore in memory only: the tmpfs file and the egress process. Swap is not excluded; encrypt it if that matters to you.
+
+The vm backend is different. The host keeps the value encrypted (`systemd-creds` on Linux, the Keychain on macOS), and each start copies it into the Podman secret store inside the Lima guest, which is cleartext on the guest's disk image. `run -s` and `cage restore` on the vm backend also stage values in cleartext on the host first (a `0600` file and the host Podman store). Protect a host that runs vm cages with disk encryption.
 
 ---
 

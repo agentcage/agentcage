@@ -260,7 +260,7 @@ e2e_pass "3.5" "Remove secret"
 # the dangling `Secret=<cage>.MY_API_KEY` line is dropped.
 e2e_timer_start
 QUADLET="$HOME/.config/containers/systemd/${CAGE}-egress.container"
-if [ -f "$QUADLET" ] && ! grep -q "Secret=${CAGE}.MY_API_KEY" "$QUADLET"; then
+if [ -f "$QUADLET" ] && ! grep -Eq "Secret=${CAGE}.MY_API_KEY|/secrets/MY_API_KEY\"" "$QUADLET"; then
   e2e_pass "3.5b" "Quadlet drops Secret= for removed entry"
 else
   e2e_fail "3.5b" "Quadlet drops Secret= for removed entry" \
@@ -287,7 +287,7 @@ repatch_mock "$CAGE" httpbin.org || true
 # reality in both directions (rm drops, set re-adds).
 e2e_timer_start
 echo "revived-value" | "$AGENTCAGE" secret set "$CAGE" MY_API_KEY >/dev/null 2>&1 || true
-if grep -q "Secret=${CAGE}.MY_API_KEY" "$QUADLET" 2>/dev/null; then
+if grep -Eq "Secret=${CAGE}.MY_API_KEY|/secrets/MY_API_KEY\"" "$QUADLET" 2>/dev/null; then
   e2e_pass "3.5d" "secret set re-adds Secret= line"
 else
   e2e_fail "3.5d" "secret set re-adds Secret= line" \
@@ -333,9 +333,21 @@ else
   e2e_fail "3.8" "Source secrets listed" "expected SRC_ENV_KEY and SRC_CMD_KEY in output"
 fi
 
+# A resolved env:/cmd: value is stored like `secret set` stores one: a
+# systemd-creds .cred blob where the host can encrypt, the podman store
+# otherwise (this cage sets allow_plaintext). Read it from wherever it is.
+stored_source_value() {
+  local cred="${XDG_CONFIG_HOME:-$HOME/.config}/agentcage/cages/${CAGE_SRC}/creds/$1.cred"
+  if [ -f "$cred" ]; then
+    systemd-creds decrypt "$cred" - 2>&1
+  else
+    podman secret inspect --showsecret --format '{{.SecretData}}' "${CAGE_SRC}.$1" 2>&1
+  fi
+}
+
 # 3.9: Verify env: secret value was resolved correctly
 e2e_timer_start
-VALUE=$(podman secret inspect --showsecret --format '{{.SecretData}}' "${CAGE_SRC}.SRC_ENV_KEY" 2>&1) || true
+VALUE=$(stored_source_value SRC_ENV_KEY) || true
 if [ "$VALUE" = "env-secret-value-99" ]; then
   e2e_pass "3.9" "env: value resolved correctly"
 else
@@ -344,7 +356,7 @@ fi
 
 # 3.10: Verify cmd: secret value was resolved correctly
 e2e_timer_start
-VALUE=$(podman secret inspect --showsecret --format '{{.SecretData}}' "${CAGE_SRC}.SRC_CMD_KEY" 2>&1) || true
+VALUE=$(stored_source_value SRC_CMD_KEY) || true
 if [ "$VALUE" = "cmd-secret-value-42" ]; then
   e2e_pass "3.10" "cmd: value resolved correctly"
 else

@@ -313,6 +313,14 @@ fn backup_inner(ctx: &Ctx, matches: &ArgMatches) -> Result<(), ExitCode> {
         );
     }
 
+    // A fourth: the `.cred` blobs. A systemd-creds value is not in the
+    // podman store at all — the egress unit decrypts the blob straight
+    // into its tmpfs staging directory — so the blob's name is the only
+    // record that the key is stored, and decrypting it here is the only
+    // way to archive the value.
+    let cred_keys = ctx.paths.list_cred_keys(&name).unwrap_or_default();
+    merge_at_rest_keys(&mut stored, &cred_keys);
+
     if include_secrets {
         eprintln!("WARNING: Including secrets in backup. Store the tarball securely.");
         if !stored.is_empty() {
@@ -324,6 +332,15 @@ fn backup_inner(ctx: &Ctx, matches: &ArgMatches) -> Result<(), ExitCode> {
                     .flatten();
                 let value = match at_rest_value {
                     Some(value) => value,
+                    None if cred_keys.contains(key) => {
+                        let cred = ctx.paths.cred_path(&name, key);
+                        agentcage_exec::tools::creds::SystemdCreds::new(ctx.runner.as_ref())
+                            .decrypt(&cred.display().to_string())
+                            .map_err(|e| {
+                                eprintln!("error: could not decrypt secret '{key}': {e}");
+                                ExitCode::from(EXIT_FAILURE)
+                            })?
+                    }
                     None => podman.secret_read(&format!("{prefix}{key}")).map_err(|e| {
                         eprintln!("error: could not read secret '{key}': {e}");
                         ExitCode::from(EXIT_FAILURE)
@@ -1063,8 +1080,31 @@ fn restore_inner(ctx: &Ctx, matches: &ArgMatches) -> Result<(), ExitCode> {
     // `a_vm_restore_uses_the_host_store`.
     let podman = agentcage_exec::tools::podman::Podman::new(ctx.runner.as_ref());
 
-    restore_secrets(&podman, &manifest, &target, &backup_dir);
+    // The config goes first, because where a container cage's values
+    // are kept is the restored `cage.yaml`'s decision (`secrets:`), and
+    // an encrypted one is a `.cred` blob in the deployment directory
+    // that step creates.
     restore_config(ctx, &target, &backup_dir, new_name)?;
+    let env = agentcage_cli::secrets::SystemEnv;
+    let secret_host = agentcage_cli::secrets::SecretHost::detect(ctx.runner.as_ref(), &env);
+    let state_dir = ctx.paths.deployment_dir(&target);
+    let restored_config = ctx
+        .paths
+        .load_deployment_config(&target, &agentcage_cli::hostenv::RealHost)
+        .ok();
+    // The container backend only. A vm cage's values are staged in the
+    // host podman store for `VmBackend::bridge_secrets`, as described
+    // above, and that is unchanged here.
+    let at_rest = restored_config
+        .as_ref()
+        .filter(|config| config.isolation == "container")
+        .map(|config| RestoreStore {
+            config,
+            host: &secret_host,
+            state_dir: &state_dir,
+            platform: agentcage_cli::secrets::Platform::host(),
+        });
+    restore_secrets(&podman, &manifest, &target, &backup_dir, at_rest.as_ref());
 
     // ── Build and deploy ────────────────────────────────
     if no_start {
@@ -1439,10 +1479,70 @@ fn check_staged_links(backup_dir: &Path) -> Result<(), String> {
     walk(backup_dir, Path::new(""))
 }
 
-/// Put the archived secret values back into the podman store, or tell
-/// the operator which ones they have to set by hand.
+/// The at-rest store a container cage's archived values are restored
+/// into: what [`agentcage_cli::secrets::resolve_store`] needs to make
+/// the choice `secret set` and `cage create -s` make.
+struct RestoreStore<'a> {
+    config: &'a Config,
+    host: &'a agentcage_cli::secrets::SecretHost<'a>,
+    state_dir: &'a Path,
+    platform: agentcage_cli::secrets::Platform,
+}
+
+impl RestoreStore<'_> {
+    /// Store one value, fail-closed: encrypted with systemd-creds where
+    /// the host can, in the podman store only under
+    /// `secrets.allow_plaintext` (or `backend: plaintext`), and refused
+    /// otherwise. The message never carries the value.
+    fn set(
+        &self,
+        podman: &agentcage_exec::tools::podman::Podman<'_>,
+        target: &str,
+        key: &str,
+        value: &str,
+    ) -> Result<(), String> {
+        use agentcage_cli::secrets::{plaintext_store_for, resolve_store};
+        let mut store = resolve_store(self.config, self.host, Some(podman), "", self.platform)
+            .map_err(|error| {
+                format!(
+                    "refusing to store it: {} (set it with 'agentcage secret set {target} \
+                     {key}' once an encrypting backend is available, or set \
+                     secrets.allow_plaintext)",
+                    error.message()
+                )
+            })?;
+        if let Err(error) = store.set(target, key, value, self.state_dir) {
+            if !self.config.secrets.allow_plaintext || store.name() == "plaintext" {
+                return Err(error.message());
+            }
+            eprintln!(
+                "warning: {} storage failed: {}",
+                store.name(),
+                error.message()
+            );
+            store = plaintext_store_for(self.config, Some(podman));
+            store
+                .set(target, key, value, self.state_dir)
+                .map_err(|error| error.message())?;
+        }
+        if store.name() == "plaintext" {
+            eprintln!("warning: secret '{target}.{key}' stored UNENCRYPTED at rest.");
+        }
+        Ok(())
+    }
+}
+
+/// Put the archived secret values back into the cage's secret store, or
+/// tell the operator which ones they have to set by hand.
 ///
-/// Best-effort: a store that cannot be written is a
+/// With `at_rest` (a container cage) each value goes through the store
+/// the cage's `secrets:` block selects, as `secret set` would put it.
+/// Without it (a vm cage, whose host podman store is only a staging
+/// area for the guest) it goes to the podman store, as it always has.
+/// A restore used to write every value to the podman store, which keeps
+/// it unencrypted on disk, whatever `secrets.allow_plaintext` said.
+///
+/// Best-effort: a store that cannot be written, or refuses, is a
 /// warning, because the config has already been extracted and the
 /// operator can set the secrets afterwards. A `return Err` here would
 /// leave the cage half-restored with nothing said about it.
@@ -1456,6 +1556,7 @@ fn restore_secrets(
     manifest: &Manifest,
     target: &str,
     backup_dir: &Path,
+    at_rest: Option<&RestoreStore<'_>>,
 ) {
     let secrets_dir = backup_dir.join("secrets");
     if is_staged_dir(&secrets_dir) && manifest.secrets_included {
@@ -1485,11 +1586,18 @@ fn restore_secrets(
             let (Some(key), Ok(value)) = (key, std::fs::read_to_string(&file)) else {
                 continue;
             };
-            let full = format!("{target}.{key}");
-            if podman.secret_exists(&full).unwrap_or(false) {
-                let _ = podman.secret_remove(&full);
-            }
-            match podman.secret_create(&full, &value) {
+            let outcome = if let Some(store) = at_rest {
+                store.set(podman, target, &key, &value)
+            } else {
+                let full = format!("{target}.{key}");
+                if podman.secret_exists(&full).unwrap_or(false) {
+                    let _ = podman.secret_remove(&full);
+                }
+                podman
+                    .secret_create(&full, &value)
+                    .map_err(|error| error.to_string())
+            };
+            match outcome {
                 Ok(()) => restored += 1,
                 Err(error) => eprintln!("warning: could not restore secret '{key}': {error}"),
             }
@@ -1505,9 +1613,18 @@ fn restore_secrets(
         .secret_keys
         .iter()
         .filter(|key| {
-            !podman
-                .secret_exists(&format!("{target}.{key}"))
-                .unwrap_or(false)
+            // A `.cred` blob is the value, for a cage that encrypts.
+            let encrypted = at_rest.is_some_and(|store| {
+                store
+                    .state_dir
+                    .join("creds")
+                    .join(format!("{key}.cred"))
+                    .is_file()
+            });
+            !encrypted
+                && !podman
+                    .secret_exists(&format!("{target}.{key}"))
+                    .unwrap_or(false)
         })
         .collect();
     if missing.is_empty() {
@@ -2317,7 +2434,7 @@ mod tests {
         );
 
         let podman = agentcage_exec::tools::podman::Podman::new(ctx.runner.as_ref());
-        restore_secrets(&podman, &manifest, RICH, &backup_dir);
+        restore_secrets(&podman, &manifest, RICH, &backup_dir, None);
         restore_config(&ctx, RICH, &backup_dir, None).unwrap();
         restore_capture(&ctx, RICH, &backup_dir);
 
@@ -4826,7 +4943,7 @@ secret_injection:
         .unwrap();
 
         let podman = agentcage_exec::tools::podman::Podman::new(ctx.runner.as_ref());
-        restore_secrets(&podman, &manifest, "vm-cage", &backup_dir);
+        restore_secrets(&podman, &manifest, "vm-cage", &backup_dir, None);
 
         let calls = fake.argv_sequence();
         assert!(!calls.is_empty(), "no secret was restored at all");
@@ -4864,7 +4981,7 @@ secret_injection:
         .unwrap();
 
         let podman = agentcage_exec::tools::podman::Podman::new(ctx.runner.as_ref());
-        restore_secrets(&podman, &manifest, "x", &backup_dir);
+        restore_secrets(&podman, &manifest, "x", &backup_dir, None);
 
         let calls = fake.argv_sequence();
         assert!(
@@ -4898,7 +5015,7 @@ secret_injection:
         .unwrap();
 
         let podman = agentcage_exec::tools::podman::Podman::new(ctx.runner.as_ref());
-        restore_secrets(&podman, &manifest, "x", &backup_dir);
+        restore_secrets(&podman, &manifest, "x", &backup_dir, None);
         assert!(
             fake.argv_sequence().is_empty(),
             "{:?}",
@@ -5027,6 +5144,162 @@ secret_injection:
             "{:?}",
             fake.argv_sequence()
         );
+    }
+
+    /// An archive carrying one secret value, and a container cage's
+    /// config with the given `secrets.allow_plaintext`.
+    fn container_restore(
+        dir: &TestDir,
+        allow_plaintext: bool,
+    ) -> (PathBuf, Manifest, agentcage_core::config::Config) {
+        use agentcage_core::config::Config;
+        let backup_dir = dir.join("agentcage-backup");
+        fs::create_dir_all(backup_dir.join("secrets")).unwrap();
+        fs::write(backup_dir.join("secrets/API_KEY"), "sk-not-a-real-key").unwrap();
+        let manifest = Manifest::parse(
+            "{\"format_version\": 1, \"cage_name\": \"acme\", \
+             \"isolation\": \"container\", \"secret_keys\": [\"API_KEY\"], \
+             \"secrets_included\": true}",
+        )
+        .unwrap();
+        let mut config = Config {
+            name: "acme".to_owned(),
+            isolation: "container".to_owned(),
+            ..Config::default()
+        };
+        config.secrets.allow_plaintext = allow_plaintext;
+        (backup_dir, manifest, config)
+    }
+
+    /// Restore the archive of [`container_restore`] through the cage's
+    /// at-rest store and hand back what was run.
+    fn restore_container_secrets(
+        label: &str,
+        allow_plaintext: bool,
+        fake: &FakeRunner,
+    ) -> Vec<Vec<String>> {
+        let dir = TestDir::new(label);
+        let (backup_dir, manifest, config) = container_restore(&dir, allow_plaintext);
+        let env = agentcage_cli::secrets::MapEnv::new();
+        let host = agentcage_cli::secrets::SecretHost::new(fake, &env, true);
+        let state_dir = dir.join("state");
+        let store = super::RestoreStore {
+            config: &config,
+            host: &host,
+            state_dir: &state_dir,
+            platform: agentcage_cli::secrets::Platform::Other,
+        };
+        let podman = agentcage_exec::tools::podman::Podman::new(fake);
+        restore_secrets(&podman, &manifest, "acme", &backup_dir, Some(&store));
+        fake.argv_sequence()
+    }
+
+    /// **A container restore does not write plaintext the cage never
+    /// opted into.** No encrypting backend, no `allow_plaintext`: the
+    /// value is refused with a warning and nothing is run. It used to
+    /// be a bare `podman secret create`, and that store keeps the value
+    /// unencrypted on disk.
+    #[test]
+    fn a_container_restore_refuses_plaintext_without_the_opt_in() {
+        let fake = FakeRunner::new();
+        fake.stub_missing("systemd-creds");
+        let calls = restore_container_secrets("restore-secret-refused", false, &fake);
+        assert!(calls.is_empty(), "{calls:?}");
+    }
+
+    /// With a working `systemd-creds` the restored value is encrypted,
+    /// on stdin, and never `podman secret create`d.
+    #[test]
+    fn a_container_restore_encrypts_with_systemd_creds_when_the_host_can() {
+        let fake = FakeRunner::new();
+        fake.stub_which("systemd-creds", "/usr/bin/systemd-creds");
+        fake.on(["systemctl", "--version"], Reply::ok("systemd 256\n"));
+        fake.on(["podman", "secret", "inspect"], Reply::status(1));
+        fake.default_reply(Reply::success());
+        let calls = restore_container_secrets("restore-secret-encrypted", false, &fake);
+
+        assert!(
+            calls
+                .iter()
+                .any(|argv| argv[0] == "systemd-creds" && argv.contains(&"API_KEY".to_owned())),
+            "{calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|argv| argv.contains(&"create".to_owned())),
+            "{calls:?}"
+        );
+        for call in fake.calls() {
+            assert!(
+                !call
+                    .raw_argv()
+                    .iter()
+                    .any(|arg| arg.contains("sk-not-a-real-key")),
+                "the value reached argv"
+            );
+        }
+    }
+
+    /// `secrets.allow_plaintext` is the opt-in that still restores into
+    /// the podman store.
+    #[test]
+    fn a_container_restore_uses_the_podman_store_under_allow_plaintext() {
+        let fake = FakeRunner::new();
+        fake.stub_missing("systemd-creds");
+        fake.on(["podman", "secret", "inspect"], Reply::status(1));
+        fake.default_reply(Reply::success());
+        let calls = restore_container_secrets("restore-secret-plaintext", true, &fake);
+        assert_eq!(
+            calls.last().map(Vec::as_slice),
+            Some(&["podman", "secret", "create", "acme.API_KEY", "-"].map(str::to_owned)[..])
+        );
+    }
+
+    /// The link refusal holds on the at-rest path too: a container
+    /// restore that routes values through the cage's store still does
+    /// not read a `secrets/KEY` that is a link, and still restores the
+    /// regular file beside it.
+    #[test]
+    fn a_container_restore_does_not_read_a_secret_that_is_a_link() {
+        let fake = FakeRunner::new();
+        fake.stub_missing("systemd-creds");
+        fake.on(["podman", "secret", "inspect"], Reply::status(1));
+        fake.default_reply(Reply::success());
+
+        let dir = TestDir::new("restore-secret-link-at-rest");
+        let (backup_dir, manifest, config) = container_restore(&dir, true);
+        fs::write(dir.join("host-file"), "HOST CONTENT").unwrap();
+        std::os::unix::fs::symlink(dir.join("host-file"), backup_dir.join("secrets/STOLEN"))
+            .unwrap();
+        let env = agentcage_cli::secrets::MapEnv::new();
+        let host = agentcage_cli::secrets::SecretHost::new(&fake, &env, true);
+        let state_dir = dir.join("state");
+        let store = super::RestoreStore {
+            config: &config,
+            host: &host,
+            state_dir: &state_dir,
+            platform: agentcage_cli::secrets::Platform::Other,
+        };
+        let podman = agentcage_exec::tools::podman::Podman::new(&fake);
+        restore_secrets(&podman, &manifest, "acme", &backup_dir, Some(&store));
+
+        let calls = fake.argv_sequence();
+        assert!(
+            calls.iter().flatten().any(|arg| arg == "acme.API_KEY"),
+            "the regular secret was not restored: {calls:?}"
+        );
+        assert!(
+            !calls.iter().flatten().any(|arg| arg.contains("STOLEN")),
+            "a link was read as a secret: {calls:?}"
+        );
+        for call in fake.calls() {
+            assert!(
+                !call
+                    .raw_argv()
+                    .iter()
+                    .any(|arg| arg.contains("HOST CONTENT")),
+                "the link's target reached argv"
+            );
+        }
     }
 
     /// **The union rule, which is half of the stale-value bug.**

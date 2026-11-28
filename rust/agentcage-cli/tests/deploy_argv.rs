@@ -613,3 +613,76 @@ fn a_deploy_without_capture_creates_no_capture_directory() {
         "a cage without capture.enable_har must not get a capture dir"
     );
 }
+
+// ── destroy: cleartext leftovers of encrypted secrets ───────────
+
+/// `podman secret rm <name>` calls in a recorded sequence.
+fn removed_secrets(fake: &FakeRunner) -> Vec<String> {
+    fake.argv_sequence()
+        .into_iter()
+        .filter(|argv| argv.len() == 4 && argv[..3] == ["podman", "secret", "rm"])
+        .map(|argv| argv[3].clone())
+        .collect()
+}
+
+/// A cage with one systemd-creds secret (`API_KEY`, a `.cred` blob) and
+/// two podman secrets: a leftover cleartext copy of `API_KEY`, which a
+/// unit rendered by an earlier release created at every egress start,
+/// and `PLAIN`, which exists only in the podman store.
+fn stub_destroy(paths: &Paths, fake: &FakeRunner) {
+    let cred = paths.cred_path("acme", "API_KEY");
+    std::fs::create_dir_all(cred.parent().expect("creds/")).expect("creds dir");
+    std::fs::write(&cred, b"ciphertext").expect("the blob");
+    fake.assume_installed();
+    fake.on(
+        ["podman", "secret", "ls"],
+        Reply::ok("acme.API_KEY\nacme.PLAIN\nother.API_KEY\n"),
+    );
+    fake.default_reply(Reply::success());
+}
+
+/// `cage destroy` removes every podman secret of the cage, the leftover
+/// cleartext copies included, and nobody else's.
+#[test]
+fn destroy_removes_the_cleartext_leftovers_of_encrypted_secrets() {
+    let dir = TestDir::new("destroy-leftovers");
+    let paths = Paths::under(dir.path());
+    let fake = FakeRunner::new();
+    stub_destroy(&paths, &fake);
+
+    let removed = ContainerBackend::with_elevation(&paths, &fake, "9.9.9", Elevation::none())
+        .destroy_resources("acme", false)
+        .expect("destroys");
+
+    assert_eq!(removed_secrets(&fake), ["acme.API_KEY", "acme.PLAIN"]);
+    assert!(
+        removed.contains(&"secret:acme.API_KEY".to_owned()),
+        "{removed:?}"
+    );
+}
+
+/// `--keep-secrets` keeps the value, not a cleartext copy of it: the
+/// `.cred` blob is what survives, so the podman secret shadowing it
+/// still goes. A secret that lives only in the podman store is the kept
+/// value itself and stays.
+#[test]
+fn destroy_keeping_secrets_still_removes_the_cleartext_copy_of_an_encrypted_one() {
+    let dir = TestDir::new("destroy-keep-leftovers");
+    let paths = Paths::under(dir.path());
+    let fake = FakeRunner::new();
+    stub_destroy(&paths, &fake);
+
+    let removed = ContainerBackend::with_elevation(&paths, &fake, "9.9.9", Elevation::none())
+        .destroy_resources("acme", true)
+        .expect("destroys");
+
+    assert_eq!(removed_secrets(&fake), ["acme.API_KEY"]);
+    assert!(
+        !removed.contains(&"secret:acme.PLAIN".to_owned()),
+        "{removed:?}"
+    );
+    assert!(
+        paths.cred_path("acme", "API_KEY").is_file(),
+        "the blob is kept"
+    );
+}

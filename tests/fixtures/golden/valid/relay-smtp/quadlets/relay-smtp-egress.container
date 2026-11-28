@@ -129,6 +129,7 @@ ExecStartPre=-/bin/bash -c 'podman unshare chown -R 0:0 "%t/agentcage/relay-smtp
 ExecStartPre=-/bin/bash -c 'umask 077; f="%t/agentcage/relay-smtp/secrets/GOLDEN_SET_VAR"; if v=$(podman secret inspect --showsecret --format "{{.SecretData}}" "relay-smtp.GOLDEN_SET_VAR" 2>/dev/null); then printf %%s "$v" > "$f"; else rm -f "$f"; fi'
 ExecStartPre=-/bin/bash -c 'umask 077; f="%t/agentcage/relay-smtp/secrets/GOLDEN_SMTP_PASSWORD"; if v=$(podman secret inspect --showsecret --format "{{.SecretData}}" "relay-smtp.GOLDEN_SMTP_PASSWORD" 2>/dev/null); then printf %%s "$v" > "$f"; else rm -f "$f"; fi'
 ExecStartPre=-/bin/bash -c 'podman unshare chown -R 200:200 "%t/agentcage/relay-smtp/secrets"'
+ExecStopPost=-/bin/bash -c 'podman unshare rm -rf "%t/agentcage/relay-smtp/secrets"'
 ExecStartPre=/bin/bash -c 'mp=$(podman volume inspect agentcage-certs-relay-smtp --format "{{.Mountpoint}}") && podman unshare chown 200:200 "$mp"'
 Restart=on-failure
 

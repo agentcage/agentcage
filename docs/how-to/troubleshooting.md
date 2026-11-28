@@ -122,6 +122,10 @@ agentcage renders expected failures as a single `error: ...` line; set `AGENTCAG
     allow_plaintext: true
   ```
 
+#### Symptom: "refusing to store secret '…': no encrypting secret backend is available and secrets.allow_plaintext is not set"
+- **Cause**: The same refusal, from `run -s`, `cage create`, `cage start` or `cage restore`. A `-s KEY=VALUE`, a rule's `source: env:` / `source: cmd:` value and a restored secret are stored like `agentcage secret set` stores one: encrypted, or not at all.
+- **Solution**: Make `systemd-creds` usable (systemd 250 or newer with a TPM2, host or per-user key; `agentcage doctor` reports it), or set `secrets.allow_plaintext: true` as above to accept cleartext storage in the Podman secret store.
+
 #### Symptom: Agent leaks real credentials in terminal or GitHub issues
 - **Cause**: Real secrets were hardcoded directly in `container.env` in `cage.yaml` instead of using `agentcage secret set`.
 - **Solution**:

@@ -138,6 +138,7 @@ ExecStartPre=/bin/bash -c 'umask 077; mkdir -p "%t/agentcage/agents-decider-full
 ExecStartPre=-/bin/bash -c 'podman unshare chown -R 0:0 "%t/agentcage/agents-decider-full/secrets"'
 ExecStartPre=-/bin/bash -c 'umask 077; f="%t/agentcage/agents-decider-full/secrets/GOLDEN_SET_VAR"; if v=$(podman secret inspect --showsecret --format "{{.SecretData}}" "agents-decider-full.GOLDEN_SET_VAR" 2>/dev/null); then printf %%s "$v" > "$f"; else rm -f "$f"; fi'
 ExecStartPre=-/bin/bash -c 'podman unshare chown -R 200:200 "%t/agentcage/agents-decider-full/secrets"'
+ExecStopPost=-/bin/bash -c 'podman unshare rm -rf "%t/agentcage/agents-decider-full/secrets"'
 ExecStartPre=/bin/bash -c 'mp=$(podman volume inspect agentcage-certs-agents-decider-full --format "{{.Mountpoint}}") && podman unshare chown 200:200 "$mp"'
 # The grants overlay dir is a TRUE DUAL-WRITER across the rootless user
 # namespace: the egress proxy (container uid 200, mapped to a subuid on the

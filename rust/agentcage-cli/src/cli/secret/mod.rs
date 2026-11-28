@@ -205,12 +205,21 @@ fn run_list(ctx: &Ctx, name: &str, as_json: bool) -> Result<(), ExitCode> {
             name,
         );
         let prefix = format!("{name}.");
-        podman
+        let mut present: Vec<String> = podman
             .secret_list(&prefix)
             .unwrap_or_default()
             .into_iter()
             .map(|full| full[prefix.len()..].to_owned())
-            .collect()
+            .collect();
+        // A systemd-creds value is a `.cred` blob and is never in the
+        // podman store: the egress unit decrypts it straight into its
+        // tmpfs staging directory.
+        for key in ctx.paths.list_cred_keys(name).unwrap_or_default() {
+            if !present.contains(&key) {
+                present.push(key);
+            }
+        }
+        present
     };
     if as_json {
         let (rows, missing) = rows(&config, &present);
