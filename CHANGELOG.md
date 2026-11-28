@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.55.0] - 2026-11-28
+
 ### Security
 
 - **wasmtime 49.0.6 and rustix 1.1.6** ([RUSTSEC-2026-0566](https://rustsec.org/advisories/RUSTSEC-2026-0566) to [RUSTSEC-2026-0573](https://rustsec.org/advisories/RUSTSEC-2026-0573), [RUSTSEC-2026-0486](https://rustsec.org/advisories/RUSTSEC-2026-0486)). The egress runs custom inspectors on wasmtime, and 49.0.5 had eight advisories against it, each a guest-triggered abort, panic or unbounded allocation; rustix 1.1.5 had one soundness advisory in its xattr functions, which agentcage does not call. Rebuild cages with `agentcage cage update <name>` to get the new egress.
