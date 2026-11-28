@@ -1027,6 +1027,7 @@ mod tests {
         let blocked = [UnmaskableMask {
             target: "/workspace/.git/hooks".to_owned(),
             blocker: "/home/luca/wt/.git".to_owned(),
+            host_root: "/home/luca/wt".to_owned(),
         }];
         let argv = cage_argv(
             "demo",

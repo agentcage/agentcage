@@ -19,9 +19,9 @@ use crate::quadlets::{
 };
 use crate::value_fmt::quote_text;
 use crate::volume_mounts::{
-    self, MountTarget, TMPFS_COPYUP_OPTIONS, enclosing_mount, is_non_persistent_volume,
-    mask_copyup_entries, mask_mountpoint_dirs, split_volume_spec, tmpfs_spec_options,
-    tmpfs_spec_target, validate_non_persistent_volume, volume_options,
+    self, MountTarget, TMPFS_COPYUP_OPTIONS, enclosing_mount, git_config_binds,
+    is_non_persistent_volume, mask_copyup_entries, mask_mountpoint_dirs, split_volume_spec,
+    tmpfs_spec_options, tmpfs_spec_target, validate_non_persistent_volume, volume_options,
 };
 
 /// `/tmp` semantics: writable by every uid in the cage, sticky so one
@@ -625,6 +625,24 @@ pub fn generate_quadlets(
         mount_targets.push(MountTarget::new(bind_target, bind_source));
         expanded_volumes.push(expanded);
     }
+
+    // A `.git/hooks` mask (#170) leaves `.git/config` one directory up
+    // writable, and `core.fsmonitor`, `core.hooksPath`, `core.sshCommand`
+    // and friends in it make the operator's next host-side git run a
+    // program the cage chose. Bind each such config read-only over
+    // itself, when it exists as a plain file right now. This is decided
+    // when the unit is generated, like every other volume: a repository
+    // created later is covered from the next deploy. No VM staging — the
+    // file sits inside a directory the bind above already shares.
+    let git_config = git_config_binds(
+        &cc.tmpfs,
+        &mount_targets,
+        &|path| host.realpath(path),
+        &|path| host.exists(path),
+        &|path| host.is_dir(path),
+    );
+    out.warnings.extend(git_config.warnings);
+    expanded_volumes.extend(git_config.volumes);
 
     let non_persistent_runtime_root =
         if non_persistent_precreate_dirs.is_empty() && non_persistent_file_copies.is_empty() {
@@ -2216,5 +2234,90 @@ dns_servers: [192.0.2.53]
                 "{error}"
             );
         }
+    }
+
+    /// A host where the project is, or is not, a git repository.
+    struct RepoHost {
+        has_config: bool,
+    }
+
+    impl QuadletHost for RepoHost {
+        fn env_var(&self, name: &str) -> Option<String> {
+            TestHost.env_var(name)
+        }
+        fn realpath(&self, path: &str) -> String {
+            path.to_owned()
+        }
+        fn exists(&self, path: &str) -> bool {
+            self.has_config || !path.ends_with("/.git/config")
+        }
+        fn is_dir(&self, path: &str) -> bool {
+            !path.ends_with("/.git/config")
+        }
+        fn stage_vm_file_volume(&self, source: &str, _deploy: &str) -> Result<String, String> {
+            Ok(source.to_owned())
+        }
+        fn detect_default_creds_scope(&self) -> Option<String> {
+            Some("user".to_owned())
+        }
+    }
+
+    /// The `.git/hooks` mask alone left `.git/config` writable, and
+    /// `core.fsmonitor` there runs on the operator's next host-side `git
+    /// status`. The cage unit now binds the config read-only over itself
+    /// — when there is one, and never by inventing it.
+    #[test]
+    fn a_hooks_mask_brings_a_read_only_git_config_bind() {
+        let yaml = r"
+name: c
+container:
+  image: busybox
+  volumes: ['~/project:/workspace:rw']
+  tmpfs: ['/workspace/.git/hooks/:rw,noexec,notmpcopyup']
+domains:
+  allow: [api.example.com]
+dns_servers: [192.0.2.53]
+";
+        let config = crate::config::load(
+            "cage.yaml",
+            yaml,
+            &crate::config::FixedHost::linux(&["192.0.2.53"]),
+        )
+        .expect("valid config");
+        let state = StatePaths {
+            config_root: "/cfg/agentcage".to_owned(),
+            data_root: "/data/agentcage".to_owned(),
+        };
+        let render = |has_config: bool| {
+            generate_quadlets(
+                &config,
+                &GenerateOptions {
+                    config_host_path: "/cfg/agentcage/cages/c/cage.yaml",
+                    patches_host_dir: "/data/patches",
+                    deploy_name: "c",
+                    rootless: true,
+                    used_octets: None,
+                    network_octet: None,
+                    store_secrets: None,
+                    state: &state,
+                    version: "9.9.9",
+                    egress_tag: "9.9.9-0123456789ab",
+                },
+                &RepoHost { has_config },
+            )
+            .expect("renders")
+        };
+        let guard = "Volume=/home/tester/project/.git/config:/workspace/.git/config:ro\n";
+
+        let repo = render(true);
+        let cage = &repo.files["c-cage.container"];
+        assert!(cage.contains(guard), "{cage}");
+        assert!(cage.contains("Volume=/home/tester/project:/workspace:rw\n"));
+        assert!(repo.warnings.is_empty(), "{:?}", repo.warnings);
+
+        let plain = render(false);
+        let cage = &plain.files["c-cage.container"];
+        assert!(!cage.contains(".git/config"), "{cage}");
+        assert!(plain.warnings.is_empty(), "{:?}", plain.warnings);
     }
 }
