@@ -127,6 +127,7 @@ ExecStartPre=/bin/bash -c 'umask 077; mkdir -p "%t/agentcage/relay-imap-write-mo
 ExecStartPre=-/bin/bash -c 'podman unshare chown -R 0:0 "%t/agentcage/relay-imap-write-mode/secrets"'
 ExecStartPre=-/bin/bash -c 'umask 077; f="%t/agentcage/relay-imap-write-mode/secrets/GOLDEN_SET_VAR"; if v=$(podman secret inspect --showsecret --format "{{.SecretData}}" "relay-imap-write-mode.GOLDEN_SET_VAR" 2>/dev/null); then printf %%s "$v" > "$f"; else rm -f "$f"; fi'
 ExecStartPre=-/bin/bash -c 'podman unshare chown -R 200:200 "%t/agentcage/relay-imap-write-mode/secrets"'
+ExecStopPost=-/bin/bash -c 'podman unshare rm -rf "%t/agentcage/relay-imap-write-mode/secrets"'
 ExecStartPre=/bin/bash -c 'mp=$(podman volume inspect agentcage-certs-relay-imap-write-mode --format "{{.Mountpoint}}") && podman unshare chown 200:200 "$mp"'
 Restart=on-failure
 

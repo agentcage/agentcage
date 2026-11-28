@@ -64,6 +64,8 @@ agentcage cage restore ~/backups/my-agent.tar.gz
 
 This restores the secrets the archive carries and the cage's configuration, regenerates `proxy-config.yaml` and `dns-allowlist.conf`, and builds and starts the cage. It then stops the cage, imports the named volumes and starts it again. On `vm` only the cage's unit is stopped, so the volumes are imported into the running VM. The capture log is restored too.
 
+On `container`, each restored secret is stored the way `agentcage secret set` stores it: encrypted with `systemd-creds`, or in the Podman secret store if the restored `cage.yaml` sets `secrets.allow_plaintext: true`. On a host that can do neither, the restore warns for each secret it did not store and carries on; set those with `agentcage secret set` afterwards. On `vm` the values are staged in the host's Podman secret store, in cleartext, for the VM to pick up.
+
 ### Restoring Under a Different Name (Cloning)
 To duplicate an existing cage configuration and volume state under a new name:
 

@@ -130,15 +130,15 @@ Environment="ALLOW_ICMP=0"
 # target — a direct connection from a foreign netns has no
 # REDIRECT-supplied original dst and the handshake fails.
 Environment="AGENTCAGE_REGULAR_BIND=10.89.217.10:8080"
-Secret=agents-decider-openrouter.FAKE_DECIDER_KEY,type=env,target=FAKE_DECIDER_KEY
 Volume=%t/agentcage/agents-decider-openrouter/secrets:/home/acproxy/secrets:ro,Z
 
 [Service]
-ExecStartPre=/bin/bash -o pipefail -c 'podman secret rm "agents-decider-openrouter.FAKE_DECIDER_KEY" 2>/dev/null || true; systemd-creds --user decrypt --name "FAKE_DECIDER_KEY" "{{XDG_CONFIG_HOME}}/agentcage/cages/agents-decider-openrouter/creds/FAKE_DECIDER_KEY.cred" - | podman secret create "agents-decider-openrouter.FAKE_DECIDER_KEY" -'
 ExecStartPre=/bin/bash -c 'umask 077; mkdir -p "%t/agentcage/agents-decider-openrouter/secrets"'
 ExecStartPre=-/bin/bash -c 'podman unshare chown -R 0:0 "%t/agentcage/agents-decider-openrouter/secrets"'
-ExecStartPre=-/bin/bash -c 'umask 077; f="%t/agentcage/agents-decider-openrouter/secrets/FAKE_DECIDER_KEY"; if v=$(podman secret inspect --showsecret --format "{{.SecretData}}" "agents-decider-openrouter.FAKE_DECIDER_KEY" 2>/dev/null); then printf %%s "$v" > "$f"; else rm -f "$f"; fi'
+ExecStartPre=-/bin/bash -c 'for s in "agents-decider-openrouter.FAKE_DECIDER_KEY"; do podman secret rm "$s" >/dev/null 2>&1; done; exit 0'
+ExecStartPre=/bin/bash -c 'umask 077; f="%t/agentcage/agents-decider-openrouter/secrets/FAKE_DECIDER_KEY"; if systemd-creds --user decrypt --name "FAKE_DECIDER_KEY" "{{XDG_CONFIG_HOME}}/agentcage/cages/agents-decider-openrouter/creds/FAKE_DECIDER_KEY.cred" - > "$f.tmp"; then mv -f "$f.tmp" "$f"; else rm -f "$f.tmp"; exit 1; fi'
 ExecStartPre=-/bin/bash -c 'podman unshare chown -R 200:200 "%t/agentcage/agents-decider-openrouter/secrets"'
+ExecStopPost=-/bin/bash -c 'podman unshare rm -rf "%t/agentcage/agents-decider-openrouter/secrets"'
 ExecStartPre=/bin/bash -c 'mp=$(podman volume inspect agentcage-certs-agents-decider-openrouter --format "{{.Mountpoint}}") && podman unshare chown 200:200 "$mp"'
 # The grants overlay dir is a TRUE DUAL-WRITER across the rootless user
 # namespace: the egress proxy (container uid 200, mapped to a subuid on the

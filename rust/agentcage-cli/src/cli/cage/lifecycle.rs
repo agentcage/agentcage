@@ -429,12 +429,16 @@ fn secret_report(ctx: &Ctx, config: &Config, name: &str) -> Option<SecretReport>
     } else {
         let podman = agentcage_exec::tools::podman::Podman::new(ctx.runner.as_ref());
         let prefix = format!("{name}.");
-        podman
+        let mut present: Vec<String> = podman
             .secret_list(&prefix)
             .unwrap_or_default()
             .into_iter()
             .map(|full| full[prefix.len().min(full.len())..].to_owned())
-            .collect()
+            .collect();
+        // A systemd-creds value is a `.cred` blob, never a podman
+        // secret; see `secret list`, which reads the same two places.
+        present.extend(ctx.paths.list_cred_keys(name).unwrap_or_default());
+        present
     };
     let entries: Vec<SecretEntry> = expected
         .iter()
@@ -1041,13 +1045,15 @@ fn stop_inner(ctx: &Ctx, name: &str) -> Result<(), ExitCode> {
 ///    assets, overwriting whatever is in the work directory. `cage
 ///    create` and `cage restart` both do it; a `start` that did not
 ///    would be the one way to boot a cage against a tampered shim.
-/// 2. **`env:` and `cmd:` secrets are re-resolved** into the podman
-///    store. The value behind `env:GITHUB_TOKEN` is whatever the
-///    operator's environment says *now*, and the quadlet's `Secret=`
-///    directives resolve at container creation — so a stale store
-///    boots the cage with last week's token. Strict, as at create: a
-///    resolution failure aborts the start rather than launching a
-///    container whose `Secret=` names nothing.
+/// 2. **`env:` and `cmd:` secrets are re-resolved** into the cage's
+///    at-rest store (a `.cred` blob; the podman store only under
+///    `secrets.allow_plaintext`). The value behind `env:GITHUB_TOKEN`
+///    is whatever the operator's environment says *now*, and the
+///    egress reads the store at start — so a stale store boots the
+///    cage with last week's token. Strict, as at create: a resolution
+///    failure, or a host that can neither encrypt nor was allowed
+///    plaintext, aborts the start rather than launching a cage with a
+///    missing secret.
 /// 3. **`proxy-config.yaml`** (and, through it,
 ///    `cage-env/placeholders.env`) and **`dns-allowlist.conf`** are
 ///    regenerated from `cage.yaml`, so an edit made while the cage was
@@ -1080,16 +1086,34 @@ fn start_inner(ctx: &Ctx, name: &str) -> Result<(), ExitCode> {
         let podman = agentcage_exec::tools::podman::Podman::new(ctx.runner.as_ref());
         let env = agentcage_cli::secrets::SystemEnv;
         let host = agentcage_cli::secrets::SecretHost::detect(ctx.runner.as_ref(), &env);
-        if let Err(error) = host.resolve_and_populate(
-            &podman,
-            &config,
-            name,
-            &ctx.paths.deployment_dir(name),
-            &std::collections::BTreeSet::new(),
-            true,
-        ) {
-            eprintln!("error: {}", error.message());
-            return Err(ExitCode::from(EXIT_FAILURE));
+        let populated = host
+            .resolve_and_populate(
+                &podman,
+                &config,
+                name,
+                &ctx.paths.deployment_dir(name),
+                &std::collections::BTreeSet::new(),
+                true,
+                agentcage_cli::secrets::Platform::host(),
+            )
+            .map_err(|error| {
+                eprintln!("error: {}", error.message());
+                ExitCode::from(EXIT_FAILURE)
+            })?;
+        for warning in &populated.warnings {
+            eprintln!("{warning}");
+        }
+        // A value that went to a `.cred` blob is decrypted by the
+        // egress unit, so the installed unit has to carry that step.
+        // It does not when the units were rendered while the value
+        // still lived in the podman store (every cage deployed by an
+        // earlier release): its `Secret=` line would name an entry
+        // `resolve_and_populate` just removed. Converging is a no-op,
+        // with no `daemon-reload`, once the units match.
+        if !populated.encrypted.is_empty()
+            && let Err(error) = crate::cli::secret::live::refresh_units(ctx, name, &config)
+        {
+            eprintln!("warning: quadlet refresh failed: {error}");
         }
     }
 

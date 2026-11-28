@@ -2,7 +2,7 @@
 //!
 //! | store | at rest | who decrypts | index |
 //! | :-- | :-- | :-- | :-- |
-//! | [`SystemdCredsStore`] | `<state>/creds/<KEY>.cred`, encrypted | the systemd unit, via `LoadCredentialEncrypted` | the directory listing |
+//! | [`SystemdCredsStore`] | `<state>/creds/<KEY>.cred`, encrypted | the egress unit, with `systemd-creds decrypt` into its tmpfs staging directory | the directory listing |
 //! | [`KeychainStore`] | a macOS keychain item | agentcage, at deploy time | `<state>/secret_keys.json` |
 //! | [`PlaintextStore`] | the podman secret store, **cleartext** | already cleartext | podman |
 //! | [`ApplePlaintextStore`] | `<state>/pending_secrets.json`, **cleartext**, 0600 | already cleartext | the file itself |
@@ -241,9 +241,8 @@ impl<'a> SystemdCredsStore<'a> {
     ///
     /// `podman` is optional because `secret set` on a host with no
     /// podman still has to be able to write the `.cred` blob -- the
-    /// podman half only drops a *stale* secret of the same name, which
-    /// the unit's `ExecStartPre` would otherwise prefer over the newly
-    /// encrypted one.
+    /// podman half only drops a *stale* secret of the same name, a
+    /// cleartext copy of the value this store encrypts.
     #[must_use]
     pub fn new(
         host: &'a SecretHost<'a>,
@@ -259,11 +258,14 @@ impl<'a> SystemdCredsStore<'a> {
 
     /// Drop a podman secret of the same name, if there is one.
     ///
-    /// Both `set` and `delete` do this. After `set` it matters for
-    /// correctness rather than tidiness: the egress unit's
-    /// `ExecStartPre` only creates the podman secret when it is absent,
-    /// so a stale one would shadow the value just encrypted and the
-    /// cage would keep running on the old credential.
+    /// Both `set` and `delete` do this. A systemd-creds value has no
+    /// business in the podman store, whose default `file` driver keeps
+    /// it unencrypted on disk: the egress unit decrypts the `.cred`
+    /// blob straight into its tmpfs staging directory. A same-named
+    /// podman secret is a leftover -- from a unit rendered by an earlier
+    /// release, which piped every decrypted value into `podman secret
+    /// create`, or from a value stored before the host could encrypt --
+    /// and would be a cleartext copy of the credential just encrypted.
     fn drop_stale_podman_secret(&self, cage: &str, key: &str) -> Result<(), SecretError> {
         let Some(podman) = self.podman else {
             return Ok(());

@@ -130,15 +130,15 @@ Environment="ALLOW_ICMP=0"
 # target — a direct connection from a foreign netns has no
 # REDIRECT-supplied original dst and the handshake fails.
 Environment="AGENTCAGE_REGULAR_BIND=10.89.135.10:8080"
-Secret=agents-watcher-full.FAKE_WATCHER_KEY,type=env,target=FAKE_WATCHER_KEY
 Volume=%t/agentcage/agents-watcher-full/secrets:/home/acproxy/secrets:ro,Z
 
 [Service]
-ExecStartPre=/bin/bash -o pipefail -c 'podman secret rm "agents-watcher-full.FAKE_WATCHER_KEY" 2>/dev/null || true; systemd-creds --user decrypt --name "FAKE_WATCHER_KEY" "{{XDG_CONFIG_HOME}}/agentcage/cages/agents-watcher-full/creds/FAKE_WATCHER_KEY.cred" - | podman secret create "agents-watcher-full.FAKE_WATCHER_KEY" -'
 ExecStartPre=/bin/bash -c 'umask 077; mkdir -p "%t/agentcage/agents-watcher-full/secrets"'
 ExecStartPre=-/bin/bash -c 'podman unshare chown -R 0:0 "%t/agentcage/agents-watcher-full/secrets"'
-ExecStartPre=-/bin/bash -c 'umask 077; f="%t/agentcage/agents-watcher-full/secrets/FAKE_WATCHER_KEY"; if v=$(podman secret inspect --showsecret --format "{{.SecretData}}" "agents-watcher-full.FAKE_WATCHER_KEY" 2>/dev/null); then printf %%s "$v" > "$f"; else rm -f "$f"; fi'
+ExecStartPre=-/bin/bash -c 'for s in "agents-watcher-full.FAKE_WATCHER_KEY"; do podman secret rm "$s" >/dev/null 2>&1; done; exit 0'
+ExecStartPre=/bin/bash -c 'umask 077; f="%t/agentcage/agents-watcher-full/secrets/FAKE_WATCHER_KEY"; if systemd-creds --user decrypt --name "FAKE_WATCHER_KEY" "{{XDG_CONFIG_HOME}}/agentcage/cages/agents-watcher-full/creds/FAKE_WATCHER_KEY.cred" - > "$f.tmp"; then mv -f "$f.tmp" "$f"; else rm -f "$f.tmp"; exit 1; fi'
 ExecStartPre=-/bin/bash -c 'podman unshare chown -R 200:200 "%t/agentcage/agents-watcher-full/secrets"'
+ExecStopPost=-/bin/bash -c 'podman unshare rm -rf "%t/agentcage/agents-watcher-full/secrets"'
 ExecStartPre=/bin/bash -c 'mp=$(podman volume inspect agentcage-certs-agents-watcher-full --format "{{.Mountpoint}}") && podman unshare chown 200:200 "$mp"'
 # The grants overlay dir is a TRUE DUAL-WRITER across the rootless user
 # namespace: the egress proxy (container uid 200, mapped to a subuid on the

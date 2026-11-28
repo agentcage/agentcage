@@ -146,6 +146,7 @@ ExecStartPre=-/bin/bash -c 'umask 077; f="%t/agentcage/vm-full/secrets/GOLDEN_SE
 ExecStartPre=-/bin/bash -c 'umask 077; f="%t/agentcage/vm-full/secrets/GOLDEN_SMTP_PASSWORD"; if v=$(podman secret inspect --showsecret --format "{{.SecretData}}" "vm-full.GOLDEN_SMTP_PASSWORD" 2>/dev/null); then printf %%s "$v" > "$f"; else rm -f "$f"; fi'
 ExecStartPre=-/bin/bash -c 'umask 077; f="%t/agentcage/vm-full/secrets/OPENROUTER_API_KEY"; if v=$(podman secret inspect --showsecret --format "{{.SecretData}}" "vm-full.OPENROUTER_API_KEY" 2>/dev/null); then printf %%s "$v" > "$f"; else rm -f "$f"; fi'
 ExecStartPre=-/bin/bash -c 'podman unshare chown -R 200:200 "%t/agentcage/vm-full/secrets"'
+ExecStopPost=-/bin/bash -c 'podman unshare rm -rf "%t/agentcage/vm-full/secrets"'
 ExecStartPre=/bin/bash -c 'mp=$(podman volume inspect agentcage-certs-vm-full --format "{{.Mountpoint}}") && podman unshare chown 200:200 "$mp"'
 # The grants overlay dir is a TRUE DUAL-WRITER across the rootless user
 # namespace: the egress proxy (container uid 200, mapped to a subuid on the

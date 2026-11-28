@@ -120,16 +120,16 @@ Environment="ALLOW_ICMP=0"
 # REDIRECT-supplied original dst and the handshake fails.
 Environment="AGENTCAGE_REGULAR_BIND=10.89.191.10:8080"
 Secret=relay-imap.GOLDEN_SET_VAR,type=env,target=GOLDEN_SET_VAR
-Secret=relay-imap.FAKE_IMAP_PASSWORD,type=env,target=FAKE_IMAP_PASSWORD
 Volume=%t/agentcage/relay-imap/secrets:/home/acproxy/secrets:ro,Z
 
 [Service]
-ExecStartPre=/bin/bash -o pipefail -c 'podman secret rm "relay-imap.FAKE_IMAP_PASSWORD" 2>/dev/null || true; systemd-creds --user decrypt --name "FAKE_IMAP_PASSWORD" "{{XDG_CONFIG_HOME}}/agentcage/cages/relay-imap/creds/FAKE_IMAP_PASSWORD.cred" - | podman secret create "relay-imap.FAKE_IMAP_PASSWORD" -'
 ExecStartPre=/bin/bash -c 'umask 077; mkdir -p "%t/agentcage/relay-imap/secrets"'
 ExecStartPre=-/bin/bash -c 'podman unshare chown -R 0:0 "%t/agentcage/relay-imap/secrets"'
+ExecStartPre=-/bin/bash -c 'for s in "relay-imap.FAKE_IMAP_PASSWORD"; do podman secret rm "$s" >/dev/null 2>&1; done; exit 0'
+ExecStartPre=/bin/bash -c 'umask 077; f="%t/agentcage/relay-imap/secrets/FAKE_IMAP_PASSWORD"; if systemd-creds --user decrypt --name "FAKE_IMAP_PASSWORD" "{{XDG_CONFIG_HOME}}/agentcage/cages/relay-imap/creds/FAKE_IMAP_PASSWORD.cred" - > "$f.tmp"; then mv -f "$f.tmp" "$f"; else rm -f "$f.tmp"; exit 1; fi'
 ExecStartPre=-/bin/bash -c 'umask 077; f="%t/agentcage/relay-imap/secrets/GOLDEN_SET_VAR"; if v=$(podman secret inspect --showsecret --format "{{.SecretData}}" "relay-imap.GOLDEN_SET_VAR" 2>/dev/null); then printf %%s "$v" > "$f"; else rm -f "$f"; fi'
-ExecStartPre=-/bin/bash -c 'umask 077; f="%t/agentcage/relay-imap/secrets/FAKE_IMAP_PASSWORD"; if v=$(podman secret inspect --showsecret --format "{{.SecretData}}" "relay-imap.FAKE_IMAP_PASSWORD" 2>/dev/null); then printf %%s "$v" > "$f"; else rm -f "$f"; fi'
 ExecStartPre=-/bin/bash -c 'podman unshare chown -R 200:200 "%t/agentcage/relay-imap/secrets"'
+ExecStopPost=-/bin/bash -c 'podman unshare rm -rf "%t/agentcage/relay-imap/secrets"'
 ExecStartPre=/bin/bash -c 'mp=$(podman volume inspect agentcage-certs-relay-imap --format "{{.Mountpoint}}") && podman unshare chown 200:200 "$mp"'
 Restart=on-failure
 
