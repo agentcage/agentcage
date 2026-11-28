@@ -11,7 +11,11 @@
 //!   Anything else, including stacked encodings (`gzip, br`) and
 //!   `x-gzip`, is an error, as it always was, and the
 //!   pipeline fails closed on it (plan D1). This is the lenient view, for
-//!   bodies that come from an upstream server.
+//!   bodies that come from an upstream server. Every decode takes an
+//!   [`OutputLimit`]: it stops with [`DecodeError::TooLarge`] as soon as
+//!   the output would pass the limit, and grows its buffer fallibly, so
+//!   a small body that inflates enormously fails one flow rather than
+//!   the allocation that aborts the egress.
 //! * [`decoded_request_body`] is the same for a body the cage sends, but
 //!   [`Strictness::Strict`]: the request is forwarded raw, so the decoded
 //!   view must be exactly what the upstream's decoder will produce, and a
@@ -42,6 +46,7 @@ use std::borrow::Cow;
 
 use crate::message::Headers;
 
+pub mod bounds;
 pub mod stream;
 
 // ── Content-Encoding ─────────────────────────────────────
@@ -59,6 +64,20 @@ pub enum DecodeError {
         /// What was wrong.
         detail: String,
     },
+    /// The decoded body would be larger than the caller's
+    /// [`OutputLimit`] allows; decoding stopped there.
+    TooLarge {
+        /// The limit, in bytes.
+        limit: usize,
+    },
+    /// The [`OutputLimit`]'s accounting refused the memory the decoded
+    /// body needs next (the body budget is full).
+    OverBudget {
+        /// The total the decode asked to hold, in bytes.
+        needed: usize,
+    },
+    /// The allocator refused the memory the decoded body needs next.
+    OutOfMemory,
 }
 
 impl std::fmt::Display for DecodeError {
@@ -68,6 +87,15 @@ impl std::fmt::Display for DecodeError {
             Self::Corrupt { encoding, detail } => {
                 write!(f, "invalid {encoding} body: {detail}")
             }
+            Self::TooLarge { limit } => write!(
+                f,
+                "body exceeds the {limit}-byte limit once its Content-Encoding is removed"
+            ),
+            Self::OverBudget { needed } => write!(
+                f,
+                "no room in the body budget for the {needed} bytes the decoded body needs"
+            ),
+            Self::OutOfMemory => f.write_str("no memory for the decoded body"),
         }
     }
 }
@@ -96,6 +124,131 @@ pub enum Strictness {
     Lenient,
 }
 
+/// The most a decode may produce, and who accounts for the memory it
+/// takes while it runs.
+///
+/// Every decoder that builds a whole buffer takes one. Output past
+/// `max` bytes is [`DecodeError::TooLarge`]; the buffer grows a step at
+/// a time, each step first offered to the accounting (when there is one)
+/// and then allocated fallibly, so neither a full budget nor a refused
+/// allocation is more than an error for this one body.
+pub struct OutputLimit<'a> {
+    max: usize,
+    /// Asked before the decode holds a new total of bytes (its output
+    /// buffer's capacity plus what the decoder itself reserves); `false`
+    /// refuses.
+    charge: Option<&'a mut dyn FnMut(usize) -> bool>,
+    /// Bytes the decoder itself holds besides the output (a zstd frame's
+    /// window), counted in every total offered to `charge`.
+    overhead: usize,
+}
+
+impl std::fmt::Debug for OutputLimit<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutputLimit")
+            .field("max", &self.max)
+            .field("charged", &self.charge.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The least the output buffer grows by.
+const GROW_STEP: usize = 64 * 1024;
+
+impl<'a> OutputLimit<'a> {
+    /// At most `max` bytes of output, accounted nowhere.
+    #[must_use]
+    pub fn new(max: usize) -> Self {
+        Self {
+            max,
+            charge: None,
+            overhead: 0,
+        }
+    }
+
+    /// At most `max` bytes of output, each growth offered to `charge`
+    /// first: it is called with the total bytes the decode is about to
+    /// hold and refuses with `false`.
+    #[must_use]
+    pub fn charged(max: usize, charge: &'a mut dyn FnMut(usize) -> bool) -> Self {
+        Self {
+            max,
+            charge: Some(charge),
+            overhead: 0,
+        }
+    }
+
+    fn too_large<T>(&self) -> Result<T, Fail> {
+        Err(Fail::TooLarge(self.max))
+    }
+
+    /// Offer the accounting a total of `capacity` output bytes plus the
+    /// decoder's own overhead.
+    fn account(&mut self, capacity: usize) -> Result<(), Fail> {
+        let needed = self.overhead.saturating_add(capacity);
+        let granted = self.charge.as_mut().is_none_or(|charge| charge(needed));
+        if granted {
+            Ok(())
+        } else {
+            Err(Fail::OverBudget(needed))
+        }
+    }
+
+    /// Give `out` room for at least `extra` more bytes: a quarter more
+    /// than it holds (at least [`GROW_STEP`]), but never room for more
+    /// than one byte past the limit. Accounted, then allocated fallibly.
+    ///
+    /// The caller has checked that `out.len() + extra` is no more than
+    /// one byte past the limit.
+    fn grow(&mut self, out: &mut Vec<u8>, extra: usize) -> Result<(), Fail> {
+        if out.capacity() - out.len() >= extra {
+            return Ok(());
+        }
+        let ceiling = self.max.saturating_add(1);
+        let least = out.len().saturating_add(extra);
+        let capacity = out
+            .len()
+            .saturating_add(extra.max(out.len() / 4).max(GROW_STEP))
+            .min(ceiling)
+            .max(least);
+        self.account(capacity)?;
+        out.try_reserve_exact(capacity - out.len())
+            .map_err(|_| Fail::OutOfMemory)
+    }
+
+    /// Append `bytes` to `out`, unless that passes the limit.
+    fn push(&mut self, out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Fail> {
+        if bytes.len() > self.max.saturating_sub(out.len()) {
+            return self.too_large();
+        }
+        self.grow(out, bytes.len())?;
+        out.extend_from_slice(bytes);
+        Ok(())
+    }
+}
+
+/// Why a decoder stopped: the body is corrupt (the detail), or one of
+/// the [`OutputLimit`] refusals.
+#[derive(Debug)]
+enum Fail {
+    Corrupt(String),
+    TooLarge(usize),
+    OverBudget(usize),
+    OutOfMemory,
+}
+
+impl From<String> for Fail {
+    fn from(detail: String) -> Self {
+        Self::Corrupt(detail)
+    }
+}
+
+impl From<&str> for Fail {
+    fn from(detail: &str) -> Self {
+        Self::Corrupt(detail.to_owned())
+    }
+}
+
 /// The body with its `Content-Encoding` removed, leniently
 /// ([`Strictness::Lenient`]): the view of a body an upstream server sent.
 /// A body the cage sends is read with [`decoded_request_body`].
@@ -106,9 +259,14 @@ pub enum Strictness {
 ///
 /// # Errors
 ///
-/// The encoding is unsupported or the body is corrupt in it.
-pub fn decoded_body<'a>(headers: &Headers, raw: &'a [u8]) -> Result<Cow<'a, [u8]>, DecodeError> {
-    decoded_body_with(headers, raw, Strictness::Lenient)
+/// The encoding is unsupported, the body is corrupt in it, or `limit`
+/// refused the decoded body.
+pub fn decoded_body<'a>(
+    headers: &Headers,
+    raw: &'a [u8],
+    limit: OutputLimit<'_>,
+) -> Result<Cow<'a, [u8]>, DecodeError> {
+    decoded_body_with(headers, raw, Strictness::Lenient, limit)
 }
 
 /// The body of a request with its `Content-Encoding` removed, strictly
@@ -122,8 +280,9 @@ pub fn decoded_body<'a>(headers: &Headers, raw: &'a [u8]) -> Result<Cow<'a, [u8]
 pub fn decoded_request_body<'a>(
     headers: &Headers,
     raw: &'a [u8],
+    limit: OutputLimit<'_>,
 ) -> Result<Cow<'a, [u8]>, DecodeError> {
-    decoded_body_with(headers, raw, Strictness::Strict)
+    decoded_body_with(headers, raw, Strictness::Strict, limit)
 }
 
 /// [`decoded_body`] with the strictness named.
@@ -135,19 +294,24 @@ pub fn decoded_body_with<'a>(
     headers: &Headers,
     raw: &'a [u8],
     strictness: Strictness,
+    limit: OutputLimit<'_>,
 ) -> Result<Cow<'a, [u8]>, DecodeError> {
     match headers.get("content-encoding") {
-        Some(ce) if !ce.is_empty() => decode_content_with(raw, &ce, strictness),
+        Some(ce) if !ce.is_empty() => decode_content_with(raw, &ce, strictness, limit),
         _ => Ok(Cow::Borrowed(raw)),
     }
 }
 
 /// [`decoded_body`], or `raw` itself when it cannot be decoded: the
 /// lenient view (`get_content(strict=False)`) that `get_text` starts
-/// from.
+/// from. A body `limit` refuses counts as one that cannot be decoded.
 #[must_use]
-pub fn decoded_body_lenient<'a>(headers: &Headers, raw: &'a [u8]) -> Cow<'a, [u8]> {
-    decoded_body(headers, raw).unwrap_or(Cow::Borrowed(raw))
+pub fn decoded_body_lenient<'a>(
+    headers: &Headers,
+    raw: &'a [u8],
+    limit: OutputLimit<'_>,
+) -> Cow<'a, [u8]> {
+    decoded_body(headers, raw, limit).unwrap_or(Cow::Borrowed(raw))
 }
 
 /// Remove one named Content-Encoding (matched case-insensitively),
@@ -156,8 +320,12 @@ pub fn decoded_body_lenient<'a>(headers: &Headers, raw: &'a [u8]) -> Cow<'a, [u8
 /// # Errors
 ///
 /// As [`decoded_body`].
-pub fn decode_content<'a>(raw: &'a [u8], encoding: &str) -> Result<Cow<'a, [u8]>, DecodeError> {
-    decode_content_with(raw, encoding, Strictness::Lenient)
+pub fn decode_content<'a>(
+    raw: &'a [u8],
+    encoding: &str,
+    limit: OutputLimit<'_>,
+) -> Result<Cow<'a, [u8]>, DecodeError> {
+    decode_content_with(raw, encoding, Strictness::Lenient, limit)
 }
 
 /// [`decode_content`] with the strictness named.
@@ -169,47 +337,79 @@ pub fn decode_content_with<'a>(
     raw: &'a [u8],
     encoding: &str,
     strictness: Strictness,
+    mut limit: OutputLimit<'_>,
 ) -> Result<Cow<'a, [u8]>, DecodeError> {
     let strict = strictness == Strictness::Strict;
     let encoding = encoding.to_lowercase();
-    let corrupt = |detail: String| DecodeError::Corrupt {
-        encoding: encoding.clone(),
-        detail,
+    let corrupt = |fail: Fail| match fail {
+        Fail::Corrupt(detail) => DecodeError::Corrupt {
+            encoding: encoding.clone(),
+            detail,
+        },
+        Fail::TooLarge(limit) => DecodeError::TooLarge { limit },
+        Fail::OverBudget(needed) => DecodeError::OverBudget { needed },
+        Fail::OutOfMemory => DecodeError::OutOfMemory,
     };
+    let limit = &mut limit;
     match encoding.as_str() {
         "none" | "identity" => Ok(Cow::Borrowed(raw)),
-        "gzip" => decode_gzip(raw, strict).map(Cow::Owned).map_err(corrupt),
-        "deflate" | "deflateraw" => decode_deflate(raw, strict).map(Cow::Owned).map_err(corrupt),
+        "gzip" => decode_gzip(raw, strict, limit)
+            .map(Cow::Owned)
+            .map_err(corrupt),
+        "deflate" | "deflateraw" => decode_deflate(raw, strict, limit)
+            .map(Cow::Owned)
+            .map_err(corrupt),
         // Strict either way: one complete stream, nothing after it.
-        "br" => decode_brotli(raw).map(Cow::Owned).map_err(corrupt),
-        "zstd" => decode_zstd(raw, strict).map(Cow::Owned).map_err(corrupt),
+        "br" => decode_brotli(raw, limit).map(Cow::Owned).map_err(corrupt),
+        "zstd" => decode_zstd(raw, strict, limit)
+            .map(Cow::Owned)
+            .map_err(corrupt),
         _ => Err(DecodeError::Unsupported(encoding.clone())),
     }
 }
 
 /// Raw DEFLATE: the decoded bytes, and the input length consumed if the
-/// final block was reached (`None` when the input ran out first).
-fn inflate_raw(input: &[u8]) -> Result<(Vec<u8>, Option<usize>), String> {
+/// final block was reached (`None` when the input ran out first). The
+/// buffer never has room for more than one byte past `limit`, and that
+/// byte is the refusal.
+fn inflate_raw(
+    input: &[u8],
+    limit: &mut OutputLimit<'_>,
+) -> Result<(Vec<u8>, Option<usize>), Fail> {
+    let mut out: Vec<u8> = Vec::new();
+    let end = inflate_raw_into(input, &mut out, limit)?;
+    Ok((out, end))
+}
+
+/// [`inflate_raw`], appending to `out`: `limit` bounds what `out` holds
+/// in all, so the members of one gzip body share it.
+fn inflate_raw_into(
+    input: &[u8],
+    out: &mut Vec<u8>,
+    limit: &mut OutputLimit<'_>,
+) -> Result<Option<usize>, Fail> {
     use flate2::{Decompress, FlushDecompress, Status};
 
     let mut d = Decompress::new(false);
-    let mut out: Vec<u8> = Vec::with_capacity(input.len().saturating_mul(4).max(64));
     loop {
         if out.len() == out.capacity() {
-            out.reserve(out.len().max(1024));
+            limit.grow(out, 1)?;
         }
         let (in_before, out_before) = (d.total_in(), d.total_out());
         let consumed = usize::try_from(in_before).map_err(|e| e.to_string())?;
         let status = d
-            .decompress_vec(&input[consumed..], &mut out, FlushDecompress::None)
+            .decompress_vec(&input[consumed..], out, FlushDecompress::None)
             .map_err(|e| e.to_string())?;
+        if out.len() > limit.max {
+            return limit.too_large();
+        }
         if status == Status::StreamEnd {
             let consumed = usize::try_from(d.total_in()).map_err(|e| e.to_string())?;
-            return Ok((out, Some(consumed)));
+            return Ok(Some(consumed));
         }
         let progressed = d.total_in() != in_before || d.total_out() != out_before;
         if !progressed && out.len() < out.capacity() {
-            return Ok((out, None));
+            return Ok(None);
         }
     }
 }
@@ -234,12 +434,17 @@ const TRAILING: &str = "trailing data after the end of the stream";
 /// stream cut short decodes as far as it goes, the checksum unchecked);
 /// without it the stream must be complete, as for the one-shot decoder.
 /// `trailing_ok` ignores whatever follows the checksum.
-fn inflate_zlib(input: &[u8], truncated_ok: bool, trailing_ok: bool) -> Result<Vec<u8>, String> {
+fn inflate_zlib(
+    input: &[u8],
+    truncated_ok: bool,
+    trailing_ok: bool,
+    limit: &mut OutputLimit<'_>,
+) -> Result<Vec<u8>, Fail> {
     let truncated = |out: Vec<u8>| {
         if truncated_ok {
             Ok(out)
         } else {
-            Err(TRUNCATED.to_owned())
+            Err(Fail::from(TRUNCATED))
         }
     };
     if input.len() < 2 {
@@ -258,7 +463,7 @@ fn inflate_zlib(input: &[u8], truncated_ok: bool, trailing_ok: bool) -> Result<V
     if flg & 0x20 != 0 {
         return Err("stream needs a preset dictionary".into());
     }
-    let (out, end) = inflate_raw(&input[2..])?;
+    let (out, end) = inflate_raw(&input[2..], limit)?;
     let Some(end) = end else {
         return truncated(out);
     };
@@ -284,11 +489,14 @@ fn inflate_zlib(input: &[u8], truncated_ok: bool, trailing_ok: bool) -> Result<V
 /// decodes as far as it goes without an error. `strict` decodes every
 /// member, as gzip decoders do (RFC 1952 section 2.2), and the body must
 /// be exactly a run of complete members, or one complete zlib stream.
-fn decode_gzip(input: &[u8], strict: bool) -> Result<Vec<u8>, String> {
+///
+/// Every member is inflated into the one output buffer, so `limit` holds
+/// for the members together.
+fn decode_gzip(input: &[u8], strict: bool, limit: &mut OutputLimit<'_>) -> Result<Vec<u8>, Fail> {
     const MAGIC: [u8; 2] = [0x1f, 0x8b];
     let truncated = |out: Vec<u8>| {
         if strict {
-            Err(TRUNCATED.to_owned())
+            Err(Fail::from(TRUNCATED))
         } else {
             Ok(out)
         }
@@ -297,7 +505,7 @@ fn decode_gzip(input: &[u8], strict: bool) -> Result<Vec<u8>, String> {
         return Ok(Vec::new());
     }
     if !input.starts_with(&MAGIC) {
-        return inflate_zlib(input, !strict, !strict);
+        return inflate_zlib(input, !strict, !strict, limit);
     }
     let mut out = Vec::new();
     let mut rest = input;
@@ -305,12 +513,14 @@ fn decode_gzip(input: &[u8], strict: bool) -> Result<Vec<u8>, String> {
         let Some(body) = gzip_header_len(rest)? else {
             return truncated(out);
         };
-        let (member, end) = inflate_raw(&rest[body..])?;
+        let start = out.len();
+        let end = inflate_raw_into(&rest[body..], &mut out, limit)?;
+        let member = &out[start..];
         let trailer = end.map_or(&[][..], |end| &rest[body + end..]);
         if trailer.len() >= 4 {
             let crc = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
             let mut hasher = crc32fast::Hasher::new();
-            hasher.update(&member);
+            hasher.update(member);
             if hasher.finalize() != crc {
                 return Err("incorrect data check".into());
             }
@@ -322,11 +532,6 @@ fn decode_gzip(input: &[u8], strict: bool) -> Result<Vec<u8>, String> {
             if size != member.len() as u32 {
                 return Err("incorrect length check".into());
             }
-        }
-        if out.is_empty() {
-            out = member;
-        } else {
-            out.extend_from_slice(&member);
         }
         if trailer.len() < 8 {
             // The member's data or its trailer is cut short.
@@ -397,14 +602,22 @@ fn gzip_header_len(input: &[u8]) -> Result<Option<usize>, String> {
 /// `deflate`: a complete zlib stream, else a complete raw DEFLATE
 /// stream (servers send both under this name). Trailing bytes are
 /// ignored unless `strict`, which makes them an error.
-fn decode_deflate(input: &[u8], strict: bool) -> Result<Vec<u8>, String> {
+fn decode_deflate(
+    input: &[u8],
+    strict: bool,
+    limit: &mut OutputLimit<'_>,
+) -> Result<Vec<u8>, Fail> {
     if input.is_empty() {
         return Ok(Vec::new());
     }
-    if let Ok(out) = inflate_zlib(input, false, !strict) {
-        return Ok(out);
+    match inflate_zlib(input, false, !strict, limit) {
+        Ok(out) => return Ok(out),
+        // Not a zlib stream: try it as a raw one.
+        Err(Fail::Corrupt(_)) => {}
+        // A refusal by the limit is final, whichever the stream is.
+        Err(refused) => return Err(refused),
     }
-    match inflate_raw(input)? {
+    match inflate_raw(input, limit)? {
         (_, Some(end)) if strict && end != input.len() => Err(TRAILING.into()),
         (out, Some(_)) => Ok(out),
         (_, None) => Err(TRUNCATED.into()),
@@ -412,7 +625,7 @@ fn decode_deflate(input: &[u8], strict: bool) -> Result<Vec<u8>, String> {
 }
 
 /// `br`: one complete stream, nothing after it.
-fn decode_brotli(input: &[u8]) -> Result<Vec<u8>, String> {
+fn decode_brotli(input: &[u8], limit: &mut OutputLimit<'_>) -> Result<Vec<u8>, Fail> {
     use brotli_decompressor::{BrotliDecompressStream, BrotliResult, BrotliState, StandardAlloc};
 
     if input.is_empty() {
@@ -441,7 +654,7 @@ fn decode_brotli(input: &[u8]) -> Result<Vec<u8>, String> {
             &mut total,
             &mut state,
         );
-        out.extend_from_slice(&buf[..out_off]);
+        limit.push(&mut out, &buf[..out_off])?;
         match result {
             BrotliResult::NeedsMoreOutput => {}
             BrotliResult::ResultSuccess if avail_in == 0 => return Ok(out),
@@ -452,6 +665,36 @@ fn decode_brotli(input: &[u8]) -> Result<Vec<u8>, String> {
     }
 }
 
+/// How much of a zstd frame is decoded between two drains into the
+/// output: what the decoder holds past its window stays about this
+/// (plus one block of at most 128 KiB).
+const ZSTD_STEP: usize = 64 * 1024;
+
+/// The bytes the zstd decoder reserves for a frame before it decodes
+/// any of it: its window (the content size of a single-segment frame),
+/// which its buffer rounds up to a power of two, plus two blocks.
+/// `None` when the header is cut short or declares a window the decoder
+/// refuses anyway.
+fn zstd_window_reserve(frame: &[u8]) -> Option<usize> {
+    let descriptor = *frame.get(4)?;
+    let window = if descriptor & 0x20 == 0 {
+        let window = *frame.get(5)?;
+        let base = 1u64 << (10 + u32::from(window >> 3));
+        base + base / 8 * u64::from(window & 7)
+    } else {
+        let at = 5 + [0usize, 1, 2, 4][usize::from(descriptor & 3)];
+        let size = [1usize, 2, 4, 8][usize::from(descriptor >> 6)];
+        let mut bytes = [0u8; 8];
+        bytes[..size].copy_from_slice(frame.get(at..at + size)?);
+        u64::from_le_bytes(bytes).saturating_add(if size == 2 { 256 } else { 0 })
+    };
+    if window > ruzstd::decoding::DEFAULT_MAX_WINDOW_SIZE {
+        return None;
+    }
+    let window = usize::try_from(window).ok()?;
+    Some(window.next_power_of_two().saturating_add(512 * 1024))
+}
+
 /// `zstd`: every frame in turn (skippable ones skipped), checksums
 /// verified. Input that ends inside a frame stops there without an error,
 /// as the streaming reader did; the cut frame's output is dropped (the
@@ -460,10 +703,17 @@ fn decode_brotli(input: &[u8]) -> Result<Vec<u8>, String> {
 ///
 /// `strict` refuses a skippable frame (not every decoder skips them) and
 /// input that ends inside a frame.
-fn decode_zstd(input: &[u8], strict: bool) -> Result<Vec<u8>, String> {
+///
+/// A frame is decoded a step at a time and drained into the output as
+/// it goes, so the decoder never holds more than its window and a step,
+/// and the output limit is met as soon as it is passed. The window is
+/// accounted on `limit` before the decoder reserves it.
+fn decode_zstd(input: &[u8], strict: bool, limit: &mut OutputLimit<'_>) -> Result<Vec<u8>, Fail> {
     use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
+    use std::io::Read as _;
 
     let mut out = Vec::new();
+    let mut step = vec![0u8; ZSTD_STEP];
     let mut rest = input;
     while !rest.is_empty() {
         let Some(magic) = rest.get(..4) else {
@@ -484,26 +734,44 @@ fn decode_zstd(input: &[u8], strict: bool) -> Result<Vec<u8>, String> {
             rest = next;
             continue;
         }
+        limit.overhead = zstd_window_reserve(rest).unwrap_or(0);
+        limit.account(out.capacity())?;
+        let frame_start = out.len();
         let mut cursor = rest;
         let mut frame_decoder = FrameDecoder::new();
-        let result = frame_decoder
-            .reset(&mut cursor)
-            .map_err(|e| e.to_string())
-            .and_then(|()| {
-                frame_decoder
-                    .decode_blocks(&mut cursor, BlockDecodingStrategy::All)
-                    .map_err(|e| e.to_string())
-            });
-        if let Err(e) = result {
-            if cursor.is_empty() && !strict {
-                // Ran out of input inside the frame: truncated.
-                return Ok(out);
+        let result = (|| -> Result<(), Fail> {
+            frame_decoder
+                .reset(&mut cursor)
+                .map_err(|e| e.to_string())?;
+            loop {
+                let finished = frame_decoder
+                    .decode_blocks(&mut cursor, BlockDecodingStrategy::UptoBytes(ZSTD_STEP))
+                    .map_err(|e| e.to_string())?;
+                // What can be drained: everything past the window, or
+                // everything once the frame is finished.
+                while frame_decoder.can_collect() > 0 {
+                    let n = frame_decoder.read(&mut step).map_err(|e| e.to_string())?;
+                    limit.push(&mut out, &step[..n])?;
+                }
+                if finished {
+                    return Ok(());
+                }
             }
-            return Err(e);
+        })();
+        match result {
+            Ok(()) => {}
+            Err(Fail::Corrupt(e)) => {
+                if cursor.is_empty() && !strict {
+                    // Ran out of input inside the frame: truncated.
+                    out.truncate(frame_start);
+                    return Ok(out);
+                }
+                return Err(Fail::Corrupt(e));
+            }
+            Err(refused) => return Err(refused),
         }
-        // The running hash covers only what has been collected, so
-        // collect before comparing.
-        let frame = frame_decoder.collect().unwrap_or_default();
+        // The running hash covers only what has been drained, and all
+        // of the finished frame has been.
         if let (Some(want), Some(got)) = (
             frame_decoder.get_checksum_from_data(),
             frame_decoder.get_calculated_checksum(),
@@ -511,7 +779,7 @@ fn decode_zstd(input: &[u8], strict: bool) -> Result<Vec<u8>, String> {
         {
             return Err("checksum mismatch".into());
         }
-        out.extend(frame);
+        limit.overhead = 0;
         rest = cursor;
     }
     Ok(out)
@@ -520,10 +788,11 @@ fn decode_zstd(input: &[u8], strict: bool) -> Result<Vec<u8>, String> {
 // ── get_text ─────────────────────────────────────────────
 
 /// The body as inspectors read it: `get_text(strict=False)` over the
-/// leniently decoded body (see the module docs).
+/// leniently decoded body (see the module docs), decoded to at most
+/// `max` bytes.
 #[must_use]
-pub fn get_text(headers: &Headers, raw: &[u8]) -> String {
-    let content = decoded_body_lenient(headers, raw);
+pub fn get_text(headers: &Headers, raw: &[u8], max: usize) -> String {
+    let content = decoded_body_lenient(headers, raw, OutputLimit::new(max));
     let content_type = headers.get("content-type").unwrap_or_default();
     decode_text(&content_type, &content)
 }
@@ -1175,7 +1444,9 @@ mod tests {
                 Some(Json::Null) | None => None,
                 Some(v) => Some(bytes_of(v)),
             };
-            let got_decoded = decoded_body(&headers, &body).ok().map(Cow::into_owned);
+            let got_decoded = decoded_body(&headers, &body, OutputLimit::new(usize::MAX))
+                .ok()
+                .map(Cow::into_owned);
             if got_decoded != want_decoded {
                 failures.push(format!(
                     "{name}: decoded {:?} want {:?}",
@@ -1184,7 +1455,7 @@ mod tests {
                 ));
             }
             let want_text = case.get("text").and_then(Json::as_str).unwrap();
-            let got_text = get_text(&headers, &body);
+            let got_text = get_text(&headers, &body, usize::MAX);
             if got_text != want_text {
                 failures.push(format!("{name}: text {got_text:?} want {want_text:?}"));
             }
@@ -1271,11 +1542,23 @@ mod tests {
     }
 
     fn strict(raw: &[u8], encoding: &str) -> Result<Vec<u8>, DecodeError> {
-        decode_content_with(raw, encoding, Strictness::Strict).map(Cow::into_owned)
+        decode_content_with(
+            raw,
+            encoding,
+            Strictness::Strict,
+            OutputLimit::new(usize::MAX),
+        )
+        .map(Cow::into_owned)
     }
 
     fn lenient(raw: &[u8], encoding: &str) -> Result<Vec<u8>, DecodeError> {
-        decode_content_with(raw, encoding, Strictness::Lenient).map(Cow::into_owned)
+        decode_content_with(
+            raw,
+            encoding,
+            Strictness::Lenient,
+            OutputLimit::new(usize::MAX),
+        )
+        .map(Cow::into_owned)
     }
 
     /// The body of a corpus case, by name.
@@ -1304,11 +1587,15 @@ mod tests {
         let mut headers = Headers::new();
         headers.add("Content-Encoding", "GZip");
         assert_eq!(
-            decoded_request_body(&headers, &body).unwrap().as_ref(),
+            decoded_request_body(&headers, &body, OutputLimit::new(usize::MAX))
+                .unwrap()
+                .as_ref(),
             b"{\"ok\":true}second member, third"
         );
         assert_eq!(
-            decoded_body(&headers, &body).unwrap().as_ref(),
+            decoded_body(&headers, &body, OutputLimit::new(usize::MAX))
+                .unwrap()
+                .as_ref(),
             b"{\"ok\":true}"
         );
     }
@@ -1447,8 +1734,8 @@ mod tests {
             let name = case.get("name").and_then(Json::as_str).unwrap();
             let headers = headers_of(case.get("headers").unwrap());
             let body = bytes_of(case.get("body").unwrap());
-            let lenient = decoded_body(&headers, &body);
-            match decoded_request_body(&headers, &body) {
+            let lenient = decoded_body(&headers, &body, OutputLimit::new(usize::MAX));
+            match decoded_request_body(&headers, &body, OutputLimit::new(usize::MAX)) {
                 Ok(strict) => {
                     let lenient = lenient.unwrap_or_else(|e| panic!("{name}: {e}"));
                     assert!(strict.starts_with(&lenient), "{name}");
@@ -1485,9 +1772,12 @@ mod tests {
                 .unwrap_or_else(|| panic!("no corpus case {name}"));
             let headers = headers_of(case.get("headers").unwrap());
             let body = bytes_of(case.get("body").unwrap());
-            assert!(decoded_body(&headers, &body).is_ok(), "{name}");
+            assert!(
+                decoded_body(&headers, &body, OutputLimit::new(usize::MAX)).is_ok(),
+                "{name}"
+            );
             assert_eq!(
-                decoded_request_body(&headers, &body).is_ok(),
+                decoded_request_body(&headers, &body, OutputLimit::new(usize::MAX)).is_ok(),
                 strict_ok,
                 "{name}"
             );
@@ -1499,6 +1789,294 @@ mod tests {
         assert_eq!(
             utf8_replacing_each_byte(b"a\xe2\x82b\xff"),
             "a\u{fffd}\u{fffd}b\u{fffd}"
+        );
+    }
+
+    // ── Output limits ────────────────────────────────────
+
+    const MIB: usize = 1024 * 1024;
+
+    /// What every bomb below decodes to: this many zero bytes.
+    const BOMB_LEN: usize = 32 * MIB;
+
+    /// `BOMB_LEN` zeros as `brotli -q 11` wrote them (there is no brotli
+    /// encoder in the tree).
+    const BROTLI_BOMB: [u8; 27] = [
+        0xcf, 0xff, 0xff, 0x7f, 0xf8, 0x27, 0x00, 0xe2, 0xb1, 0x40, 0x20, 0xf7, 0xfe, 0x9f, 0xff,
+        0xff, 0xff, 0xf0, 0x4f, 0x00, 0xc4, 0x61, 0x01, 0x80, 0xee, 0xfd, 0xff,
+    ];
+
+    /// The zstd decoder's own reserve for a 128 KiB window.
+    const ZSTD_OVERHEAD: usize = 128 * 1024 + 512 * 1024;
+
+    fn flate(payload: &[u8], container: &str) -> Vec<u8> {
+        use std::io::Write as _;
+        let level = flate2::Compression::best();
+        match container {
+            "gzip" => {
+                let mut e = flate2::write::GzEncoder::new(Vec::new(), level);
+                e.write_all(payload).unwrap();
+                e.finish().unwrap()
+            }
+            "zlib" => {
+                let mut e = flate2::write::ZlibEncoder::new(Vec::new(), level);
+                e.write_all(payload).unwrap();
+                e.finish().unwrap()
+            }
+            _ => {
+                let mut e = flate2::write::DeflateEncoder::new(Vec::new(), level);
+                e.write_all(payload).unwrap();
+                e.finish().unwrap()
+            }
+        }
+    }
+
+    /// A zstd frame with a window of `1 << window_log` bytes holding
+    /// `blocks` run-length blocks of 128 KiB of zeros each (four bytes a
+    /// block).
+    fn zstd_zeros(window_log: u8, blocks: usize) -> Vec<u8> {
+        // Magic, a descriptor with no optional field, the window.
+        let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, 0x00, (window_log - 10) << 3];
+        for i in 0..blocks {
+            let last = u32::from(i + 1 == blocks);
+            // Block header: last, type 1 (RLE), the regenerated size.
+            let header = last | 1 << 1 | (128 * 1024) << 3;
+            frame.extend_from_slice(&header.to_le_bytes()[..3]);
+            frame.push(0);
+        }
+        frame
+    }
+
+    /// Every encoding's bomb: a small body that decodes to `BOMB_LEN`
+    /// zeros.
+    fn bombs() -> Vec<(&'static str, Vec<u8>)> {
+        let zeros = vec![0u8; BOMB_LEN];
+        vec![
+            ("gzip", flate(&zeros, "gzip")),
+            // `gzip` also reads a zlib stream.
+            ("gzip", flate(&zeros, "zlib")),
+            ("deflate", flate(&zeros, "zlib")),
+            ("deflate", flate(&zeros, "raw")),
+            ("deflateraw", flate(&zeros, "raw")),
+            ("br", BROTLI_BOMB.to_vec()),
+            ("zstd", zstd_zeros(17, BOMB_LEN / (128 * 1024))),
+        ]
+    }
+
+    /// Decode with a limit of `max`, recording the largest total the
+    /// decode asked to hold.
+    fn decode_charged(
+        raw: &[u8],
+        encoding: &str,
+        max: usize,
+    ) -> (Result<Vec<u8>, DecodeError>, usize) {
+        let mut peak = 0;
+        let mut charge = |total: usize| {
+            peak = peak.max(total);
+            true
+        };
+        let result = decode_content(raw, encoding, OutputLimit::charged(max, &mut charge))
+            .map(Cow::into_owned);
+        (result, peak)
+    }
+
+    #[test]
+    fn bombs_are_small_and_decode_whole_within_the_limit() {
+        for (encoding, bomb) in bombs() {
+            assert!(bomb.len() < BOMB_LEN / 500, "{encoding}: {}", bomb.len());
+            // The limit is inclusive.
+            let (decoded, peak) = decode_charged(&bomb, encoding, BOMB_LEN);
+            let decoded = decoded.unwrap_or_else(|e| panic!("{encoding}: {e}"));
+            assert_eq!(decoded.len(), BOMB_LEN, "{encoding}");
+            assert!(decoded.iter().all(|&b| b == 0), "{encoding}");
+            assert!(peak >= BOMB_LEN, "{encoding}: {peak}");
+            assert!(peak <= BOMB_LEN + 1 + ZSTD_OVERHEAD, "{encoding}: {peak}");
+        }
+    }
+
+    #[test]
+    fn a_bomb_stops_at_the_limit() {
+        for (encoding, bomb) in bombs() {
+            for max in [0, 1, 8 * 1024, MIB, 3 * MIB + 7, BOMB_LEN - 1] {
+                let (result, peak) = decode_charged(&bomb, encoding, max);
+                assert_eq!(
+                    result,
+                    Err(DecodeError::TooLarge { limit: max }),
+                    "{encoding} at {max}"
+                );
+                // Never room for more than one byte past the limit (and,
+                // for zstd, the decoder's window).
+                assert!(
+                    peak <= max + 1 + ZSTD_OVERHEAD,
+                    "{encoding} at {max}: {peak}"
+                );
+            }
+        }
+    }
+
+    /// The strict (request) decoders are bounded like the lenient ones,
+    /// and the members of a gzip body share one limit.
+    #[test]
+    fn a_strict_decode_stops_at_the_limit_too() {
+        let strict_at = |raw: &[u8], encoding: &str, max: usize| {
+            let mut peak = 0;
+            let mut charge = |total: usize| {
+                peak = peak.max(total);
+                true
+            };
+            let limit = OutputLimit::charged(max, &mut charge);
+            let result = decode_content_with(raw, encoding, Strictness::Strict, limit)
+                .map(|decoded| decoded.len());
+            (result, peak)
+        };
+        for (encoding, bomb) in bombs() {
+            assert_eq!(strict_at(&bomb, encoding, BOMB_LEN).0, Ok(BOMB_LEN));
+            for max in [0, MIB, BOMB_LEN - 1] {
+                let (result, peak) = strict_at(&bomb, encoding, max);
+                assert_eq!(
+                    result,
+                    Err(DecodeError::TooLarge { limit: max }),
+                    "{encoding} at {max}"
+                );
+                assert!(
+                    peak <= max + 1 + ZSTD_OVERHEAD,
+                    "{encoding} at {max}: {peak}"
+                );
+            }
+        }
+        // Four members of 1 MiB each: every one is under the limit, the
+        // body is not.
+        let member = flate(&vec![0u8; MIB], "gzip");
+        let members = member.repeat(4);
+        assert_eq!(strict_at(&members, "gzip", 4 * MIB).0, Ok(4 * MIB));
+        let (result, peak) = strict_at(&members, "gzip", 4 * MIB - 1);
+        assert_eq!(result, Err(DecodeError::TooLarge { limit: 4 * MIB - 1 }));
+        assert!(peak <= 4 * MIB, "{peak}");
+    }
+
+    #[test]
+    fn a_refused_charge_stops_the_decode_where_it_is() {
+        for (encoding, bomb) in bombs() {
+            let mut asked = Vec::new();
+            let mut charge = |total: usize| {
+                asked.push(total);
+                total <= 2 * MIB
+            };
+            let result =
+                decode_content(&bomb, encoding, OutputLimit::charged(BOMB_LEN, &mut charge));
+            let Err(DecodeError::OverBudget { needed }) = result else {
+                panic!("{encoding}: {result:?}")
+            };
+            // The refused total is the last one asked for, and one growth
+            // step (a quarter) past what was granted.
+            assert_eq!(asked.last(), Some(&needed), "{encoding}");
+            assert!(needed > 2 * MIB, "{encoding}: {needed}");
+            assert!(needed <= 3 * MIB + ZSTD_OVERHEAD, "{encoding}: {needed}");
+            assert_eq!(asked.iter().filter(|&&t| t > 2 * MIB).count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_zstd_window_is_charged_before_it_is_reserved() {
+        // One 128 KiB block behind a 64 MiB window: the decoder reserves
+        // the window when it reads the frame header.
+        let frame = zstd_zeros(26, 1);
+        assert_eq!(zstd_window_reserve(&frame), Some(64 * MIB + 512 * 1024));
+        let mut asked = Vec::new();
+        let mut charge = |total: usize| {
+            asked.push(total);
+            total <= MIB
+        };
+        assert_eq!(
+            decode_content(&frame, "zstd", OutputLimit::charged(MIB, &mut charge)),
+            Err(DecodeError::OverBudget {
+                needed: 64 * MIB + 512 * 1024
+            })
+        );
+        assert_eq!(asked, [64 * MIB + 512 * 1024]);
+        // Granted, it decodes: the window is not output.
+        let (decoded, peak) = decode_charged(&frame, "zstd", MIB);
+        assert_eq!(decoded.unwrap().len(), 128 * 1024);
+        assert!(peak >= 64 * MIB);
+
+        // A single-segment frame's window is its content size: descriptor
+        // 0x20 with a one-byte size, 0x60 with a two-byte one (plus 256).
+        let single = |descriptor: u8, size: &[u8]| {
+            let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, descriptor];
+            frame.extend_from_slice(size);
+            zstd_window_reserve(&frame)
+        };
+        assert_eq!(single(0x20, &[200]), Some(256 + 512 * 1024));
+        assert_eq!(single(0x60, &[0, 1]), Some(512 + 512 * 1024));
+        assert_eq!(single(0xa0, &[0, 0, 0, 1]), Some(16 * MIB + 512 * 1024));
+        // Cut short, or a window the decoder refuses: nothing to reserve.
+        assert_eq!(single(0xa0, &[0, 0]), None);
+        assert_eq!(single(0xe0, &[0xff; 8]), None);
+    }
+
+    #[test]
+    fn zstd_frames_decode_in_steps_as_they_did_whole() {
+        use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+        let mut data = Vec::new();
+        for i in 0..150_000u32 {
+            data.extend_from_slice(format!("line {i} {}\n", i % 7).as_bytes());
+        }
+        let unlimited = || OutputLimit::new(usize::MAX);
+        let frame = compress_to_vec(data.as_slice(), CompressionLevel::Fastest);
+        assert_eq!(
+            decode_content(&frame, "zstd", unlimited())
+                .unwrap()
+                .as_ref(),
+            data.as_slice()
+        );
+        // Two frames, and a skippable one between them.
+        let mut frames = frame.clone();
+        frames.extend_from_slice(&[0x50, 0x2a, 0x4d, 0x18, 3, 0, 0, 0, 1, 2, 3]);
+        frames.extend_from_slice(&frame);
+        let twice = [data.as_slice(), data.as_slice()].concat();
+        assert_eq!(
+            decode_content(&frames, "zstd", unlimited())
+                .unwrap()
+                .as_ref(),
+            twice.as_slice()
+        );
+        assert_eq!(
+            decode_content(&frames, "zstd", OutputLimit::new(twice.len() - 1)),
+            Err(DecodeError::TooLarge {
+                limit: twice.len() - 1
+            })
+        );
+        // A frame cut short is dropped whole; the frames before it stay.
+        let cut = &frames[..frames.len() - 10];
+        assert_eq!(
+            decode_content(cut, "zstd", unlimited()).unwrap().as_ref(),
+            data.as_slice()
+        );
+    }
+
+    #[test]
+    fn a_body_over_the_limit_is_undecodable_leniently() {
+        let mut headers = Headers::new();
+        headers.add("Content-Encoding", "gzip");
+        let body = flate(&vec![b'a'; 100_000], "gzip");
+        assert_eq!(
+            decoded_body(&headers, &body, OutputLimit::new(99_999)),
+            Err(DecodeError::TooLarge { limit: 99_999 })
+        );
+        assert_eq!(
+            decoded_body_lenient(&headers, &body, OutputLimit::new(99_999)).as_ref(),
+            body.as_slice()
+        );
+        assert_eq!(
+            decoded_body_lenient(&headers, &body, OutputLimit::new(100_000)).len(),
+            100_000
+        );
+        // A body without a Content-Encoding is not a decode: no limit.
+        assert_eq!(
+            decoded_body(&Headers::new(), &body, OutputLimit::new(0))
+                .unwrap()
+                .as_ref(),
+            body.as_slice()
         );
     }
 }

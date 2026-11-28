@@ -46,6 +46,7 @@ use crate::config::{self, Mapping, Value};
 use crate::inspect::{Action, Severity, Verdict};
 use crate::json::Json;
 use crate::message::{Headers, Request, Response};
+use crate::text::bounds::DecodeBounds;
 use crate::text::{DecodeError, Strictness};
 use crate::transforms::{Transform, TransformError};
 
@@ -264,33 +265,45 @@ struct LazyBody {
     /// How the body is decoded: strictly for a request (it must be all
     /// the upstream will decode), leniently for a response.
     strictness: Strictness,
+    /// What bounds the decode: the per-body cap and the body budget.
+    bounds: DecodeBounds,
+    /// The decoded copy's hold on the body budget, while this lives.
+    held: Option<crate::proxy::Reservation>,
 }
 
 impl LazyBody {
-    /// The body of a request, not read yet.
-    fn request() -> Self {
-        Self::unread(Strictness::Strict)
+    /// The body of a request, not read yet, decoded (if it is) within
+    /// `bounds`.
+    fn request(bounds: &DecodeBounds) -> Self {
+        Self::unread(Strictness::Strict, bounds.clone())
     }
 
-    /// The body of a response, not read yet.
-    fn response() -> Self {
-        Self::unread(Strictness::Lenient)
+    /// The body of a response, not read yet, decoded (if it is) within
+    /// `bounds`.
+    fn response(bounds: &DecodeBounds) -> Self {
+        Self::unread(Strictness::Lenient, bounds.clone())
     }
 
-    fn unread(strictness: Strictness) -> Self {
+    fn unread(strictness: Strictness, bounds: DecodeBounds) -> Self {
         Self {
             decoded: None,
             identity: false,
             modified: false,
             strictness,
+            bounds,
+            held: None,
         }
     }
 
     fn get<'s>(&'s mut self, headers: &Headers, raw: &'s [u8]) -> Result<&'s [u8], DecodeError> {
         if self.decoded.is_none() && !self.identity {
-            match crate::text::decoded_body_with(headers, raw, self.strictness)? {
+            let decoded = self.bounds.decode_with(headers, raw, self.strictness)?;
+            match decoded.body {
                 Cow::Borrowed(_) => self.identity = true,
-                Cow::Owned(v) => self.decoded = Some(v),
+                Cow::Owned(v) => {
+                    self.decoded = Some(v);
+                    self.held = decoded.reservation;
+                }
             }
         }
         Ok(self.decoded.as_deref().unwrap_or(raw))
@@ -307,8 +320,7 @@ impl LazyBody {
         Self {
             identity: decoded.is_none(),
             decoded,
-            modified: false,
-            strictness: Strictness::Lenient,
+            ..Self::unread(Strictness::Lenient, DecodeBounds::default())
         }
     }
 
@@ -1220,6 +1232,9 @@ pub struct Injector {
     /// back later, so it stays a secret until it expires.
     retired: Mutex<Vec<Arc<Rule>>>,
     forms: Mutex<HashMap<FormsKey, Arc<SecretForms>>>,
+    /// What bounds every body this decodes to look for a placeholder or
+    /// a secret.
+    bounds: DecodeBounds,
 }
 
 impl Injector {
@@ -1227,6 +1242,16 @@ impl Injector {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// An injector with no rules that decodes bodies within `bounds`
+    /// (the per-body cap and the body budget) rather than the defaults.
+    #[must_use]
+    pub fn bounded(bounds: DecodeBounds) -> Self {
+        Self {
+            bounds,
+            ..Self::default()
+        }
     }
 
     /// An injector holding `rules` as given (no secret lookup).
@@ -1536,7 +1561,7 @@ impl Injector {
         if !state.redact_to.is_empty() && domain_matches(&host, &state.redact_to) {
             return Ok(None);
         }
-        let mut body = LazyBody::request();
+        let mut body = LazyBody::request(&self.bounds);
         for rule in &state.rules {
             let forms = self.forms_for(&rule.real_value, &rule.placeholder, &rule.name);
             if Self::find_value(req, &mut body, &forms)? {
@@ -1591,7 +1616,7 @@ impl Injector {
         if !state.redact_to.is_empty() && domain_matches(&host, &state.redact_to) {
             return self.redact_request(req);
         }
-        let mut body = LazyBody::request();
+        let mut body = LazyBody::request(&self.bounds);
         let result = Self::inject_rules(&state, &host, req, &mut body);
         body.finish(&mut req.headers, &mut req.body);
         result
@@ -1667,7 +1692,7 @@ impl Injector {
     ///
     /// The body could not be decoded, or the redacted URL does not parse.
     pub fn redact_request(&self, req: &mut Request) -> Result<Vec<String>, InjectError> {
-        let mut body = LazyBody::request();
+        let mut body = LazyBody::request(&self.bounds);
         let result = self.redact_request_values(req, &mut body);
         body.finish(&mut req.headers, &mut req.body);
         result
@@ -1708,7 +1733,7 @@ impl Injector {
     /// The body could not be decoded (only read when there is a secret to
     /// look for).
     pub fn redact_response(&self, resp: &mut Response) -> Result<Vec<String>, DecodeError> {
-        let body = LazyBody::response();
+        let body = LazyBody::response(&self.bounds);
         self.redact_response_body(resp, body).0
     }
 

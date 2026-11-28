@@ -418,8 +418,8 @@ egress:
 
 | Key | Default | Over it |
 | :--- | :--- | :--- |
-| `max_body_bytes` | `268435456` (256 MiB) | A request body gets a `413`, and a response that has to be buffered a `502`, each with a `blocked` or `upstream_error` audit record. |
-| `body_budget_bytes` | `1073741824` (1 GiB) | A body that would take the total past the budget waits up to two seconds for room, then gets a `503` asking to retry. The first 1 MiB of each body is never refused. |
+| `max_body_bytes` | `268435456` (256 MiB) | A request body gets a `413`, and a response that has to be buffered a `502`, each with a `blocked` or `upstream_error` audit record. The limit also applies to a compressed body once its `Content-Encoding` is removed: decoding stops at the limit with the same `413` or `502`. |
+| `body_budget_bytes` | `1073741824` (1 GiB) | A body that would take the total past the budget waits up to two seconds for room, then gets a `503` asking to retry. The first 1 MiB of each body is never refused. The decoded copy of a compressed body counts too, as it is decoded. |
 
 Both are whole numbers of bytes between `1048576` (1 MiB) and `68719476736` (64 GiB). `body_budget_bytes` must be at least `max_body_bytes`. Anything else, including a quoted number or an unknown key under `egress:`, is refused at `cage create` and `cage update`.
 

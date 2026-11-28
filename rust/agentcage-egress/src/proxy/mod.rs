@@ -415,6 +415,14 @@ pub trait FlowHandler: Send + Sync + 'static {
         let _ = budget;
     }
 
+    /// The transport's settings, handed over once when the proxy is
+    /// bound, so the handler can hold the copies it makes of a buffered
+    /// body to the same per-body cap ([`TransportSettings::max_body`],
+    /// which a reload may change). The default ignores them.
+    fn transport_settings(&self, settings: &Arc<ArcSwap<TransportSettings>>) {
+        let _ = settings;
+    }
+
     /// One complete WebSocket message, either direction.
     fn websocket_message(
         &self,

@@ -13,7 +13,7 @@ use std::io::Write as _;
 
 use crate::message::Headers;
 use crate::text::stream::{StreamCodec, StreamDecoder, StreamEncoding};
-use crate::text::{DecodeError, decode_content, decode_text, get_text};
+use crate::text::{DecodeError, OutputLimit, decode_content, decode_text, get_text};
 
 use super::{Input, pieces};
 
@@ -127,7 +127,9 @@ pub fn decode(data: &[u8]) {
         }
     }
 
-    let whole = decode_content(&raw, encoding).map(std::borrow::Cow::into_owned);
+    // Unlimited, so the two decoders are compared on everything.
+    let whole = decode_content(&raw, encoding, OutputLimit::new(usize::MAX))
+        .map(std::borrow::Cow::into_owned);
     if compressed.is_some() && !damaged {
         assert_eq!(
             whole.as_deref().ok(),
@@ -163,6 +165,6 @@ pub fn decode(data: &[u8]) {
     let mut headers = Headers::new();
     headers.add("Content-Encoding", encoding);
     headers.add("Content-Type", content_type);
-    let _ = get_text(&headers, &raw);
+    let _ = get_text(&headers, &raw, usize::MAX);
     let _ = decode_text(content_type, payload);
 }
