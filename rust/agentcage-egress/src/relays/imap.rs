@@ -113,16 +113,27 @@ const STRIPPED_CAPABILITIES: &[&str] = &["STARTTLS", "UNAUTHENTICATE"];
 const STRIPPED_CAPABILITY_PREFIXES: &[&str] = &["COMPRESS="];
 /// Also hidden unless `write_mode` is `full`.
 const STRIPPED_CAPABILITIES_RESTRICTED: &[&str] = &["REPLACE"];
-/// Also hidden while a folder list is set: their commands report on
-/// mailboxes other than the selected one (see [`folder_side_door`]).
-const STRIPPED_CAPABILITIES_FOLDERS: &[&str] = &["LIST-STATUS", "MULTISEARCH", "NOTIFY"];
+/// Also hidden while a folder list is set: their commands report on, or
+/// read mail from, mailboxes other than the selected one (see
+/// [`folder_side_door`]).
+const STRIPPED_CAPABILITIES_FOLDERS: &[&str] = &[
+    "LIST-STATUS",
+    "MULTISEARCH",
+    "NOTIFY",
+    "CATENATE",
+    "URLAUTH",
+];
+/// Capability prefixes hidden while a folder list is set
+/// (`URLAUTH=BINARY`).
+const STRIPPED_CAPABILITY_PREFIXES_FOLDERS: &[&str] = &["URLAUTH="];
 
 /// Commands whose mailbox argument the folder lists judge: those that
 /// open or report on a folder, and those that change or remove it.
 /// `LIST`/`LSUB` are excluded (discovery); the destinations of `COPY`,
-/// `MOVE`, `APPEND`, the new name of a `RENAME` and the folder a `CREATE`
-/// makes are not checked either: filing mail reads nothing, and denying
-/// Trash so that "delete" can only mean "move to Trash" must keep working.
+/// `MOVE`, `APPEND` and the folder a `CREATE` makes are not checked
+/// either: filing mail reads nothing, and denying Trash so that "delete"
+/// can only mean "move to Trash" must keep working. The new name of a
+/// `RENAME` is judged separately (see [`TREE_COMMANDS`]).
 const MAILBOX_ARG_COMMANDS: &[&str] = &[
     "SELECT",
     "EXAMINE",
@@ -142,6 +153,20 @@ const MAILBOX_ARG_COMMANDS: &[&str] = &[
     "DELETE",
     "RENAME",
 ];
+
+/// Of those, the commands that act on a mailbox and everything under it:
+/// `RENAME` moves the whole subtree, and some servers remove the children
+/// with a `DELETE`. Exact matching is not enough for them: renaming the
+/// parent of a denied folder would open the folder under a name no list
+/// entry matches. See [`Inner::subtree_denial_reason`] and
+/// [`Inner::destination_denial_reason`].
+const TREE_COMMANDS: &[&str] = &["DELETE", "RENAME"];
+
+/// The characters taken for a hierarchy delimiter. The delimiter is the
+/// server's choice and the relay does not learn it, so both common ones
+/// count: with `Work/Secret` denied, `Work` is a parent on every server,
+/// and so is `v1` for a denied `v1.2` even where the delimiter is `/`.
+const HIERARCHY_DELIMITERS: &[char] = &['/', '.'];
 
 /// Of those, the commands whose later arguments are strings a client may
 /// send as literals.
@@ -167,6 +192,9 @@ const SERVER_MAILBOX_COMMANDS: &[&str] = &[
 
 const BARE_CR: &str = "bare CR in command line";
 const NUL: &str = "NUL in command line";
+const CONTROL: &str = "control character in command line";
+const SEPARATOR: &str = "tag and command not separated by one space";
+const UNPARSEABLE: &str = "mailbox not parseable";
 
 /// The `command` an audit record carries when the line names none: a line
 /// refused before a command is parsed need not be one at all (a bare base64
@@ -307,20 +335,48 @@ pub fn valid_tag(tag: &[u8]) -> bool {
             .all(|&b| (0x21..0x7f).contains(&b) && !b"(){%*\"\\+".contains(&b))
 }
 
+/// `line` without the CRLF or bare LF that ends it.
+fn line_body(line: &[u8]) -> &[u8] {
+    line.strip_suffix(b"\r\n")
+        .or_else(|| line.strip_suffix(b"\n"))
+        .unwrap_or(line)
+}
+
 /// Why a line from the cage may not be relayed at all: a CR other than
 /// the one before the LF (a server ending lines at a bare CR would run
-/// two commands where the relay checked one), or a NUL (a server reading
-/// C strings would stop there). Literal bytes never pass through here.
+/// two commands where the relay checked one), a NUL (a server reading
+/// C strings would stop there), or any other control character (TAB, VT
+/// and FF separate words for some parsers and not for others, so the
+/// relay and the upstream could read different commands from one line).
+/// Literal bytes never pass through here.
 #[must_use]
 pub fn line_fault(line: &[u8]) -> Option<&'static str> {
-    let body = line.strip_suffix(b"\r\n").unwrap_or(line);
+    let body = line_body(line);
     if body.contains(&b'\r') {
         return Some(BARE_CR);
     }
     if body.contains(&0) {
         return Some(NUL);
     }
+    if body.iter().any(u8::is_ascii_control) {
+        return Some(CONTROL);
+    }
     None
+}
+
+/// [`line_fault`] for the line that starts a command, which must also be
+/// `tag SP command`: one space, no more, and nothing in front of the tag
+/// (RFC 3501 §9 `command`). A server lenient about extra spaces and one
+/// that is not would otherwise take different words for the command. A
+/// line with no space at all (`DONE`, a SASL response) is not judged here.
+#[must_use]
+pub fn command_fault(line: &[u8]) -> Option<&'static str> {
+    if let Some(fault) = line_fault(line) {
+        return Some(fault);
+    }
+    let body = line_body(line);
+    let sp = body.iter().position(|&b| b == b' ')?;
+    (sp == 0 || body.get(sp + 1).is_none_or(|&b| b == b' ')).then_some(SEPARATOR)
 }
 
 /// `line` ending in CRLF where it ends in a bare LF, so a server ending
@@ -361,7 +417,12 @@ pub fn capability_hidden(token: &str, write_mode: &str, folder_lists: bool) -> b
     {
         return true;
     }
-    if folder_lists && contains(STRIPPED_CAPABILITIES_FOLDERS, &t) {
+    if folder_lists
+        && (contains(STRIPPED_CAPABILITIES_FOLDERS, &t)
+            || STRIPPED_CAPABILITY_PREFIXES_FOLDERS
+                .iter()
+                .any(|p| t.starts_with(p)))
+    {
         return true;
     }
     write_mode != "full" && contains(STRIPPED_CAPABILITIES_RESTRICTED, &t)
@@ -514,7 +575,7 @@ pub fn command_name(line: &[u8]) -> String {
 /// was never parsed; neither names a command.
 fn audited_command(line: &[u8], whole: bool) -> String {
     let tag = split_ws(line, Some(1)).first().copied().unwrap_or(b"");
-    if !whole || line_fault(line).is_some() || !valid_tag(tag) {
+    if !whole || command_fault(line).is_some() || !valid_tag(tag) {
         return NO_COMMAND.to_owned();
     }
     command_name(line)
@@ -543,12 +604,176 @@ fn announces_literal(line: &[u8]) -> bool {
     !matches!(client_literal(line), Ok(None))
 }
 
+/// The `CATENATE` part lists (RFC 4469) of one `APPEND` or `REPLACE`,
+/// read a line at a time: the command's lines outside its literals, in
+/// order. A `URL` part makes the server copy a message out of whatever
+/// mailbox the URL names, which no folder list judges; `TEXT` parts are
+/// the cage's own bytes.
+///
+/// Nothing depends on where in the command the list sits, so a server
+/// lenient about argument order sees no more than the scan does. The
+/// price: a mailbox literally named `CATENATE` followed by a flag list
+/// with a keyword `URL` reads as a part list too.
+#[derive(Clone, Copy, Debug, Default)]
+struct CatenateScan {
+    /// The last word was `CATENATE`: a `(` now opens a part list.
+    keyword: bool,
+    /// Open parentheses inside a part list; 0 outside one.
+    depth: usize,
+}
+
+impl CatenateScan {
+    /// Read one line of the command (its arguments, for the first line).
+    ///
+    /// # Errors
+    ///
+    /// The reason the command is refused: a `URL` part, or a quoted
+    /// string that does not end, past which the words cannot be told.
+    fn feed(&mut self, line: &[u8]) -> Result<(), &'static str> {
+        let mut body = line_body(line);
+        let literal = match client_literal(line) {
+            Ok(Some(lit)) if lit.start <= body.len() => {
+                body = &body[..lit.start];
+                body = body.strip_suffix(b"~").unwrap_or(body);
+                true
+            }
+            _ => false,
+        };
+        let mut i = 0;
+        while i < body.len() {
+            match body[i] {
+                b' ' => i += 1,
+                b'(' => {
+                    if self.depth > 0 {
+                        self.depth += 1;
+                    } else if self.keyword {
+                        self.depth = 1;
+                    }
+                    self.keyword = false;
+                    i += 1;
+                }
+                b')' => {
+                    self.depth = self.depth.saturating_sub(1);
+                    self.keyword = false;
+                    i += 1;
+                }
+                b'"' => {
+                    let mut word = Vec::new();
+                    i += 1;
+                    loop {
+                        match body.get(i) {
+                            None => return Err("unterminated string with folder lists set"),
+                            Some(b'"') => break,
+                            Some(b'\\') if i + 1 < body.len() => {
+                                word.push(body[i + 1]);
+                                i += 2;
+                            }
+                            Some(&b) => {
+                                word.push(b);
+                                i += 1;
+                            }
+                        }
+                    }
+                    i += 1;
+                    self.word(&word)?;
+                }
+                _ => {
+                    let end = body[i..]
+                        .iter()
+                        .position(|b| b" ()\"".contains(b))
+                        .map_or(body.len(), |n| i + n);
+                    self.word(&body[i..end])?;
+                    i = end;
+                }
+            }
+        }
+        if literal {
+            self.keyword = false;
+        }
+        Ok(())
+    }
+
+    fn word(&mut self, word: &[u8]) -> Result<(), &'static str> {
+        if self.depth > 0 && word.eq_ignore_ascii_case(b"URL") {
+            return Err("CATENATE URL with folder lists set");
+        }
+        self.keyword = self.depth == 0 && word.eq_ignore_ascii_case(b"CATENATE");
+        Ok(())
+    }
+}
+
+/// The arguments of `cmd` a [`CatenateScan`] reads, if it is a command
+/// that takes message data: `APPEND`, `REPLACE` (RFC 8508) and
+/// `UID REPLACE`.
+fn catenate_args<'a>(cmd: &str, args: &'a [u8]) -> Option<&'a [u8]> {
+    match cmd {
+        "APPEND" | "REPLACE" => Some(args),
+        "UID" => {
+            let parts = split_ws(args, Some(1));
+            parts
+                .first()
+                .is_some_and(|sub| sub.eq_ignore_ascii_case(b"REPLACE"))
+                .then(|| parts.get(1).copied().unwrap_or(b""))
+        }
+        _ => None,
+    }
+}
+
+/// What the relay still has to judge in the lines of a command after its
+/// first, each of which follows a literal.
+#[derive(Clone, Copy, Debug)]
+enum Pending {
+    /// More of an `APPEND` or `REPLACE`, which may hold a part list.
+    Catenate(CatenateScan),
+    /// The new name of a `RENAME` whose first name was a literal.
+    RenameDestination,
+    /// Nothing: the command is complete (a `RENAME` whose new name was
+    /// the literal).
+    End,
+}
+
+/// Whether the literal `line` announces is the new name of a `RENAME`
+/// whose first name is written out in front of it: `RENAME a {n}`.
+fn literal_is_destination(cmd: &str, line: &[u8], args: &[u8]) -> bool {
+    if cmd != "RENAME" {
+        return false;
+    }
+    let Ok(Some(lit)) = client_literal(line) else {
+        return false;
+    };
+    let Some((_, rest)) = mailbox_and_rest(args) else {
+        return false;
+    };
+    let marker = line_body(line).get(lit.start..).unwrap_or(b"");
+    rest.strip_prefix(b" ").is_some_and(|r| {
+        let start = r.iter().position(|&b| b != b' ').unwrap_or(r.len());
+        &r[start..] == marker
+    })
+}
+
+/// Whether `child` names a mailbox somewhere under `parent`, for either
+/// of [`HIERARCHY_DELIMITERS`]. Both in canonical form ([`fold`]).
+fn is_parent(parent: &str, child: &str) -> bool {
+    !parent.is_empty()
+        && child.len() > parent.len()
+        && child.starts_with(parent)
+        && (parent.ends_with(HIERARCHY_DELIMITERS)
+            || child[parent.len()..].starts_with(HIERARCHY_DELIMITERS))
+}
+
 /// Why `cmd` is refused while a folder list is set: a `LIST` with
 /// `RETURN (STATUS ...)` (RFC 5819), `ESEARCH` over several mailboxes
 /// (RFC 7377) and `NOTIFY SET` (RFC 5465) report on folders the lists
-/// never judged.
+/// never judged; `GENURLAUTH` and `URLFETCH` (RFC 4467) read a message by
+/// an IMAP URL naming any mailbox, and `RESETKEY` belongs to the same
+/// extension; an `APPEND` or `REPLACE` with a `CATENATE (URL ...)` part
+/// (RFC 4469) copies one out the same way.
 fn folder_side_door(cmd: &str, args: &[u8]) -> Option<&'static str> {
+    if let Some(data) = catenate_args(cmd, args) {
+        return CatenateScan::default().feed(data).err();
+    }
     match cmd {
+        "GENURLAUTH" | "URLFETCH" | "RESETKEY" => Some("URLAUTH with folder lists set"),
         "LIST" | "LSUB" => {
             let upper = args.to_ascii_uppercase();
             let words = split_ws_parens(&upper);
@@ -619,6 +844,28 @@ fn decode_mailbox(raw: &[u8]) -> Option<String> {
 /// The first IMAP atom or quoted string of `args`.
 #[must_use]
 pub fn extract_mailbox(args: &[u8]) -> Option<String> {
+    mailbox_and_rest(args).map(|(mailbox, _)| mailbox)
+}
+
+/// The mailbox argument after the one `args` starts with (the new name
+/// of a `RENAME`), or `None` unless it is written out on this line as an
+/// atom or a quoted string with nothing after it.
+fn second_mailbox(line: &[u8], args: &[u8]) -> Option<String> {
+    if announces_literal(line) {
+        return None;
+    }
+    let (_, rest) = mailbox_and_rest(args)?;
+    last_mailbox(rest)
+}
+
+/// The mailbox `args` holds and nothing else, or `None`.
+fn last_mailbox(args: &[u8]) -> Option<String> {
+    let (mailbox, rest) = mailbox_and_rest(args)?;
+    rest.iter().all(|&b| b == b' ').then_some(mailbox)
+}
+
+/// [`extract_mailbox`], and what follows the name on the line.
+fn mailbox_and_rest(args: &[u8]) -> Option<(String, &[u8])> {
     let start = args
         .iter()
         .position(|&b| !super::is_ascii_strip_space(b))
@@ -641,7 +888,7 @@ pub fn extract_mailbox(args: &[u8]) -> Option<String> {
                 continue;
             }
             if c == b'"' {
-                return decode_mailbox(&buf);
+                return Some((decode_mailbox(&buf)?, &s[i + 1..]));
             }
             buf.push(c);
             i += 1;
@@ -655,7 +902,7 @@ pub fn extract_mailbox(args: &[u8]) -> Option<String> {
         .iter()
         .position(|&b| b == b' ' || b == b'\t')
         .unwrap_or(s.len());
-    decode_mailbox(&s[..end])
+    Some((decode_mailbox(&s[..end])?, &s[end..]))
 }
 
 // ── Config ──────────────────────────────────────────────
@@ -1407,6 +1654,8 @@ impl Inner {
             }
             return self.discard_command(client_reader, out, lit).await;
         }
+        // What the lines after a literal still have to pass.
+        let mut pending = lit.and_then(|_| self.pending_checks(&line, name.is_some()));
         if enables_utf8_names(&line) {
             // Set before the upstream agreed: errs towards checking both
             // readings of a name for longer than needed.
@@ -1492,6 +1741,14 @@ impl Inner {
                 bye(out, fault.as_bytes()).await;
                 return Ok(false);
             }
+            if let Some(reason) =
+                self.continuation_denial(&mut pending, &command, &line, state.utf8_names)
+            {
+                // Part of the command is upstream already; closing the
+                // session is what keeps the rest from completing it.
+                bye(out, reason.as_bytes()).await;
+                return Ok(false);
+            }
             let Ok(next) = client_literal(&line) else {
                 relay_log!(
                     warning,
@@ -1543,11 +1800,17 @@ impl Inner {
     /// command still unanswered, or that could be answered with a `+` the
     /// relay does not expect (an `IDLE` announcing a literal).
     fn sequence_check(&self, line: &[u8], tracker: &Tracker) -> Option<Decision> {
+        if command_fault(line).is_some() {
+            // Refused by policy_check, with its own reply: a line of
+            // spaces or `a1 ` is a misplaced separator there, not an
+            // empty line or a missing command here.
+            return None;
+        }
         let parts = split_ws(line, Some(2));
         let Some(&tag) = parts.first() else {
             return Some(self.refuse_out_of_step(line, "empty line"));
         };
-        if line_fault(line).is_some() || !valid_tag(tag) {
+        if !valid_tag(tag) {
             return None; // refused by policy_check, with its own reply
         }
         if parts.len() < 2 {
@@ -1595,10 +1858,10 @@ impl Inner {
     }
 
     /// Whether `line` is one of [`MAILBOX_ARG_COMMANDS`] whose mailbox
-    /// argument is the literal it announces, and the folder lists need to
-    /// see that name.
+    /// argument is the literal it announces (or a `RENAME` whose new name
+    /// is), and the folder lists need to see that name.
     fn literal_mailbox(&self, line: &[u8], lit: Literal) -> bool {
-        if !self.folder_lists || lit.size > MAX_MAILBOX_LITERAL || line_fault(line).is_some() {
+        if !self.folder_lists || lit.size > MAX_MAILBOX_LITERAL || command_fault(line).is_some() {
             return false;
         }
         let parts = split_ws_ranges(line, Some(2));
@@ -1610,6 +1873,9 @@ impl Inner {
             return false;
         }
         let args_start = parts[2].0;
+        if literal_is_destination(&cmd, line, &line[args_start..]) {
+            return true;
+        }
         let Some(offset) = mailbox_offset(&cmd, &line[args_start..]) else {
             return false;
         };
@@ -1689,6 +1955,106 @@ impl Inner {
         }
     }
 
+    /// What [`Self::continuation_denial`] has to judge in the rest of the
+    /// command `line` starts, given that it passed [`Self::policy_check`];
+    /// `read_ahead` says the relay read its mailbox name from a literal.
+    fn pending_checks(&self, line: &[u8], read_ahead: bool) -> Option<Pending> {
+        if !self.folder_lists {
+            return None;
+        }
+        let parts = split_ws(line, Some(2));
+        let cmd = ascii_lossy(&parts.get(1)?.to_ascii_uppercase());
+        let args: &[u8] = parts.get(2).copied().unwrap_or(b"");
+        if let Some(data) = catenate_args(&cmd, args) {
+            let mut scan = CatenateScan::default();
+            scan.feed(data).ok()?;
+            return Some(Pending::Catenate(scan));
+        }
+        if cmd != "RENAME" || !read_ahead {
+            return None;
+        }
+        Some(if literal_is_destination(&cmd, line, args) {
+            Pending::End
+        } else {
+            Pending::RenameDestination
+        })
+    }
+
+    /// Why a line after a literal ends the session: the folder-list
+    /// checks [`Self::policy_check`] makes on a first line, for what a
+    /// command only says later. Logged and audited here; the text goes
+    /// into the `* BYE`.
+    fn continuation_denial(
+        &self,
+        pending: &mut Option<Pending>,
+        command: &str,
+        line: &[u8],
+        utf8_names: bool,
+    ) -> Option<String> {
+        let name = &self.cfg.name;
+        let unparseable = || {
+            relay_log!(
+                warning,
+                LOGGER,
+                "imap relay {name}: RENAME with unparseable destination, closing session"
+            );
+            self.blocked("RENAME", UNPARSEABLE);
+            Some(format!("RENAME {UNPARSEABLE}"))
+        };
+        match pending.as_mut()? {
+            Pending::End => {
+                if line_body(line).iter().all(|&b| b == b' ') {
+                    return None;
+                }
+                unparseable()
+            }
+            Pending::Catenate(scan) => {
+                let why = scan.feed(line).err()?;
+                relay_log!(
+                    warning,
+                    LOGGER,
+                    "imap relay {name}: {why} inside a command, closing session"
+                );
+                self.blocked(command, why);
+                Some(why.to_owned())
+            }
+            Pending::RenameDestination => {
+                *pending = None;
+                let parsed = if announces_literal(line) {
+                    None
+                } else {
+                    last_mailbox(line)
+                };
+                let Some(mailbox) = parsed else {
+                    return unparseable();
+                };
+                let reason = self.destination_denial_reason(&mailbox, utf8_names)?;
+                Some(self.blocked_mailbox("RENAME", &mailbox, reason))
+            }
+        }
+    }
+
+    /// Log and audit a command refused for the mailbox it names; the
+    /// text of the refusal.
+    fn blocked_mailbox(&self, cmd: &str, mailbox: &str, reason: &str) -> String {
+        let shown = printable(mailbox);
+        relay_log!(
+            warning,
+            LOGGER,
+            "imap relay {}: blocked {cmd} on {shown} ({reason})",
+            self.cfg.name
+        );
+        self.emit(vec![
+            ("kind", s("imap_command")),
+            ("relay", s(&self.cfg.name)),
+            ("command", s(cmd)),
+            ("mailbox", s(mailbox)),
+            ("decision", s("blocked")),
+            ("reason", s(reason)),
+        ]);
+        format!("{cmd} {shown} {reason}")
+    }
+
     fn blocked(&self, command: &str, reason: &str) {
         self.emit(vec![
             ("kind", s("imap_command")),
@@ -1711,9 +2077,10 @@ impl Inner {
         utf8_names: bool,
     ) -> Option<Decision> {
         let name = &self.cfg.name;
-        // Before anything else reads the line: past a bare CR or a NUL,
-        // the relay and the upstream may not agree on what it is.
-        if let Some(fault) = line_fault(line) {
+        // Before anything else reads the line: past a control character,
+        // or a tag and command not one space apart, the relay and the
+        // upstream may not agree on what it is.
+        if let Some(fault) = command_fault(line) {
             let tag = split_ws(line, Some(1)).first().copied().unwrap_or(b"");
             relay_log!(warning, LOGGER, "imap relay {name}: blocked {fault}");
             self.blocked(&audited_command(line, true), fault);
@@ -1728,8 +2095,8 @@ impl Inner {
             });
         }
 
-        // Split on runs of whitespace: an upstream lenient about doubled
-        // or leading spaces would run `a1  EXPUNGE` as EXPUNGE.
+        // The tag and the command are one space apart (checked above);
+        // later runs of spaces still count as one.
         let parts = split_ws(line, Some(2));
         let &tag = parts.first()?;
         if !valid_tag(tag) {
@@ -1831,15 +2198,23 @@ impl Inner {
         if self.folder_lists
             && let Some(why) = folder_side_door(&cmd, args)
         {
-            relay_log!(warning, LOGGER, "imap relay {name}: blocked {cmd} ({why})");
-            self.blocked(&cmd, why);
-            return deny(format!("{cmd} not permitted ({why})"), "NO");
+            relay_log!(
+                warning,
+                LOGGER,
+                "imap relay {name}: blocked {effective} ({why})"
+            );
+            self.blocked(&effective, why);
+            return deny(format!("{effective} not permitted ({why})"), "NO");
         }
 
         if contains(MAILBOX_ARG_COMMANDS, &cmd) && self.folder_lists {
-            let parsed = match mailbox {
-                Some(raw) => decode_mailbox(raw),
-                None => line_mailbox(&cmd, line, args),
+            // A literal read ahead is the mailbox, except in `RENAME a {n}`,
+            // where it is the new name.
+            let literal = mailbox;
+            let destination_literal = literal.is_some() && literal_is_destination(&cmd, line, args);
+            let parsed = match literal {
+                Some(raw) if !destination_literal => decode_mailbox(raw),
+                _ => line_mailbox(&cmd, line, args),
             };
             let Some(mailbox) = parsed else {
                 relay_log!(
@@ -1848,30 +2223,44 @@ impl Inner {
                     "imap relay {name}: {cmd} with unparseable mailbox: {}",
                     bytes_repr(args)
                 );
-                self.blocked(&cmd, "mailbox not parseable");
-                return deny(format!("{cmd} mailbox not parseable"), "NO");
+                self.blocked(&cmd, UNPARSEABLE);
+                return deny(format!("{cmd} {UNPARSEABLE}"), "NO");
             };
             let reason = if mailbox.is_empty() && contains(SERVER_MAILBOX_COMMANDS, &cmd) {
                 None // the server's own annotations
             } else {
                 self.mailbox_denial_reason(&mailbox, utf8_names)
             };
+            let reason = reason.or_else(|| {
+                contains(TREE_COMMANDS, &cmd)
+                    .then(|| self.subtree_denial_reason(&mailbox))
+                    .flatten()
+            });
             if let Some(reason) = reason {
-                let shown = printable(&mailbox);
-                relay_log!(
-                    warning,
-                    LOGGER,
-                    "imap relay {name}: blocked {cmd} on {shown} ({reason})"
-                );
-                self.emit(vec![
-                    ("kind", s("imap_command")),
-                    ("relay", s(name)),
-                    ("command", s(&cmd)),
-                    ("mailbox", s(&mailbox)),
-                    ("decision", s("blocked")),
-                    ("reason", s(reason)),
-                ]);
-                return deny(format!("{cmd} {shown} {reason}"), "NO");
+                return deny(self.blocked_mailbox(&cmd, &mailbox, reason), "NO");
+            }
+            // The new name of a RENAME, unless it follows a literal name
+            // the relay read ahead: `continuation_denial` judges it then.
+            let destination = match literal {
+                _ if cmd != "RENAME" => None,
+                Some(raw) if destination_literal => Some(decode_mailbox(raw)),
+                Some(_) => None,
+                None => Some(second_mailbox(line, args)),
+            };
+            if let Some(destination) = destination {
+                let Some(destination) = destination else {
+                    relay_log!(
+                        warning,
+                        LOGGER,
+                        "imap relay {name}: RENAME with unparseable destination: {}",
+                        bytes_repr(args)
+                    );
+                    self.blocked(&cmd, UNPARSEABLE);
+                    return deny(format!("{cmd} {UNPARSEABLE}"), "NO");
+                };
+                if let Some(reason) = self.destination_denial_reason(&destination, utf8_names) {
+                    return deny(self.blocked_mailbox(&cmd, &destination, reason), "NO");
+                }
             }
         }
 
@@ -1918,7 +2307,8 @@ impl Inner {
     /// of the entry; the allowlist admits a name only in the reading the
     /// upstream will use (decoded modified UTF-7 until UTF-8 names may be
     /// on, then only if every reading is allowed). Matching is exact
-    /// otherwise: no wildcards, no hierarchy.
+    /// otherwise: no wildcards, and no hierarchy except for the commands
+    /// that act on a subtree ([`Self::subtree_denial_reason`]).
     fn mailbox_denial_reason(&self, mailbox: &str, utf8_names: bool) -> Option<&'static str> {
         let forms = name_forms(mailbox);
         if forms.iter().any(|f| self.deny_forms.contains(f)) {
@@ -1935,6 +2325,42 @@ impl Inner {
             }
         }
         None
+    }
+
+    /// Why the subtree at `mailbox` may not be renamed or deleted even
+    /// though the name itself may be: a denied folder lies under it, in
+    /// any reading of either name. Renaming `Work` would otherwise open a
+    /// denied `Work/Secret` as `W2/Secret`.
+    fn subtree_denial_reason(&self, mailbox: &str) -> Option<&'static str> {
+        let forms = name_forms(mailbox);
+        forms
+            .iter()
+            .any(|f| self.deny_forms.iter().any(|d| is_parent(f, d)))
+            .then_some("parent of a folder_denylist entry")
+    }
+
+    /// Why a `RENAME` may not move a subtree to `mailbox`: the name must
+    /// pass the lists itself, and must not sit over or under a denied
+    /// folder, nor over an allowed one. An allowlist of `B` and `B/c`
+    /// would otherwise make any `A/c` readable by renaming `A` to `B`.
+    fn destination_denial_reason(&self, mailbox: &str, utf8_names: bool) -> Option<&'static str> {
+        if let Some(reason) = self
+            .mailbox_denial_reason(mailbox, utf8_names)
+            .or_else(|| self.subtree_denial_reason(mailbox))
+        {
+            return Some(reason);
+        }
+        let forms = name_forms(mailbox);
+        if forms
+            .iter()
+            .any(|f| self.deny_forms.iter().any(|d| is_parent(d, f)))
+        {
+            return Some("inside a folder_denylist entry");
+        }
+        forms
+            .iter()
+            .any(|f| self.allow_forms.iter().any(|a| is_parent(f, a)))
+            .then_some("parent of a folder_allowlist entry")
     }
 }
 

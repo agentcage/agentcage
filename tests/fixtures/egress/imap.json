@@ -1009,16 +1009,16 @@
    "utf8_names": false,
    "decision": {
     "tag": "a1",
-    "reason": "COMPRESS not permitted (relay cannot inspect a compressed stream)",
-    "status": "NO"
+    "reason": "tag and command not separated by one space",
+    "status": "BAD"
    },
    "audit": [
     {
      "kind": "imap_command",
      "relay": "test-imap",
-     "command": "COMPRESS",
+     "command": "",
      "decision": "blocked",
-     "reason": "relay cannot inspect a compressed stream"
+     "reason": "tag and command not separated by one space"
     }
    ]
   },
@@ -1032,16 +1032,16 @@
    "utf8_names": false,
    "decision": {
     "tag": "a1",
-    "reason": "COMPRESS not permitted (relay cannot inspect a compressed stream)",
-    "status": "NO"
+    "reason": "control character in command line",
+    "status": "BAD"
    },
    "audit": [
     {
      "kind": "imap_command",
      "relay": "test-imap",
-     "command": "COMPRESS",
+     "command": "",
      "decision": "blocked",
-     "reason": "relay cannot inspect a compressed stream"
+     "reason": "control character in command line"
     }
    ]
   },
@@ -1055,16 +1055,16 @@
    "utf8_names": false,
    "decision": {
     "tag": "a1",
-    "reason": "COMPRESS not permitted (relay cannot inspect a compressed stream)",
-    "status": "NO"
+    "reason": "tag and command not separated by one space",
+    "status": "BAD"
    },
    "audit": [
     {
      "kind": "imap_command",
      "relay": "test-imap",
-     "command": "COMPRESS",
+     "command": "",
      "decision": "blocked",
-     "reason": "relay cannot inspect a compressed stream"
+     "reason": "tag and command not separated by one space"
     }
    ]
   },
@@ -1235,8 +1235,20 @@
    "line": "   \r\n",
    "mailbox": null,
    "utf8_names": false,
-   "decision": null,
-   "audit": []
+   "decision": {
+    "tag": "*",
+    "reason": "tag and command not separated by one space",
+    "status": "BAD"
+   },
+   "audit": [
+    {
+     "kind": "imap_command",
+     "relay": "test-imap",
+     "command": "",
+     "decision": "blocked",
+     "reason": "tag and command not separated by one space"
+    }
+   ]
   },
   {
    "policy": {
@@ -2476,16 +2488,16 @@
    "utf8_names": false,
    "decision": {
     "tag": "a1",
-    "reason": "COMPRESS not permitted (relay cannot inspect a compressed stream)",
-    "status": "NO"
+    "reason": "tag and command not separated by one space",
+    "status": "BAD"
    },
    "audit": [
     {
      "kind": "imap_command",
      "relay": "test-imap",
-     "command": "COMPRESS",
+     "command": "",
      "decision": "blocked",
-     "reason": "relay cannot inspect a compressed stream"
+     "reason": "tag and command not separated by one space"
     }
    ]
   },
@@ -2499,16 +2511,16 @@
    "utf8_names": false,
    "decision": {
     "tag": "a1",
-    "reason": "COMPRESS not permitted (relay cannot inspect a compressed stream)",
-    "status": "NO"
+    "reason": "control character in command line",
+    "status": "BAD"
    },
    "audit": [
     {
      "kind": "imap_command",
      "relay": "test-imap",
-     "command": "COMPRESS",
+     "command": "",
      "decision": "blocked",
-     "reason": "relay cannot inspect a compressed stream"
+     "reason": "control character in command line"
     }
    ]
   },
@@ -2522,16 +2534,16 @@
    "utf8_names": false,
    "decision": {
     "tag": "a1",
-    "reason": "COMPRESS not permitted (relay cannot inspect a compressed stream)",
-    "status": "NO"
+    "reason": "tag and command not separated by one space",
+    "status": "BAD"
    },
    "audit": [
     {
      "kind": "imap_command",
      "relay": "test-imap",
-     "command": "COMPRESS",
+     "command": "",
      "decision": "blocked",
-     "reason": "relay cannot inspect a compressed stream"
+     "reason": "tag and command not separated by one space"
     }
    ]
   },
@@ -2702,8 +2714,20 @@
    "line": "   \r\n",
    "mailbox": null,
    "utf8_names": false,
-   "decision": null,
-   "audit": []
+   "decision": {
+    "tag": "*",
+    "reason": "tag and command not separated by one space",
+    "status": "BAD"
+   },
+   "audit": [
+    {
+     "kind": "imap_command",
+     "relay": "test-imap",
+     "command": "",
+     "decision": "blocked",
+     "reason": "tag and command not separated by one space"
+    }
+   ]
   },
   {
    "policy": {
@@ -3835,16 +3859,16 @@
    "utf8_names": false,
    "decision": {
     "tag": "a1",
-    "reason": "COMPRESS not permitted (relay cannot inspect a compressed stream)",
-    "status": "NO"
+    "reason": "tag and command not separated by one space",
+    "status": "BAD"
    },
    "audit": [
     {
      "kind": "imap_command",
      "relay": "test-imap",
-     "command": "COMPRESS",
+     "command": "",
      "decision": "blocked",
-     "reason": "relay cannot inspect a compressed stream"
+     "reason": "tag and command not separated by one space"
     }
    ]
   },
@@ -3858,16 +3882,16 @@
    "utf8_names": false,
    "decision": {
     "tag": "a1",
-    "reason": "COMPRESS not permitted (relay cannot inspect a compressed stream)",
-    "status": "NO"
+    "reason": "control character in command line",
+    "status": "BAD"
    },
    "audit": [
     {
      "kind": "imap_command",
      "relay": "test-imap",
-     "command": "COMPRESS",
+     "command": "",
      "decision": "blocked",
-     "reason": "relay cannot inspect a compressed stream"
+     "reason": "control character in command line"
     }
    ]
   },
@@ -3881,16 +3905,16 @@
    "utf8_names": false,
    "decision": {
     "tag": "a1",
-    "reason": "COMPRESS not permitted (relay cannot inspect a compressed stream)",
-    "status": "NO"
+    "reason": "tag and command not separated by one space",
+    "status": "BAD"
    },
    "audit": [
     {
      "kind": "imap_command",
      "relay": "test-imap",
-     "command": "COMPRESS",
+     "command": "",
      "decision": "blocked",
-     "reason": "relay cannot inspect a compressed stream"
+     "reason": "tag and command not separated by one space"
     }
    ]
   },
@@ -4061,8 +4085,20 @@
    "line": "   \r\n",
    "mailbox": null,
    "utf8_names": false,
-   "decision": null,
-   "audit": []
+   "decision": {
+    "tag": "*",
+    "reason": "tag and command not separated by one space",
+    "status": "BAD"
+   },
+   "audit": [
+    {
+     "kind": "imap_command",
+     "relay": "test-imap",
+     "command": "",
+     "decision": "blocked",
+     "reason": "tag and command not separated by one space"
+    }
+   ]
   },
   {
    "policy": {
@@ -4930,16 +4966,16 @@
    "utf8_names": false,
    "decision": {
     "tag": "a1",
-    "reason": "COMPRESS not permitted (relay cannot inspect a compressed stream)",
-    "status": "NO"
+    "reason": "tag and command not separated by one space",
+    "status": "BAD"
    },
    "audit": [
     {
      "kind": "imap_command",
      "relay": "test-imap",
-     "command": "COMPRESS",
+     "command": "",
      "decision": "blocked",
-     "reason": "relay cannot inspect a compressed stream"
+     "reason": "tag and command not separated by one space"
     }
    ]
   },
@@ -4953,16 +4989,16 @@
    "utf8_names": false,
    "decision": {
     "tag": "a1",
-    "reason": "COMPRESS not permitted (relay cannot inspect a compressed stream)",
-    "status": "NO"
+    "reason": "control character in command line",
+    "status": "BAD"
    },
    "audit": [
     {
      "kind": "imap_command",
      "relay": "test-imap",
-     "command": "COMPRESS",
+     "command": "",
      "decision": "blocked",
-     "reason": "relay cannot inspect a compressed stream"
+     "reason": "control character in command line"
     }
    ]
   },
@@ -4976,16 +5012,16 @@
    "utf8_names": false,
    "decision": {
     "tag": "a1",
-    "reason": "COMPRESS not permitted (relay cannot inspect a compressed stream)",
-    "status": "NO"
+    "reason": "tag and command not separated by one space",
+    "status": "BAD"
    },
    "audit": [
     {
      "kind": "imap_command",
      "relay": "test-imap",
-     "command": "COMPRESS",
+     "command": "",
      "decision": "blocked",
-     "reason": "relay cannot inspect a compressed stream"
+     "reason": "tag and command not separated by one space"
     }
    ]
   },
@@ -5156,8 +5192,20 @@
    "line": "   \r\n",
    "mailbox": null,
    "utf8_names": false,
-   "decision": null,
-   "audit": []
+   "decision": {
+    "tag": "*",
+    "reason": "tag and command not separated by one space",
+    "status": "BAD"
+   },
+   "audit": [
+    {
+     "kind": "imap_command",
+     "relay": "test-imap",
+     "command": "",
+     "decision": "blocked",
+     "reason": "tag and command not separated by one space"
+    }
+   ]
   },
   {
    "policy": {
@@ -13726,8 +13774,20 @@
    "line": "a1 RENAME INBOX/old {7}\r\n",
    "mailbox": null,
    "utf8_names": false,
-   "decision": null,
-   "audit": []
+   "decision": {
+    "tag": "a1",
+    "reason": "RENAME mailbox not parseable",
+    "status": "NO"
+   },
+   "audit": [
+    {
+     "kind": "imap_command",
+     "relay": "test-imap",
+     "command": "RENAME",
+     "decision": "blocked",
+     "reason": "mailbox not parseable"
+    }
+   ]
   },
   {
    "policy": {
@@ -13740,8 +13800,20 @@
    "line": "a1 RENAME INBOX/old {7}\r\n",
    "mailbox": null,
    "utf8_names": true,
-   "decision": null,
-   "audit": []
+   "decision": {
+    "tag": "a1",
+    "reason": "RENAME mailbox not parseable",
+    "status": "NO"
+   },
+   "audit": [
+    {
+     "kind": "imap_command",
+     "relay": "test-imap",
+     "command": "RENAME",
+     "decision": "blocked",
+     "reason": "mailbox not parseable"
+    }
+   ]
   },
   {
    "policy": {
@@ -13910,8 +13982,20 @@
    "line": "a1 GETMETADATA (DEPTH 1)\tINBOX /private/comment\r\n",
    "mailbox": null,
    "utf8_names": false,
-   "decision": null,
-   "audit": []
+   "decision": {
+    "tag": "a1",
+    "reason": "control character in command line",
+    "status": "BAD"
+   },
+   "audit": [
+    {
+     "kind": "imap_command",
+     "relay": "test-imap",
+     "command": "",
+     "decision": "blocked",
+     "reason": "control character in command line"
+    }
+   ]
   },
   {
    "policy": {
@@ -13924,8 +14008,20 @@
    "line": "a1 GETMETADATA (DEPTH 1)\tINBOX /private/comment\r\n",
    "mailbox": null,
    "utf8_names": true,
-   "decision": null,
-   "audit": []
+   "decision": {
+    "tag": "a1",
+    "reason": "control character in command line",
+    "status": "BAD"
+   },
+   "audit": [
+    {
+     "kind": "imap_command",
+     "relay": "test-imap",
+     "command": "",
+     "decision": "blocked",
+     "reason": "control character in command line"
+    }
+   ]
   },
   {
    "policy": {
@@ -14130,8 +14226,21 @@
    "line": "a1 RENAME Archive Trash\r\n",
    "mailbox": null,
    "utf8_names": false,
-   "decision": null,
-   "audit": []
+   "decision": {
+    "tag": "a1",
+    "reason": "RENAME Trash denied by folder_denylist",
+    "status": "NO"
+   },
+   "audit": [
+    {
+     "kind": "imap_command",
+     "relay": "test-imap",
+     "command": "RENAME",
+     "mailbox": "Trash",
+     "decision": "blocked",
+     "reason": "denied by folder_denylist"
+    }
+   ]
   },
   {
    "policy": {
@@ -14144,8 +14253,21 @@
    "line": "a1 RENAME Archive Trash\r\n",
    "mailbox": null,
    "utf8_names": true,
-   "decision": null,
-   "audit": []
+   "decision": {
+    "tag": "a1",
+    "reason": "RENAME Trash denied by folder_denylist",
+    "status": "NO"
+   },
+   "audit": [
+    {
+     "kind": "imap_command",
+     "relay": "test-imap",
+     "command": "RENAME",
+     "mailbox": "Trash",
+     "decision": "blocked",
+     "reason": "denied by folder_denylist"
+    }
+   ]
   },
   {
    "policy": {
@@ -21749,8 +21871,20 @@
    "line": "a1 RENAME INBOX/old {7}\r\n",
    "mailbox": null,
    "utf8_names": false,
-   "decision": null,
-   "audit": []
+   "decision": {
+    "tag": "a1",
+    "reason": "RENAME mailbox not parseable",
+    "status": "NO"
+   },
+   "audit": [
+    {
+     "kind": "imap_command",
+     "relay": "test-imap",
+     "command": "RENAME",
+     "decision": "blocked",
+     "reason": "mailbox not parseable"
+    }
+   ]
   },
   {
    "policy": {
@@ -21762,8 +21896,20 @@
    "line": "a1 RENAME INBOX/old {7}\r\n",
    "mailbox": null,
    "utf8_names": true,
-   "decision": null,
-   "audit": []
+   "decision": {
+    "tag": "a1",
+    "reason": "RENAME mailbox not parseable",
+    "status": "NO"
+   },
+   "audit": [
+    {
+     "kind": "imap_command",
+     "relay": "test-imap",
+     "command": "RENAME",
+     "decision": "blocked",
+     "reason": "mailbox not parseable"
+    }
+   ]
   },
   {
    "policy": {
@@ -21925,8 +22071,20 @@
    "line": "a1 GETMETADATA (DEPTH 1)\tINBOX /private/comment\r\n",
    "mailbox": null,
    "utf8_names": false,
-   "decision": null,
-   "audit": []
+   "decision": {
+    "tag": "a1",
+    "reason": "control character in command line",
+    "status": "BAD"
+   },
+   "audit": [
+    {
+     "kind": "imap_command",
+     "relay": "test-imap",
+     "command": "",
+     "decision": "blocked",
+     "reason": "control character in command line"
+    }
+   ]
   },
   {
    "policy": {
@@ -21938,8 +22096,20 @@
    "line": "a1 GETMETADATA (DEPTH 1)\tINBOX /private/comment\r\n",
    "mailbox": null,
    "utf8_names": true,
-   "decision": null,
-   "audit": []
+   "decision": {
+    "tag": "a1",
+    "reason": "control character in command line",
+    "status": "BAD"
+   },
+   "audit": [
+    {
+     "kind": "imap_command",
+     "relay": "test-imap",
+     "command": "",
+     "decision": "blocked",
+     "reason": "control character in command line"
+    }
+   ]
   },
   {
    "policy": {
@@ -29623,8 +29793,20 @@
    "line": "a1 RENAME INBOX/old {7}\r\n",
    "mailbox": null,
    "utf8_names": false,
-   "decision": null,
-   "audit": []
+   "decision": {
+    "tag": "a1",
+    "reason": "RENAME mailbox not parseable",
+    "status": "NO"
+   },
+   "audit": [
+    {
+     "kind": "imap_command",
+     "relay": "test-imap",
+     "command": "RENAME",
+     "decision": "blocked",
+     "reason": "mailbox not parseable"
+    }
+   ]
   },
   {
    "policy": {
@@ -29636,8 +29818,20 @@
    "line": "a1 RENAME INBOX/old {7}\r\n",
    "mailbox": null,
    "utf8_names": true,
-   "decision": null,
-   "audit": []
+   "decision": {
+    "tag": "a1",
+    "reason": "RENAME mailbox not parseable",
+    "status": "NO"
+   },
+   "audit": [
+    {
+     "kind": "imap_command",
+     "relay": "test-imap",
+     "command": "RENAME",
+     "decision": "blocked",
+     "reason": "mailbox not parseable"
+    }
+   ]
   },
   {
    "policy": {
@@ -29799,8 +29993,20 @@
    "line": "a1 GETMETADATA (DEPTH 1)\tINBOX /private/comment\r\n",
    "mailbox": null,
    "utf8_names": false,
-   "decision": null,
-   "audit": []
+   "decision": {
+    "tag": "a1",
+    "reason": "control character in command line",
+    "status": "BAD"
+   },
+   "audit": [
+    {
+     "kind": "imap_command",
+     "relay": "test-imap",
+     "command": "",
+     "decision": "blocked",
+     "reason": "control character in command line"
+    }
+   ]
   },
   {
    "policy": {
@@ -29812,8 +30018,20 @@
    "line": "a1 GETMETADATA (DEPTH 1)\tINBOX /private/comment\r\n",
    "mailbox": null,
    "utf8_names": true,
-   "decision": null,
-   "audit": []
+   "decision": {
+    "tag": "a1",
+    "reason": "control character in command line",
+    "status": "BAD"
+   },
+   "audit": [
+    {
+     "kind": "imap_command",
+     "relay": "test-imap",
+     "command": "",
+     "decision": "blocked",
+     "reason": "control character in command line"
+    }
+   ]
   },
   {
    "policy": {
@@ -34596,8 +34814,21 @@
    "line": "a1 RENAME inBox Elsewhere\r\n",
    "mailbox": null,
    "utf8_names": false,
-   "decision": null,
-   "audit": []
+   "decision": {
+    "tag": "a1",
+    "reason": "RENAME Elsewhere not in folder_allowlist",
+    "status": "NO"
+   },
+   "audit": [
+    {
+     "kind": "imap_command",
+     "relay": "test-imap",
+     "command": "RENAME",
+     "mailbox": "Elsewhere",
+     "decision": "blocked",
+     "reason": "not in folder_allowlist"
+    }
+   ]
   },
   {
    "policy": {
@@ -34610,8 +34841,21 @@
    "line": "a1 RENAME inBox Elsewhere\r\n",
    "mailbox": null,
    "utf8_names": true,
-   "decision": null,
-   "audit": []
+   "decision": {
+    "tag": "a1",
+    "reason": "RENAME Elsewhere not in folder_allowlist",
+    "status": "NO"
+   },
+   "audit": [
+    {
+     "kind": "imap_command",
+     "relay": "test-imap",
+     "command": "RENAME",
+     "mailbox": "Elsewhere",
+     "decision": "blocked",
+     "reason": "not in folder_allowlist"
+    }
+   ]
   },
   {
    "policy": {
@@ -34624,8 +34868,21 @@
    "line": "a1 RENAME \"inbox\" Elsewhere\r\n",
    "mailbox": null,
    "utf8_names": false,
-   "decision": null,
-   "audit": []
+   "decision": {
+    "tag": "a1",
+    "reason": "RENAME Elsewhere not in folder_allowlist",
+    "status": "NO"
+   },
+   "audit": [
+    {
+     "kind": "imap_command",
+     "relay": "test-imap",
+     "command": "RENAME",
+     "mailbox": "Elsewhere",
+     "decision": "blocked",
+     "reason": "not in folder_allowlist"
+    }
+   ]
   },
   {
    "policy": {
@@ -34638,8 +34895,21 @@
    "line": "a1 RENAME \"inbox\" Elsewhere\r\n",
    "mailbox": null,
    "utf8_names": true,
-   "decision": null,
-   "audit": []
+   "decision": {
+    "tag": "a1",
+    "reason": "RENAME Elsewhere not in folder_allowlist",
+    "status": "NO"
+   },
+   "audit": [
+    {
+     "kind": "imap_command",
+     "relay": "test-imap",
+     "command": "RENAME",
+     "mailbox": "Elsewhere",
+     "decision": "blocked",
+     "reason": "not in folder_allowlist"
+    }
+   ]
   },
   {
    "policy": {
@@ -39332,8 +39602,20 @@
    "line": "a1 RENAME INBOX/old {7}\r\n",
    "mailbox": null,
    "utf8_names": false,
-   "decision": null,
-   "audit": []
+   "decision": {
+    "tag": "a1",
+    "reason": "RENAME mailbox not parseable",
+    "status": "NO"
+   },
+   "audit": [
+    {
+     "kind": "imap_command",
+     "relay": "test-imap",
+     "command": "RENAME",
+     "decision": "blocked",
+     "reason": "mailbox not parseable"
+    }
+   ]
   },
   {
    "policy": {
@@ -39346,8 +39628,20 @@
    "line": "a1 RENAME INBOX/old {7}\r\n",
    "mailbox": null,
    "utf8_names": true,
-   "decision": null,
-   "audit": []
+   "decision": {
+    "tag": "a1",
+    "reason": "RENAME mailbox not parseable",
+    "status": "NO"
+   },
+   "audit": [
+    {
+     "kind": "imap_command",
+     "relay": "test-imap",
+     "command": "RENAME",
+     "decision": "blocked",
+     "reason": "mailbox not parseable"
+    }
+   ]
   },
   {
    "policy": {
@@ -39516,8 +39810,20 @@
    "line": "a1 GETMETADATA (DEPTH 1)\tINBOX /private/comment\r\n",
    "mailbox": null,
    "utf8_names": false,
-   "decision": null,
-   "audit": []
+   "decision": {
+    "tag": "a1",
+    "reason": "control character in command line",
+    "status": "BAD"
+   },
+   "audit": [
+    {
+     "kind": "imap_command",
+     "relay": "test-imap",
+     "command": "",
+     "decision": "blocked",
+     "reason": "control character in command line"
+    }
+   ]
   },
   {
    "policy": {
@@ -39530,8 +39836,20 @@
    "line": "a1 GETMETADATA (DEPTH 1)\tINBOX /private/comment\r\n",
    "mailbox": null,
    "utf8_names": true,
-   "decision": null,
-   "audit": []
+   "decision": {
+    "tag": "a1",
+    "reason": "control character in command line",
+    "status": "BAD"
+   },
+   "audit": [
+    {
+     "kind": "imap_command",
+     "relay": "test-imap",
+     "command": "",
+     "decision": "blocked",
+     "reason": "control character in command line"
+    }
+   ]
   },
   {
    "policy": {
@@ -44039,8 +44357,21 @@
    "line": "a1 RENAME &AMk-t&AOk- Elsewhere\r\n",
    "mailbox": null,
    "utf8_names": false,
-   "decision": null,
-   "audit": []
+   "decision": {
+    "tag": "a1",
+    "reason": "RENAME Elsewhere not in folder_allowlist",
+    "status": "NO"
+   },
+   "audit": [
+    {
+     "kind": "imap_command",
+     "relay": "test-imap",
+     "command": "RENAME",
+     "mailbox": "Elsewhere",
+     "decision": "blocked",
+     "reason": "not in folder_allowlist"
+    }
+   ]
   },
   {
    "policy": {
@@ -44078,8 +44409,21 @@
    "line": "a1 RENAME \"Été\" Elsewhere\r\n",
    "mailbox": null,
    "utf8_names": false,
-   "decision": null,
-   "audit": []
+   "decision": {
+    "tag": "a1",
+    "reason": "RENAME Elsewhere not in folder_allowlist",
+    "status": "NO"
+   },
+   "audit": [
+    {
+     "kind": "imap_command",
+     "relay": "test-imap",
+     "command": "RENAME",
+     "mailbox": "Elsewhere",
+     "decision": "blocked",
+     "reason": "not in folder_allowlist"
+    }
+   ]
   },
   {
    "policy": {
@@ -44091,8 +44435,21 @@
    "line": "a1 RENAME \"Été\" Elsewhere\r\n",
    "mailbox": null,
    "utf8_names": true,
-   "decision": null,
-   "audit": []
+   "decision": {
+    "tag": "a1",
+    "reason": "RENAME Elsewhere not in folder_allowlist",
+    "status": "NO"
+   },
+   "audit": [
+    {
+     "kind": "imap_command",
+     "relay": "test-imap",
+     "command": "RENAME",
+     "mailbox": "Elsewhere",
+     "decision": "blocked",
+     "reason": "not in folder_allowlist"
+    }
+   ]
   },
   {
    "policy": {
@@ -44104,8 +44461,21 @@
    "line": "a1 RENAME \"Été\" Elsewhere\r\n",
    "mailbox": null,
    "utf8_names": false,
-   "decision": null,
-   "audit": []
+   "decision": {
+    "tag": "a1",
+    "reason": "RENAME Elsewhere not in folder_allowlist",
+    "status": "NO"
+   },
+   "audit": [
+    {
+     "kind": "imap_command",
+     "relay": "test-imap",
+     "command": "RENAME",
+     "mailbox": "Elsewhere",
+     "decision": "blocked",
+     "reason": "not in folder_allowlist"
+    }
+   ]
   },
   {
    "policy": {
@@ -44117,8 +44487,21 @@
    "line": "a1 RENAME \"Été\" Elsewhere\r\n",
    "mailbox": null,
    "utf8_names": true,
-   "decision": null,
-   "audit": []
+   "decision": {
+    "tag": "a1",
+    "reason": "RENAME Elsewhere not in folder_allowlist",
+    "status": "NO"
+   },
+   "audit": [
+    {
+     "kind": "imap_command",
+     "relay": "test-imap",
+     "command": "RENAME",
+     "mailbox": "Elsewhere",
+     "decision": "blocked",
+     "reason": "not in folder_allowlist"
+    }
+   ]
   },
   {
    "policy": {
@@ -44286,8 +44669,21 @@
    "line": "a1 RENAME &AMk-T&AOk- Elsewhere\r\n",
    "mailbox": null,
    "utf8_names": false,
-   "decision": null,
-   "audit": []
+   "decision": {
+    "tag": "a1",
+    "reason": "RENAME Elsewhere not in folder_allowlist",
+    "status": "NO"
+   },
+   "audit": [
+    {
+     "kind": "imap_command",
+     "relay": "test-imap",
+     "command": "RENAME",
+     "mailbox": "Elsewhere",
+     "decision": "blocked",
+     "reason": "not in folder_allowlist"
+    }
+   ]
   },
   {
    "policy": {
@@ -48755,17 +49151,16 @@
    "utf8_names": false,
    "decision": {
     "tag": "a1",
-    "reason": "GETMETADATA INBOX not in folder_allowlist",
-    "status": "NO"
+    "reason": "control character in command line",
+    "status": "BAD"
    },
    "audit": [
     {
      "kind": "imap_command",
      "relay": "test-imap",
-     "command": "GETMETADATA",
-     "mailbox": "INBOX",
+     "command": "",
      "decision": "blocked",
-     "reason": "not in folder_allowlist"
+     "reason": "control character in command line"
     }
    ]
   },
@@ -48781,17 +49176,16 @@
    "utf8_names": true,
    "decision": {
     "tag": "a1",
-    "reason": "GETMETADATA INBOX not in folder_allowlist",
-    "status": "NO"
+    "reason": "control character in command line",
+    "status": "BAD"
    },
    "audit": [
     {
      "kind": "imap_command",
      "relay": "test-imap",
-     "command": "GETMETADATA",
-     "mailbox": "INBOX",
+     "command": "",
      "decision": "blocked",
-     "reason": "not in folder_allowlist"
+     "reason": "control character in command line"
     }
    ]
   },
@@ -54081,8 +54475,21 @@
    "line": "a1 RENAME inBox Elsewhere\r\n",
    "mailbox": null,
    "utf8_names": false,
-   "decision": null,
-   "audit": []
+   "decision": {
+    "tag": "a1",
+    "reason": "RENAME Elsewhere not in folder_allowlist",
+    "status": "NO"
+   },
+   "audit": [
+    {
+     "kind": "imap_command",
+     "relay": "test-imap",
+     "command": "RENAME",
+     "mailbox": "Elsewhere",
+     "decision": "blocked",
+     "reason": "not in folder_allowlist"
+    }
+   ]
   },
   {
    "policy": {
@@ -54097,8 +54504,21 @@
    "line": "a1 RENAME inBox Elsewhere\r\n",
    "mailbox": null,
    "utf8_names": true,
-   "decision": null,
-   "audit": []
+   "decision": {
+    "tag": "a1",
+    "reason": "RENAME Elsewhere not in folder_allowlist",
+    "status": "NO"
+   },
+   "audit": [
+    {
+     "kind": "imap_command",
+     "relay": "test-imap",
+     "command": "RENAME",
+     "mailbox": "Elsewhere",
+     "decision": "blocked",
+     "reason": "not in folder_allowlist"
+    }
+   ]
   },
   {
    "policy": {
@@ -54113,8 +54533,21 @@
    "line": "a1 RENAME \"inbox\" Elsewhere\r\n",
    "mailbox": null,
    "utf8_names": false,
-   "decision": null,
-   "audit": []
+   "decision": {
+    "tag": "a1",
+    "reason": "RENAME Elsewhere not in folder_allowlist",
+    "status": "NO"
+   },
+   "audit": [
+    {
+     "kind": "imap_command",
+     "relay": "test-imap",
+     "command": "RENAME",
+     "mailbox": "Elsewhere",
+     "decision": "blocked",
+     "reason": "not in folder_allowlist"
+    }
+   ]
   },
   {
    "policy": {
@@ -54129,8 +54562,21 @@
    "line": "a1 RENAME \"inbox\" Elsewhere\r\n",
    "mailbox": null,
    "utf8_names": true,
-   "decision": null,
-   "audit": []
+   "decision": {
+    "tag": "a1",
+    "reason": "RENAME Elsewhere not in folder_allowlist",
+    "status": "NO"
+   },
+   "audit": [
+    {
+     "kind": "imap_command",
+     "relay": "test-imap",
+     "command": "RENAME",
+     "mailbox": "Elsewhere",
+     "decision": "blocked",
+     "reason": "not in folder_allowlist"
+    }
+   ]
   },
   {
    "policy": {
@@ -59439,8 +59885,20 @@
    "line": "a1 GETMETADATA (DEPTH 1)\tINBOX /private/comment\r\n",
    "mailbox": null,
    "utf8_names": false,
-   "decision": null,
-   "audit": []
+   "decision": {
+    "tag": "a1",
+    "reason": "control character in command line",
+    "status": "BAD"
+   },
+   "audit": [
+    {
+     "kind": "imap_command",
+     "relay": "test-imap",
+     "command": "",
+     "decision": "blocked",
+     "reason": "control character in command line"
+    }
+   ]
   },
   {
    "policy": {
@@ -59455,8 +59913,20 @@
    "line": "a1 GETMETADATA (DEPTH 1)\tINBOX /private/comment\r\n",
    "mailbox": null,
    "utf8_names": true,
-   "decision": null,
-   "audit": []
+   "decision": {
+    "tag": "a1",
+    "reason": "control character in command line",
+    "status": "BAD"
+   },
+   "audit": [
+    {
+     "kind": "imap_command",
+     "relay": "test-imap",
+     "command": "",
+     "decision": "blocked",
+     "reason": "control character in command line"
+    }
+   ]
   },
   {
    "policy": {
@@ -65989,8 +66459,20 @@
    "line": "a1 RENAME INBOX/old {7}\r\n",
    "mailbox": null,
    "utf8_names": false,
-   "decision": null,
-   "audit": []
+   "decision": {
+    "tag": "a1",
+    "reason": "RENAME mailbox not parseable",
+    "status": "NO"
+   },
+   "audit": [
+    {
+     "kind": "imap_command",
+     "relay": "test-imap",
+     "command": "RENAME",
+     "decision": "blocked",
+     "reason": "mailbox not parseable"
+    }
+   ]
   },
   {
    "policy": {
@@ -66003,8 +66485,20 @@
    "line": "a1 RENAME INBOX/old {7}\r\n",
    "mailbox": null,
    "utf8_names": true,
-   "decision": null,
-   "audit": []
+   "decision": {
+    "tag": "a1",
+    "reason": "RENAME mailbox not parseable",
+    "status": "NO"
+   },
+   "audit": [
+    {
+     "kind": "imap_command",
+     "relay": "test-imap",
+     "command": "RENAME",
+     "decision": "blocked",
+     "reason": "mailbox not parseable"
+    }
+   ]
   },
   {
    "policy": {
@@ -66173,8 +66667,20 @@
    "line": "a1 GETMETADATA (DEPTH 1)\tINBOX /private/comment\r\n",
    "mailbox": null,
    "utf8_names": false,
-   "decision": null,
-   "audit": []
+   "decision": {
+    "tag": "a1",
+    "reason": "control character in command line",
+    "status": "BAD"
+   },
+   "audit": [
+    {
+     "kind": "imap_command",
+     "relay": "test-imap",
+     "command": "",
+     "decision": "blocked",
+     "reason": "control character in command line"
+    }
+   ]
   },
   {
    "policy": {
@@ -66187,8 +66693,20 @@
    "line": "a1 GETMETADATA (DEPTH 1)\tINBOX /private/comment\r\n",
    "mailbox": null,
    "utf8_names": true,
-   "decision": null,
-   "audit": []
+   "decision": {
+    "tag": "a1",
+    "reason": "control character in command line",
+    "status": "BAD"
+   },
+   "audit": [
+    {
+     "kind": "imap_command",
+     "relay": "test-imap",
+     "command": "",
+     "decision": "blocked",
+     "reason": "control character in command line"
+    }
+   ]
   },
   {
    "policy": {
@@ -70530,8 +71048,20 @@
    "line": "a1 GETMETADATA (DEPTH 1)\tINBOX /private/comment\r\n",
    "mailbox": null,
    "utf8_names": false,
-   "decision": null,
-   "audit": []
+   "decision": {
+    "tag": "a1",
+    "reason": "control character in command line",
+    "status": "BAD"
+   },
+   "audit": [
+    {
+     "kind": "imap_command",
+     "relay": "test-imap",
+     "command": "",
+     "decision": "blocked",
+     "reason": "control character in command line"
+    }
+   ]
   },
   {
    "policy": {},
@@ -70539,8 +71069,20 @@
    "line": "a1 GETMETADATA (DEPTH 1)\tINBOX /private/comment\r\n",
    "mailbox": null,
    "utf8_names": true,
-   "decision": null,
-   "audit": []
+   "decision": {
+    "tag": "a1",
+    "reason": "control character in command line",
+    "status": "BAD"
+   },
+   "audit": [
+    {
+     "kind": "imap_command",
+     "relay": "test-imap",
+     "command": "",
+     "decision": "blocked",
+     "reason": "control character in command line"
+    }
+   ]
   },
   {
    "policy": {},
@@ -83287,16 +83829,24 @@
     "greeting": "* PREAUTH [CAPABILITY IMAP4rev1] agentcage relay ready\r\n",
     "steps": [
      [
-      "+ go ahead\r\n",
-      "a1 OK RENAME completed\r\n"
+      "+ Ready for the mailbox name\r\n",
+      "a1 NO RENAME Archive not in folder_allowlist\r\n"
      ]
     ],
     "upstream": [
-     "a001 LOGIN \"real-user@example.com\" \"real-app-password\"\r\n",
-     "a1 RENAME INBOX/old {7}\r\nArchive\r\n"
+     "a001 LOGIN \"real-user@example.com\" \"real-app-password\"\r\n"
     ],
-    "upstream_raw": "a1 RENAME INBOX/old {7}\r\nArchive\r\n",
-    "audit": []
+    "upstream_raw": "",
+    "audit": [
+     {
+      "kind": "imap_command",
+      "relay": "test-imap",
+      "command": "RENAME",
+      "mailbox": "Archive",
+      "decision": "blocked",
+      "reason": "not in folder_allowlist"
+     }
+    ]
    }
   },
   {
