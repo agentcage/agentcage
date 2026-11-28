@@ -764,36 +764,46 @@ impl AppleBackend<'_> {
         // the runtime answer ENOTDIR and the cage never starts — the
         // failure `agentcage run <scaffold>` hit in a worktree, with an
         // error naming neither the mask nor the reason. Skip them and
-        // say so; see `unmaskable_masks` for why that costs #170
-        // nothing here.
+        // say so — unless the `.git` file points back inside the bind,
+        // where skipping the mask would leave that repository's hooks
+        // writable from the cage; see `masks::skip_or_refuse`.
+        let mask_mounts = super::volumes::mask_mount_targets(&volumes.argv);
         let unmaskable = agentcage_core::volume_mounts::unmaskable_masks(
             &tmpfs,
-            &super::volumes::mask_mount_targets(&volumes.argv),
+            &mask_mounts,
             &|path| std::fs::symlink_metadata(path).is_ok(),
             &|path| std::fs::metadata(path).is_ok_and(|m| m.is_dir()),
         );
         for mask in &unmaskable {
-            if mask.target.starts_with("/workspace/.git/") {
-                output::echo_err(&format!(
-                    "warning: skipping tmpfs mask '{}' — '{}' is a file (this \
-                     project is a git worktree or submodule), so the mount point \
-                     cannot be created. The hooks directory it protects (#170) is \
-                     not reachable through this bind either; it lives in the main \
-                     repository.",
-                    mask.target, mask.blocker
-                ));
-            } else {
-                // Any other mask (`.claude`, `.agentcage`) has no such
-                // excuse: the path it would have covered is simply not
-                // masked in this cage, and the operator must be told.
-                output::echo_err(&format!(
-                    "warning: skipping tmpfs mask '{}' — '{}' is not a \
-                     directory, so the mount point cannot be created. That \
-                     path is NOT masked in this cage.",
-                    mask.target, mask.blocker
-                ));
+            match super::masks::skip_or_refuse(mask) {
+                Ok(warning) => output::echo_err(&warning),
+                Err(refusal) => {
+                    // The sibling is already up; leave nothing behind
+                    // that would block the retry.
+                    let _ = cli.run(["stop", &format!("{name}-egress")], false);
+                    let _ = cli.run(["delete", "-f", &format!("{name}-egress")], false);
+                    return Err(BackendError::Failed(refusal));
+                }
             }
         }
+
+        // The hooks masks leave `.git/config` one directory up writable,
+        // and `core.fsmonitor` / `core.hooksPath` in it are a hook by
+        // another name. Bind each existing one read-only over itself.
+        // Appended after the operator's own entries, so the `vol-<n>`
+        // numbering of their `np` binds does not move.
+        let git_config = agentcage_core::volume_mounts::git_config_binds(
+            &tmpfs,
+            &mask_mounts,
+            &crate::hostenv::realpath,
+            &|path| std::fs::metadata(path).is_ok(),
+            &|path| std::fs::metadata(path).is_ok_and(|m| m.is_dir()),
+        );
+        for warning in &git_config.warnings {
+            output::echo_err(warning);
+        }
+        let mut cage_volumes = volumes.argv.clone();
+        cage_volumes.extend(git_config.volumes);
 
         let placeholders = self.placeholders(name, &meta);
         let inputs = CageInputs {
@@ -802,7 +812,7 @@ impl AppleBackend<'_> {
             egress_ip: &egress_ip,
             staged_envs: &staged_envs,
             placeholders: &placeholders,
-            volume_entries: &volumes.argv,
+            volume_entries: &cage_volumes,
             copyup_seeds: &seeds.seeds,
             unmaskable: &unmaskable,
         };
@@ -824,7 +834,7 @@ impl AppleBackend<'_> {
         super::masks::record(
             &self.paths.apple_mask_mountpoints(name),
             &tmpfs,
-            &super::volumes::mask_mount_targets(&volumes.argv),
+            &mask_mounts,
         );
 
         let outcome = output::pause_active_spinner(|| cli.run_streaming(argv, false));

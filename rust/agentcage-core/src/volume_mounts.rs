@@ -407,6 +407,10 @@ pub struct UnmaskableMask {
     pub target: String,
     /// The host path that blocks it — exists, and is not a directory.
     pub blocker: String,
+    /// The enclosing bind's own host source: the directory the operator
+    /// shared, which is what a caller has to compare a `gitdir:` pointer
+    /// against before it believes the pointer leads out of the bind.
+    pub host_root: String,
 }
 
 /// `unmaskable_masks` — the masks that would fail at mount time.
@@ -430,11 +434,18 @@ pub struct UnmaskableMask {
 ///
 /// — an opaque runtime error naming neither the mask nor the reason.
 ///
-/// Callers skip what this names and say so. That relaxes #170 only
-/// where it provably cannot apply: in a worktree the real hooks
-/// directory lives in the main repository's gitdir, which is not under
-/// the bind, so there is nothing reachable through `/workspace` for the
-/// mask to have protected.
+/// Callers skip what this names and say so — but only after checking
+/// where the pointer leads, because skipping relaxes #170 and is sound
+/// only where #170 cannot apply. In a real worktree the hooks directory
+/// lives in the main repository's gitdir, outside the bind, so there is
+/// nothing reachable through `/workspace` for the mask to have
+/// protected. A `.git` file whose `gitdir:` resolves *inside* the bind
+/// is the opposite case: the hooks directory and the repository config
+/// are both writable from the cage, and a caged agent can produce that
+/// layout itself (`mv .git .g; echo 'gitdir: .g' > .git`) precisely to
+/// have the mask skipped on the next start. [`gitdir_pointer`] and
+/// [`UnmaskableMask::host_root`] are what a caller needs to tell the two
+/// apart; this function cannot, because it does not read files.
 ///
 /// `lexists` rather than `exists`, deliberately: a dangling symlink is
 /// not a directory either, and the runtime cannot `mkdir` through one.
@@ -472,12 +483,193 @@ pub fn unmaskable_masks(
                 blocked.push(UnmaskableMask {
                     target: target.to_owned(),
                     blocker: path,
+                    host_root: enclosing.source.to_owned(),
                 });
                 break;
             }
         }
     }
     blocked
+}
+
+/// Return the path a `.git` *file* points at, as git reads it.
+///
+/// A worktree's or submodule's `.git` is a regular file holding
+/// `gitdir: <path>`. git accepts exactly that prefix, then takes the
+/// rest of the file with trailing newlines removed (`read_gitfile_gently`
+/// in git's `setup.c`); a relative path is relative to the directory
+/// holding the file. Anything else is not a pointer and yields [`None`].
+#[must_use]
+pub fn gitdir_pointer(contents: &str) -> Option<&str> {
+    let rest = contents.strip_prefix("gitdir: ")?;
+    let path = rest.trim_end_matches(['\n', '\r']);
+    (!path.is_empty()).then_some(path)
+}
+
+/// The repository config a `.git/hooks` mask implies should be read-only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitConfigGuard {
+    /// Where the config sits in the cage: `<repo>/.git/config`.
+    pub container_target: String,
+    /// The host file under it: `<bind source>/<relative>/.git/config`.
+    pub host_source: String,
+    /// The enclosing bind's own host source.
+    pub host_root: String,
+}
+
+/// Return the `.git/config` files the `.git/hooks` masks leave exposed.
+///
+/// Masking `<repo>/.git/hooks` (#170) stops a caged agent planting a hook
+/// the operator's next host-side `git commit` runs. It does nothing about
+/// `<repo>/.git/config`, one directory up, where `core.hooksPath`,
+/// `core.fsmonitor`, `core.sshCommand`, `core.pager`, `filter.*`,
+/// aliases and `include.path` each make host-side git run a program the
+/// cage chose — `core.fsmonitor` on a bare `git status`, which most shell
+/// prompts issue on every `cd`.
+///
+/// So every hooks mask nested in a host-reaching bind names one config
+/// file to bind read-only over itself. The decision is tied to the mask
+/// rather than to `/workspace` so that it follows whatever the operator
+/// declared: a cage whose `tmpfs:` masks `/src/.git/hooks` gets its guard
+/// at `/src/.git/config`, and an operator who removes the mask opts out
+/// of both.
+///
+/// Skipped: a mask that is not literally `<something>/.git/hooks`, one
+/// whose enclosing mount does not reach the host (named volume, `np`
+/// bind — writes there never leave the cage), one whose relative tail
+/// contains `.` or `..`, and one whose config path is itself already a
+/// declared mount target (the operator made their own arrangement).
+///
+/// One entry per distinct config path, ordered as declared. Whether the
+/// file exists is the caller's question — see [`git_config_binds`].
+#[must_use]
+pub fn git_config_guards(tmpfs: &[String], mount_targets: &[MountTarget]) -> Vec<GitConfigGuard> {
+    let mut guards: Vec<GitConfigGuard> = Vec::new();
+    for spec in tmpfs {
+        let target = tmpfs_spec_target(spec).trim_end_matches('/');
+        if !target.starts_with('/') {
+            continue;
+        }
+        let Some(repo_dir) = target.strip_suffix("/.git/hooks") else {
+            continue;
+        };
+        let Some(enclosing) = enclosing_mount(target, mount_targets) else {
+            continue;
+        };
+        // The mask must sit strictly below the bind: a bind mounted *at*
+        // `.git` or `.git/hooks` is not a project directory with a
+        // repository in it, and deriving a sibling path from it would
+        // step outside what the operator shared.
+        if enclosing.source.is_empty() || repo_dir.len() < enclosing.target.len() {
+            continue;
+        }
+        let mut parts: Vec<&str> = repo_dir[enclosing.target.len()..]
+            .split('/')
+            .filter(|p| !p.is_empty())
+            .collect();
+        if parts.iter().any(|p| *p == "." || *p == "..") {
+            continue;
+        }
+        parts.extend([".git", "config"]);
+        let container_target = format!("{repo_dir}/.git/config");
+        let declared = |mount: &MountTarget| mount.target.trim_end_matches('/') == container_target;
+        if mount_targets.iter().any(declared)
+            || guards
+                .iter()
+                .any(|g| g.container_target == container_target)
+        {
+            continue;
+        }
+        guards.push(GitConfigGuard {
+            container_target,
+            host_source: join_host_path(enclosing.source, &parts),
+            host_root: enclosing.source.to_owned(),
+        });
+    }
+    guards
+}
+
+/// The read-only binds [`git_config_binds`] decided on, and why not.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitConfigBinds {
+    /// `host:target:ro` volume specs, ready for either backend.
+    pub volumes: Vec<String>,
+    /// One line per config that exists but cannot be protected.
+    pub warnings: Vec<String>,
+}
+
+/// Resolve [`git_config_guards`] against the host into read-only binds.
+///
+/// A file bound over itself read-only is still the host's file — the cage
+/// reads the operator's remotes and branches as before — but the cage
+/// cannot write it, and cannot replace it either: git rewrites config by
+/// renaming `config.lock` over it, and renaming onto a mount point fails.
+///
+/// A guard yields a bind only when its host file exists and is a plain
+/// file *at the path it was derived from*:
+///
+/// * **absent** — skipped silently. The project is not a git repository
+///   (or `.git` is a worktree pointer, whose config lives elsewhere).
+///   Binding a missing source would make the runtime either fail or
+///   create it, and a stray `.git/` is exactly what #320 cleaned up.
+/// * **resolves somewhere else** — `.git` or `.git/config` is a symlink.
+///   Refused with a warning, and this is the security-relevant branch: a
+///   bind follows the link on the host, so a project carrying
+///   `.git/config -> ~/.ssh/id_ed25519` would turn the guard into a
+///   read-only window onto a file the operator never shared. A link to
+///   another file inside the project is refused too: host-side git
+///   follows it to a file the cage can still write.
+/// * **a directory, or a path with a `:`** — refused with a warning; the
+///   first is not a config and the second cannot be written as a volume
+///   spec (see the module docs on colons).
+///
+/// The callbacks are the caller's filesystem: `realpath` is non-strict
+/// (missing components are kept), `exists` and `is_dir` follow symlinks.
+#[must_use]
+pub fn git_config_binds(
+    tmpfs: &[String],
+    mount_targets: &[MountTarget],
+    realpath: &dyn Fn(&str) -> String,
+    exists: &dyn Fn(&str) -> bool,
+    is_dir: &dyn Fn(&str) -> bool,
+) -> GitConfigBinds {
+    let mut out = GitConfigBinds::default();
+    for guard in git_config_guards(tmpfs, mount_targets) {
+        if !exists(&guard.host_source) {
+            continue;
+        }
+        let relative: Vec<&str> = guard.host_source[guard.host_root.len()..]
+            .split('/')
+            .filter(|p| !p.is_empty())
+            .collect();
+        let expected = join_host_path(&realpath(&guard.host_root), &relative);
+        let real = realpath(&guard.host_source);
+        let refusal = if real != expected {
+            Some(format!("it resolves to {}", quote_path(&real)))
+        } else if is_dir(&guard.host_source) {
+            Some("it is a directory".to_owned())
+        } else if guard.host_source.contains(':') {
+            Some("its path contains a ':'".to_owned())
+        } else {
+            None
+        };
+        if let Some(reason) = refusal {
+            out.warnings.push(format!(
+                "warning: not write-protecting {} ({} cannot be bound read-only: {reason}). \
+                 The cage can change this repository's git config, and git run in the project \
+                 on the host executes what that config names; inspect it before running git \
+                 there.",
+                guard.container_target,
+                quote_path(&guard.host_source),
+            ));
+            continue;
+        }
+        out.volumes.push(format!(
+            "{}:{}:ro",
+            guard.host_source, guard.container_target
+        ));
+    }
+    out
 }
 
 /// A `tmpfs:` mask that asked for copy-up, resolved against the mount table.
@@ -944,6 +1136,184 @@ mod tests {
         // `/workspace` on the raw text and then refuses the `..` tail, which
         // reaches the same answer by the other route.
         assert!(mask_mountpoint_dirs(&specs(&["/workspace/../etc:rw"]), &mounts).is_empty());
+    }
+
+    /// A `.git/hooks` mask names the config one directory up, wherever
+    /// the repository sits in the bind, and nothing else does.
+    #[test]
+    fn a_hooks_mask_implies_a_config_guard() {
+        let mounts = targets(&[("/workspace", "/host/project"), ("/state", "")]);
+        let guards = git_config_guards(
+            &specs(&[
+                "/tmp:rw",
+                "/workspace/.git/hooks/:rw,noexec",
+                // Declared twice: one guard.
+                "/workspace/.git/hooks:rw",
+                "/workspace/vendor/lib/.git/hooks:rw",
+                // Not a hooks mask.
+                "/workspace/.claude/:rw,tmpcopyup",
+                // Does not reach the host.
+                "/state/.git/hooks:rw",
+                // A `..` tail is never turned into a host path.
+                "/workspace/../etc/.git/hooks:rw",
+                // No enclosing mount at all.
+                "/elsewhere/.git/hooks:rw",
+            ]),
+            &mounts,
+        );
+        assert_eq!(
+            guards,
+            vec![
+                GitConfigGuard {
+                    container_target: "/workspace/.git/config".into(),
+                    host_source: "/host/project/.git/config".into(),
+                    host_root: "/host/project".into(),
+                },
+                GitConfigGuard {
+                    container_target: "/workspace/vendor/lib/.git/config".into(),
+                    host_source: "/host/project/vendor/lib/.git/config".into(),
+                    host_root: "/host/project".into(),
+                },
+            ]
+        );
+    }
+
+    /// A bind mounted at `.git` itself, or at the hooks directory, is not
+    /// a project with a repository in it: no sibling path is derived.
+    #[test]
+    fn a_bind_at_or_below_the_git_dir_implies_no_guard() {
+        let at_hooks = targets(&[("/workspace/.git/hooks", "/host/hooks")]);
+        assert!(git_config_guards(&specs(&["/workspace/.git/hooks:rw"]), &at_hooks).is_empty());
+        let at_git = targets(&[("/workspace/.git", "/host/gitdir")]);
+        assert!(git_config_guards(&specs(&["/workspace/.git/hooks:rw"]), &at_git).is_empty());
+    }
+
+    /// An operator who mounts the config themselves keeps their mount.
+    #[test]
+    fn a_declared_config_mount_is_left_alone() {
+        let mounts = targets(&[
+            ("/workspace", "/host/project"),
+            ("/workspace/.git/config", "/host/other-config"),
+        ]);
+        assert!(git_config_guards(&specs(&["/workspace/.git/hooks:rw"]), &mounts).is_empty());
+    }
+
+    fn binds_for(
+        realpath: &dyn Fn(&str) -> String,
+        exists: &dyn Fn(&str) -> bool,
+        is_dir: &dyn Fn(&str) -> bool,
+    ) -> GitConfigBinds {
+        git_config_binds(
+            &specs(&["/workspace/.git/hooks/:rw,noexec"]),
+            &targets(&[("/workspace", "/host/project")]),
+            realpath,
+            exists,
+            is_dir,
+        )
+    }
+
+    /// The regression test for the finding: with only the hooks mask, the
+    /// repository config stayed writable and `core.fsmonitor` in it ran on
+    /// the operator's next host-side `git status`.
+    #[test]
+    fn an_existing_config_is_bound_read_only_over_itself() {
+        let binds = binds_for(&str::to_owned, &|_| true, &|_| false);
+        assert_eq!(
+            binds.volumes,
+            vec!["/host/project/.git/config:/workspace/.git/config:ro"]
+        );
+        assert!(binds.warnings.is_empty());
+    }
+
+    /// Not a repository: nothing is mounted, nothing is said, and — the
+    /// #320 lesson — nothing is created on the host.
+    #[test]
+    fn an_absent_config_is_skipped_silently() {
+        let binds = binds_for(&str::to_owned, &|_| false, &|_| false);
+        assert_eq!(binds, GitConfigBinds::default());
+    }
+
+    /// The bind root may itself be reached through a symlink (`~/work` ->
+    /// `/data/work`); only a link *below* the root is a refusal.
+    #[test]
+    fn a_symlinked_bind_root_still_gets_its_guard() {
+        let realpath = |path: &str| path.replacen("/host/project", "/data/project", 1);
+        let binds = binds_for(&realpath, &|_| true, &|_| false);
+        assert_eq!(
+            binds.volumes,
+            vec!["/host/project/.git/config:/workspace/.git/config:ro"]
+        );
+    }
+
+    /// `.git/config -> ~/.ssh/id_ed25519` must not become a read-only
+    /// window onto the key, and a link to a file inside the project must
+    /// not pass for protection either.
+    #[test]
+    fn a_config_that_resolves_elsewhere_is_refused_loudly() {
+        for elsewhere in ["/home/u/.ssh/id_ed25519", "/host/project/evil"] {
+            let realpath = |path: &str| {
+                if path == "/host/project/.git/config" {
+                    elsewhere.to_owned()
+                } else {
+                    path.to_owned()
+                }
+            };
+            let binds = binds_for(&realpath, &|_| true, &|_| false);
+            assert!(binds.volumes.is_empty(), "{:?}", binds.volumes);
+            assert_eq!(binds.warnings.len(), 1);
+            assert!(
+                binds.warnings[0].contains(elsewhere),
+                "{:?}",
+                binds.warnings
+            );
+            assert!(
+                binds.warnings[0]
+                    .starts_with("warning: not write-protecting /workspace/.git/config"),
+                "{:?}",
+                binds.warnings
+            );
+        }
+    }
+
+    #[test]
+    fn a_config_that_is_a_directory_is_refused_loudly() {
+        let binds = binds_for(&str::to_owned, &|_| true, &|_| true);
+        assert!(binds.volumes.is_empty());
+        assert!(binds.warnings[0].contains("it is a directory"));
+    }
+
+    #[test]
+    fn gitdir_pointer_reads_what_git_reads() {
+        assert_eq!(gitdir_pointer("gitdir: ./.g\n"), Some("./.g"));
+        assert_eq!(
+            gitdir_pointer("gitdir: /repo/.git/worktrees/wt\r\n"),
+            Some("/repo/.git/worktrees/wt")
+        );
+        assert_eq!(gitdir_pointer("gitdir: with space"), Some("with space"));
+        assert_eq!(gitdir_pointer("gitdir: \n"), None);
+        assert_eq!(gitdir_pointer("gitdir:/no-space"), None);
+        assert_eq!(gitdir_pointer("ref: refs/heads/main\n"), None);
+        assert_eq!(gitdir_pointer(""), None);
+    }
+
+    /// The blocker comes back with the bind root it sits in, which is what
+    /// a caller compares a `gitdir:` pointer against.
+    #[test]
+    fn an_unmaskable_mask_names_its_bind_root() {
+        let blocked = unmaskable_masks(
+            &specs(&["/workspace/.git/hooks:rw"]),
+            &targets(&[("/workspace", "/host/wt")]),
+            &|path| path == "/host/wt/.git",
+            &|_| false,
+        );
+        assert_eq!(
+            blocked,
+            vec![UnmaskableMask {
+                target: "/workspace/.git/hooks".into(),
+                blocker: "/host/wt/.git".into(),
+                host_root: "/host/wt".into(),
+            }]
+        );
     }
 
     #[test]

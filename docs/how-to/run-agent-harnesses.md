@@ -48,7 +48,7 @@ If you authenticate via your Anthropic console web login:
 
 ### Protective Controls Applied
 - **Allowlist**: Pre-configured for `api.anthropic.com`, `claude.ai`, `statsig.anthropic.com`, and package registries (`npmjs.org`, `github.com`).
-- **Pivot Protection**: Automatically masks `/workspace/.git/hooks/` and `/workspace/.claude/` using tmpfs overlays. Claude Code cannot plant malicious git hooks on your host.
+- **Pivot Protection**: Automatically masks `/workspace/.git/hooks/`, `/workspace/.claude/` and `/workspace/.agentcage/` using tmpfs overlays. Claude Code cannot plant malicious git hooks or a project scaffold on your host. The repository's `.git/config` is mounted read-only for the same reason, so git inside the cage commits, branches, fetches and pushes but cannot change the repository's config (`git config --local`, `git remote add`, `git push -u`, a branch that tracks a remote branch); use `git -c` or `git config --global` there. A read-write project directory is still untrusted input to tools you run on the host: see [the residual risks](../explain/security-model.md#5-known-residual-risks--limitations).
 
 ---
 

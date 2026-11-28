@@ -34,7 +34,9 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use agentcage_core::volume_mounts::{MountTarget, mask_mountpoint_dirs};
+use agentcage_core::volume_mounts::{
+    MountTarget, UnmaskableMask, gitdir_pointer, mask_mountpoint_dirs,
+};
 
 /// `_record_mask_mountpoints` — note which mask mount points are absent
 /// from the host right now.
@@ -119,6 +121,110 @@ pub fn cleanup(state_path: &Path) {
     let _ = std::fs::remove_file(state_path);
 }
 
+/// Decide what skipping an unmountable mask costs: `Ok` is the warning to
+/// print before skipping it, `Err` the reason the cage must not start.
+///
+/// A mask is unmountable when an ancestor of its mount point exists and
+/// is not a directory (see [`unmaskable_masks`]). For any mask but a
+/// `.git/hooks` one (`.claude`, `.agentcage`) there is nothing to
+/// decide: the mask is skipped, and the warning says the path it would
+/// have covered is not masked in this cage. For a `.git/hooks` mask the
+/// blocker is a `.git` *file*, and where it points decides everything:
+///
+/// * **outside the bind** — a real worktree or submodule. The hooks
+///   directory and the repository config live in the main repository's
+///   gitdir, which the cage cannot reach, so skipping the mask gives
+///   nothing away.
+/// * **inside the bind** — the gitdir, its `hooks/` and its `config` are
+///   all writable from the cage, and the mask that would have covered
+///   the hooks cannot be mounted. A caged agent can produce this layout
+///   itself (`mv .git .g; echo 'gitdir: .g' > .git`), so starting without
+///   the mask would turn one session's write into the next session's
+///   unmasked hooks directory. Refused.
+///
+/// "Outside" has to be proven, so everything that cannot be resolved
+/// is refused as well: a pointer whose target does not exist (the
+/// non-strict `realpath` keeps a `missing/../.g` verbatim, which reads as
+/// outside until the cage creates `missing`), and a `.git` that is a
+/// symlink to something other than a directory. Only a `.git` file git
+/// itself would not accept as a pointer is skipped with the plain
+/// warning: git does not treat that as a repository at all.
+///
+/// # Errors
+///
+/// The message to fail the start with, when the mask is a `.git/hooks`
+/// mask and `.git` is not shown to point outside the bind.
+///
+/// [`unmaskable_masks`]: agentcage_core::volume_mounts::unmaskable_masks
+pub fn skip_or_refuse(mask: &UnmaskableMask) -> Result<String, String> {
+    let plain = format!(
+        "warning: skipping tmpfs mask '{}' — '{}' exists and is not a \
+         directory, so the mount point cannot be created. That path is NOT \
+         masked in this cage.",
+        mask.target, mask.blocker
+    );
+    let blocker = Path::new(&mask.blocker);
+    let is_git_file = mask.target.ends_with("/.git/hooks")
+        && blocker.file_name().is_some_and(|name| name == ".git");
+    if !is_git_file {
+        return Ok(plain);
+    }
+    let refuse = |finding: &str| {
+        format!(
+            "'{}' {finding}, so the cage may be able to write that \
+             repository's hooks and config — and the '{}' mask that protects \
+             them cannot be mounted while `.git` is not a directory. Git run \
+             in this project on the host would execute what the cage put \
+             there. If you did not set the project up this way (`git init \
+             --separate-git-dir`), a previous cage session may have replaced \
+             `.git`: inspect it before running git there. To start the cage \
+             anyway, remove '{}' from `container.tmpfs` in cage.yaml.",
+            mask.blocker, mask.target, mask.target
+        )
+    };
+    if is_symlink(blocker) {
+        return Err(refuse("is a symlink that does not lead to a directory"));
+    }
+    let Ok(contents) = std::fs::read_to_string(blocker) else {
+        return Ok(plain);
+    };
+    let Some(pointer) = gitdir_pointer(&contents) else {
+        return Ok(plain);
+    };
+    // A relative pointer is relative to the directory holding the `.git`
+    // file; `join` keeps an absolute one as it is. Strict resolution: a
+    // target that does not exist cannot be placed.
+    let joined = blocker.parent().unwrap_or(blocker).join(pointer);
+    let (Ok(resolved), Ok(root)) = (
+        std::fs::canonicalize(&joined),
+        std::fs::canonicalize(&mask.host_root),
+    ) else {
+        return Err(refuse(&format!(
+            "points at '{}', which cannot be resolved",
+            joined.display()
+        )));
+    };
+    if resolved.starts_with(&root) {
+        return Err(refuse(&format!(
+            "points at '{}', which is inside the '{}' mount",
+            resolved.display(),
+            mask.host_root
+        )));
+    }
+    Ok(format!(
+        "warning: skipping tmpfs mask '{}' — '{}' is a file pointing at \
+         '{}' (this project is a git worktree or submodule), so the mount \
+         point cannot be created. The hooks directory and repository config \
+         it names are outside the '{}' mount and not reachable through it. \
+         The `.git` file itself stays writable: see the residual risks in \
+         docs/explain/security-model.md.",
+        mask.target,
+        mask.blocker,
+        resolved.display(),
+        mask.host_root
+    ))
+}
+
 /// `os.path.lexists` — exists, without following a final symlink, so a
 /// dangling one still counts.
 fn lexists(path: &Path) -> bool {
@@ -134,9 +240,9 @@ fn is_symlink(path: &Path) -> bool {
 mod tests {
     use std::path::PathBuf;
 
-    use agentcage_core::volume_mounts::MountTarget;
+    use agentcage_core::volume_mounts::{MountTarget, UnmaskableMask};
 
-    use super::{cleanup, record};
+    use super::{cleanup, record, skip_or_refuse};
 
     /// A throwaway directory, named after the test that asked for it.
     fn scratch(tag: &str) -> PathBuf {
@@ -157,6 +263,99 @@ mod tests {
                 source: project.to_owned(),
             }],
         )
+    }
+
+    fn blocked_hooks_mask(project: &std::path::Path) -> UnmaskableMask {
+        UnmaskableMask {
+            target: "/workspace/.git/hooks".to_owned(),
+            blocker: project.join(".git").display().to_string(),
+            host_root: project.display().to_string(),
+        }
+    }
+
+    /// A real worktree: the pointer leads out of the bind, so the mask
+    /// is skipped with a warning that says where it leads.
+    #[test]
+    fn a_gitdir_pointer_out_of_the_bind_is_skipped_with_a_warning() {
+        let root = scratch("pointer-outside");
+        let project = root.join("wt");
+        let main = root.join("main/.git/worktrees/wt");
+        std::fs::create_dir_all(&project).expect("project");
+        std::fs::create_dir_all(&main).expect("main gitdir");
+        std::fs::write(
+            project.join(".git"),
+            format!("gitdir: {}\n", main.display()),
+        )
+        .expect("pointer");
+
+        let warning = skip_or_refuse(&blocked_hooks_mask(&project)).expect("skipped");
+        assert!(warning.starts_with("warning: skipping tmpfs mask"));
+        assert!(warning.contains("git worktree or submodule"), "{warning}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The regression test for the bypass: a `.git` file pointing at a
+    /// directory inside the bind used to be reported as "not reachable
+    /// through this bind" and the cage started with no hooks mask.
+    #[test]
+    fn a_gitdir_pointer_into_the_bind_refuses_the_start() {
+        let root = scratch("pointer-inside");
+        let project = root.join("project");
+        std::fs::create_dir_all(project.join(".g/hooks")).expect("moved gitdir");
+        let absolute = format!("gitdir: {}\n", project.join(".g").display());
+        for pointer in ["gitdir: ./.g\n", "gitdir: .g", absolute.as_str()] {
+            std::fs::write(project.join(".git"), pointer).expect("pointer");
+            let refusal = skip_or_refuse(&blocked_hooks_mask(&project)).expect_err(pointer);
+            assert!(refusal.contains("which is inside the"), "{refusal}");
+            assert!(refusal.contains("/.g'"), "{refusal}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// "Outside" has to be proven. `missing/../.g` does not resolve
+    /// today, and would resolve into the bind the moment the cage creates
+    /// `missing` — so a pointer that cannot be placed is refused too, and
+    /// so is a `.git` that is a symlink to something not a directory.
+    #[cfg(unix)]
+    #[test]
+    fn a_pointer_that_cannot_be_placed_refuses_the_start() {
+        let root = scratch("pointer-unresolved");
+        let project = root.join("project");
+        std::fs::create_dir_all(project.join(".g/hooks")).expect("moved gitdir");
+        for pointer in ["gitdir: missing/../.g\n", "gitdir: /nonexistent/gitdir\n"] {
+            std::fs::write(project.join(".git"), pointer).expect("pointer");
+            let refusal = skip_or_refuse(&blocked_hooks_mask(&project)).expect_err(pointer);
+            assert!(refusal.contains("cannot be resolved"), "{refusal}");
+        }
+        std::fs::remove_file(project.join(".git")).expect("unlink");
+        std::os::unix::fs::symlink(".g/HEAD", project.join(".git")).expect("symlink");
+        let refusal = skip_or_refuse(&blocked_hooks_mask(&project)).expect_err("symlink");
+        assert!(refusal.contains("is a symlink"), "{refusal}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A `.git` git would not read as a pointer is no repository, and a
+    /// mask that is not a hooks mask is never a reason to refuse.
+    #[test]
+    fn a_non_pointer_blocker_is_skipped_with_the_plain_warning() {
+        let root = scratch("not-a-pointer");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).expect("project");
+        std::fs::write(project.join(".git"), "not a pointer\n").expect("file");
+        let warning = skip_or_refuse(&blocked_hooks_mask(&project)).expect("skipped");
+        assert!(
+            warning.contains("exists and is not a directory"),
+            "{warning}"
+        );
+
+        std::fs::write(project.join("notes"), "gitdir: ./.g\n").expect("file");
+        let other = UnmaskableMask {
+            target: "/workspace/notes/cache".to_owned(),
+            blocker: project.join("notes").display().to_string(),
+            host_root: project.display().to_string(),
+        };
+        assert!(skip_or_refuse(&other).is_ok());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The #320 shape end to end: record what is absent, then retire it.
