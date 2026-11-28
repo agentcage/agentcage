@@ -12,7 +12,7 @@ The **Policy API** is a control plane the egress proxy serves to the caged agent
 | **Transport** | HTTPS on 443, signed by the cage's own CA; plain HTTP on 80 is answered the same way (no redirect) |
 | **Served when** | `agents.decider.enable: true`, for outbound requests from the cage only |
 | **Authentication** | None; only the caged agent can reach it |
-| **Request bodies** | JSON objects, at most 8 KiB (larger: `413`). A UTF-8 BOM is accepted. |
+| **Request bodies** | JSON objects, at most 8 KiB (larger: `413`), with arrays and objects nested at most 128 deep (deeper: `400`). A UTF-8 BOM is accepted. |
 | **Responses** | `Content-Type: application/json` |
 | **Paths** | Compared exactly, query string included: `/v1/health?x=1` is a `404` |
 | **Rate limit** | One token bucket shared by requests and removals: 1 request/second, burst 5 (`agents.decider.rate_limit`) |
@@ -91,7 +91,7 @@ The checks run in this order, and the first that applies decides the response:
 
 | # | Check | Status | Body |
 | :-- | :-- | :-- | :-- |
-| 1 | Body is not a JSON object | `400` | `{"error": "invalid JSON body"}` |
+| 1 | Body is not a JSON object, or nests deeper than 128 levels | `400` | `{"error": "invalid JSON body"}` |
 | 2 | `reason` empty | `400` | `{"error": "a non-empty 'reason' justification is required"}` |
 | 3 | `domains` not in allowlist mode | `400` | `{"error": "request endpoint requires allowlist mode"}` |
 | 4 | Not a valid dotted hostname | `400` | `{"error": "invalid domain: '<domain>'"}` |
