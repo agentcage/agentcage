@@ -192,9 +192,9 @@ Every response the egress generates is JSON in one shape:
 | Status | `blocked` | When | Audit record |
 | :-- | :-- | :-- | :-- |
 | `403` | `true` | An inspector blocked the request, SNI ≠ Host, a poisoned host, a forward-proxy port that is not inspected | `blocked` |
-| `413` | `true` | The request body is larger than the egress's per-body limit | `blocked` |
+| `413` | `true` | The request body is larger than the egress's per-body limit, as sent or once its `Content-Encoding` is removed | `blocked` |
 | `429` | `true` | The host's token bucket is empty (`rate limit exceeded`) | `blocked` |
-| `502` | `false` | The upstream failed: refused, unresolvable, TLS failure, protocol error, a response body over the limit | `upstream_error` |
+| `502` | `false` | The upstream failed: refused, unresolvable, TLS failure, protocol error, a response body over the limit (as sent or, for a buffered one, once decoded) | `upstream_error` |
 | `502` | `false` | An internal error on the flow (a body that cannot be decoded, which for a request includes a compressed body that is cut short or has bytes after the end of its stream; an injection that cannot be applied) | `internal_error` |
 | `503` | `false` | The egress is already buffering its whole body budget; retry later | `upstream_error` or `blocked` |
 
@@ -202,6 +202,7 @@ Every response the egress generates is JSON in one shape:
 
 ### D. Bodies, streaming and memory
 - **Requests are buffered** whole before the pipeline runs, because the inspectors and the injector need the whole body. A body over the per-body limit (`egress.max_body_bytes` in `cage.yaml`, 256 MiB by default) is refused with a `413`. Below that hard limit, the `body-size` inspector blocks bodies over the policy limit (`max_request_body`, 10 MiB by default) with a `403`.
+- **Decoded copies have the same limits.** To inspect or redact a compressed body the egress removes its `Content-Encoding` (`gzip`, `deflate`, `br`, `zstd`) into a copy. Decoding stops as soon as the copy would pass the per-body limit, and the copy is reserved on the process-wide budget as it grows, before the memory is allocated. A small body that inflates past the limit is therefore never decoded whole: a request gets the `413`, a buffered response the `502` of a response body over the limit, and either gets the `503` when the budget has no room. The Policy API decodes a control-host body to no more than the 8 KiB it accepts.
 - **Responses are streamed** whenever no rule needs the whole body, which is the normal case (only a custom inspector that declares the response phase, a `Content-Encoding` the egress cannot decode incrementally (`zstd`, stacked encodings) or a capture `max_body_size` of `0` or less forces buffering). A streamed response reaches the client as the upstream sends it: constant memory, no added time to first byte, server-sent events and LLM token streams flow through unchanged.
 - **Redaction while streaming.** When the cage has secrets to redact, a streamed body is redacted on the fly, byte for byte what redacting the whole body would produce. A compressed body (`gzip`, `deflate`, `br`) is then decoded and sent identity-encoded, without `Content-Encoding` and `Content-Length`. The redactor holds back only the bytes after the last separator it has seen (a newline, a space, most punctuation), so text and event streams pass with no hold-back; a single run without any separator (a base64 blob, a hex string) is held until it ends, up to 16 MiB, and past that the exchange is aborted rather than relayed unredacted.
 - **Mid-stream failures.** If the upstream fails after the response has started, or a streamed body turns out to be corrupt at its end, the client connection is cut: HTTP/1.1 closes the connection, HTTP/2 resets the stream. A client therefore sees a truncated transfer, never a complete-looking one.

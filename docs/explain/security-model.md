@@ -124,7 +124,7 @@ The egress is built so that a failure narrows egress rather than widening it:
 - **Broken plugins block.** A custom inspector that traps, runs out of fuel or memory, or returns a malformed verdict counts as a `block`.
 - **The decider fails to deny.** Any error, timeout or malformed answer from the Policy API's LLM decider is a denial, never a grant. The traffic watcher records a failed scan instead of a verdict, and never revokes on a failure.
 - **Upstream failures are explicit.** A failed upstream is a JSON `502` with an `upstream_error` record, and a response that fails mid-stream cuts the client connection rather than ending it cleanly.
-- **Memory is bounded per flow, not per process.** Request bodies have a per-body limit (`413`) and all buffered bodies share one budget (`503` when exhausted), so a burst of large transfers fails those transfers instead of the whole egress.
+- **Memory is bounded per flow, not per process.** Request bodies have a per-body limit (`413`) and all buffered bodies share one budget (`503` when exhausted), so a burst of large transfers fails those transfers instead of the whole egress. The decoded copy of a compressed body is held to both while it is decoded, so a small body that inflates enormously fails its own flow the same way.
 
 ---
 

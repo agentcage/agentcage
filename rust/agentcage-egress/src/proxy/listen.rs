@@ -127,6 +127,7 @@ pub(crate) async fn bind<H: FlowHandler>(
         listeners.push((spec.clone(), listener));
     }
     proxy.handler.body_budget(&proxy.budget);
+    proxy.handler.transport_settings(&proxy.settings);
     Ok(BoundProxy {
         shared: Arc::new(Shared {
             handler: proxy.handler,

@@ -11,6 +11,12 @@
 //!   Content-Encoding cannot be removed, an injection that cannot be
 //!   applied, a worker that died) is a JSON 502 and an `internal_error`
 //!   audit record, never an unfiltered pass.
+//! * **Decoded copies are bounded like the bodies they come from.** A
+//!   compressed body is decoded to at most the per-body cap, the copy
+//!   reserved on the body budget as it grows
+//!   ([`crate::text::bounds::DecodeBounds`]). A request that decodes
+//!   past the cap is a 413 (`blocked`), a response a 502
+//!   (`upstream_error`); no room in the budget is a 503 either way.
 //! * **D3, D5, D6.** Refused forward-proxy ports and oversized bodies
 //!   are 403 / 413 with a `blocked` record; an upstream failure is a JSON
 //!   502 with an `upstream_error` record.
@@ -31,6 +37,7 @@ use std::sync::Arc;
 use agentcage_core::config::is_global_ip;
 use agentcage_core::har::datetime::DateTime;
 use agentcage_core::value_fmt::quote_text;
+use arc_swap::ArcSwap;
 
 use crate::audit::{self, AuditSink as _, Decision, Direction as AuditDirection, HttpDecision};
 use crate::capture::{FlowInfo, capture_inspectors};
@@ -43,10 +50,11 @@ use crate::message::{Request, Response};
 use crate::policy::{CONTENT_TYPE, ControlRequest};
 use crate::proxy::{
     BodyBudget, ConnInfo, ConnectDecision, ConnectTarget, Direction, FlowEnd, FlowHandler, Refusal,
-    RequestAction, Reservation, ResponseStream, UpstreamError, WsMessage, WsVerdict, make_response,
-    parse_authority, retarget_to_host,
+    RequestAction, Reservation, ResponseStream, TransportSettings, UpstreamError, WsMessage,
+    WsVerdict, make_response, parse_authority, retarget_to_host,
 };
 use crate::text;
+use crate::text::bounds::Decoded;
 
 mod stream;
 
@@ -72,19 +80,46 @@ pub struct Flow {
 #[derive(Debug, Clone)]
 pub struct Pipeline {
     engine: Arc<Engine>,
-    /// The proxy's body budget, once bound: decoded copies of buffered
-    /// bodies are accounted on it too.
-    budget: Arc<std::sync::OnceLock<Arc<BodyBudget>>>,
+}
+
+/// Why a flow's hook stopped.
+#[derive(Debug)]
+enum Failure {
+    /// An internal error (D1): a 502 and an `internal_error` record.
+    Internal(String),
+    /// The body's Content-Encoding could not be removed. Corrupt or
+    /// unsupported is an internal error too; a decoded body over the cap
+    /// or the budget is refused the way the body itself would be.
+    Decode(text::DecodeError),
+}
+
+impl From<String> for Failure {
+    fn from(e: String) -> Self {
+        Self::Internal(e)
+    }
+}
+
+impl From<text::DecodeError> for Failure {
+    fn from(e: text::DecodeError) -> Self {
+        Self::Decode(e)
+    }
+}
+
+impl From<crate::inject::InjectError> for Failure {
+    fn from(e: crate::inject::InjectError) -> Self {
+        match e {
+            crate::inject::InjectError::Body(e) => Self::Decode(e),
+            other @ (crate::inject::InjectError::Url(_)
+            | crate::inject::InjectError::Retarget(_)) => Self::Internal(other.to_string()),
+        }
+    }
 }
 
 impl Pipeline {
     /// A pipeline over `engine`.
     #[must_use]
     pub fn new(engine: Arc<Engine>) -> Self {
-        Self {
-            engine,
-            budget: Arc::default(),
-        }
+        Self { engine }
     }
 
     /// The engine.
@@ -193,39 +228,13 @@ fn context(
     }
 }
 
-/// The inspection context of a request. A body without a
-/// Content-Encoding is moved into the context rather than copied (the
-/// second value says so); [`restore_body`] puts it back once the chain
-/// has run.
-///
-/// # Errors
-///
-/// The body's Content-Encoding cannot be removed, or the body is not
-/// exactly one complete stream in it: the request goes upstream raw, so
-/// the inspectors must read everything the upstream's decoder will.
-fn request_context(
-    req: &mut Request,
-    direction: AuditDirection,
-) -> Result<(Context, bool), text::DecodeError> {
-    let (content, moved) = match text::decoded_request_body(&req.headers, &req.body)? {
-        Cow::Owned(decoded) => (decoded, false),
-        Cow::Borrowed(_) => (std::mem::take(&mut req.body), true),
-    };
-    Ok((context(req, &req.headers, content, direction), moved))
-}
-
-/// Give a request back the body [`request_context`] moved out of it.
+/// Give a request back the body [`Pipeline::held_context`] moved out of
+/// it.
 fn restore_body(req: &mut Request, ctx: &mut Context, moved: bool) {
     if moved {
         // Unshared again once the chain is done with it: no copy.
         req.body = ctx.body_bytes.take().map_or_default(Vec::from);
     }
-}
-
-/// The body capture records: the lenient decode, borrowed (no copy)
-/// when the body has no Content-Encoding.
-fn lenient_body<'a>(headers: &crate::message::Headers, raw: &'a [u8]) -> Cow<'a, [u8]> {
-    text::decoded_body_lenient(headers, raw)
 }
 
 /// Run the live chain over `ctx` off the runtime; the context comes
@@ -303,36 +312,120 @@ impl Pipeline {
         Some((name, *bad))
     }
 
-    /// Hold `n` bytes of a body copy (a decoded one) on the body budget
-    /// until the returned reservation drops; refused (the flow fails
-    /// closed) when the budget stays full.
-    async fn hold_copy(&self, n: usize) -> Result<Option<Reservation>, String> {
-        let Some(budget) = self.budget.get() else {
-            return Ok(None);
-        };
-        let mut held = Reservation::new(budget);
-        if held.grow_to(n).await {
-            Ok(Some(held))
-        } else {
-            Err(UpstreamError::BodyBudgetExhausted {
-                limit: budget.limit(),
-            }
-            .to_string())
-        }
+    /// The body capture records: the lenient decode, borrowed (no copy)
+    /// when the body has no Content-Encoding, and bounded like every
+    /// decoded copy (a body that decodes past the cap, or that the budget
+    /// has no room for, is recorded as it arrived).
+    fn lenient_body<'a>(&self, headers: &crate::message::Headers, raw: &'a [u8]) -> Decoded<'a> {
+        self.engine.decode.decode_lenient(headers, raw)
     }
 
-    /// [`request_context`], with a decoded copy of a compressed body held
-    /// on the body budget while it lives.
+    /// The inspection context of a request. A body without a
+    /// Content-Encoding is moved into the context rather than copied (the
+    /// second value says so); [`restore_body`] puts it back once the chain
+    /// has run. A compressed body is decoded within the per-body cap, its
+    /// decoded copy reserved on the body budget as it grows and held
+    /// there while the returned reservation lives.
+    ///
+    /// # Errors
+    ///
+    /// The body's Content-Encoding cannot be removed, the body is not
+    /// exactly one complete stream in it (the request goes upstream raw,
+    /// so the inspectors must read everything the upstream's decoder
+    /// will), or its decoded copy is over the cap or finds no room in the
+    /// budget.
     async fn held_context(
         &self,
         req: &mut Request,
         direction: AuditDirection,
-    ) -> Result<(Context, bool, Option<Reservation>), String> {
-        let (ctx, moved) = request_context(req, direction).map_err(|e| e.to_string())?;
-        let copy = self
-            .hold_copy(if moved { 0 } else { ctx.body_size })
+    ) -> Result<(Context, bool, Option<Reservation>), text::DecodeError> {
+        let decoded = self
+            .engine
+            .decode
+            .decode_waiting(&req.headers, &req.body, text::Strictness::Strict)
             .await?;
-        Ok((ctx, moved, copy))
+        let (content, moved, copy) = match decoded.body {
+            Cow::Owned(content) => (content, false, decoded.reservation),
+            Cow::Borrowed(_) => (std::mem::take(&mut req.body), true, None),
+        };
+        Ok((context(req, &req.headers, content, direction), moved, copy))
+    }
+
+    /// A request whose body could not be decoded. Over the cap is a 413
+    /// and no room in the budget a 503, each with a `blocked` record, as
+    /// when the transport refuses the body itself; anything else is an
+    /// internal error (D1).
+    fn undecodable_request(
+        &self,
+        req: &Request,
+        direction: AuditDirection,
+        error: &text::DecodeError,
+    ) -> Response {
+        let (status, reason) = match error {
+            text::DecodeError::TooLarge { limit } => (
+                413,
+                format!(
+                    "request body exceeds the egress limit of {limit} bytes once its \
+                     Content-Encoding is removed"
+                ),
+            ),
+            text::DecodeError::OverBudget { .. } | text::DecodeError::OutOfMemory => {
+                (503, self.budget_exhausted().to_string())
+            }
+            other => return self.internal_error(req, direction, &other.to_string()),
+        };
+        let live = self.engine.live();
+        record(req, direction, Decision::Blocked, &reason, &[])
+            .emit(&*self.engine.audit, live.log_allowed);
+        json_response(status, block_body(true, &reason, &req.host))
+    }
+
+    /// The body budget has no room for a decoded copy.
+    fn budget_exhausted(&self) -> UpstreamError {
+        UpstreamError::BodyBudgetExhausted {
+            limit: self.engine.decode.budget_limit().unwrap_or_default(),
+        }
+    }
+
+    /// What the cage gets when a forwarded request has no usable
+    /// response: the JSON error and an `upstream_error` record.
+    fn upstream_failure(
+        &self,
+        req: &Request,
+        direction: AuditDirection,
+        err: &UpstreamError,
+    ) -> Response {
+        let reason = err.to_string();
+        self.engine.audit.emit(audit::upstream_error(
+            DateTime::now_utc(),
+            req,
+            direction,
+            &reason,
+        ));
+        let (reason, _) = self.engine.injector.redact_text(&reason);
+        json_response(err.status(), block_body(false, &reason, &req.host))
+    }
+
+    /// A response whose body could not be decoded. Over the cap is the
+    /// 502 of a response body over it, no room in the budget the 503,
+    /// each with an `upstream_error` record; anything else is an internal
+    /// error (D1).
+    fn undecodable_response(
+        &self,
+        req: &Request,
+        direction: AuditDirection,
+        error: &text::DecodeError,
+    ) -> Response {
+        let err = match error {
+            text::DecodeError::TooLarge { limit } => {
+                UpstreamError::ResponseBodyTooLarge { limit: *limit }
+            }
+            text::DecodeError::OverBudget { .. } | text::DecodeError::OutOfMemory => {
+                self.budget_exhausted()
+            }
+            other => return self.internal_error(req, direction, &other.to_string()),
+        };
+        self.upstream_failure(req, direction, &err)
     }
 
     /// D1: a flow that hit an internal error gets a 502 and a record.
@@ -358,7 +451,16 @@ impl Pipeline {
         }
         let method = req.method.clone();
         let path = req.path.clone();
-        let body = lenient_body(&req.headers, &req.body).into_owned();
+        // The lenient decode, to no more than the API reads: its size
+        // check must not be passed by a body that only inflates past it.
+        // Such a body is handed over as one byte too many (the API
+        // refuses on length alone, before it parses anything).
+        let limit = text::OutputLimit::new(crate::policy::MAX_BODY);
+        let body = match text::decoded_body(&req.headers, &req.body, limit) {
+            Ok(body) => body.into_owned(),
+            Err(text::DecodeError::TooLarge { limit }) => vec![0; limit + 1],
+            Err(_) => req.body.clone(),
+        };
         let headers = headers_text(&req.headers);
         let answer = blocking(move || {
             api.handle(&ControlRequest {
@@ -438,12 +540,12 @@ impl Pipeline {
                 method: req.method.clone(),
                 path: req.path.clone(),
             };
-            let content = lenient_body(&req.headers, &req.body);
+            let content = self.lenient_body(&req.headers, &req.body);
             let resp_content = resp.body.clone();
             capture.record_blocked_request(
                 &flow,
                 &capture_inspectors(results, &*self.engine.injector),
-                (req, &content),
+                (req, &content.body),
                 Some((&resp, &resp_content)),
             );
         }
@@ -490,7 +592,7 @@ impl Pipeline {
         &self,
         conn: &ConnInfo,
         req: &mut Request,
-    ) -> Result<RequestAction<Flow>, String> {
+    ) -> Result<RequestAction<Flow>, Failure> {
         let engine = &self.engine;
         // Step 1: a request sent right after an edit sees it.
         if engine.config_changed() {
@@ -518,10 +620,7 @@ impl Pipeline {
         }
         // Step 8: injection policy (no mutation), then step 9: the
         // context, before injection.
-        let inject_result = engine
-            .injector
-            .check_injection_policy(req)
-            .map_err(|e| e.to_string())?;
+        let inject_result = engine.injector.check_injection_policy(req)?;
         let (mut ctx, moved, _copy) = self.held_context(req, direction).await?;
         let mut results = Vec::new();
         if let Some(verdict) = inject_result {
@@ -555,7 +654,7 @@ impl Pipeline {
         }
         let snapshot = engine
             .capture
-            .snapshot_request(req, &lenient_body(&req.headers, &req.body));
+            .snapshot_request(req, &self.lenient_body(&req.headers, &req.body).body);
         let injector = Arc::clone(&engine.injector);
         let mut owned = std::mem::take(req);
         let (owned, injected) = blocking(move || {
@@ -564,7 +663,7 @@ impl Pipeline {
         })
         .await?;
         *req = owned;
-        let injected = injected.map_err(|e| e.to_string())?;
+        let injected = injected?;
         let flagged: Vec<&Verdict> = results
             .iter()
             .filter(|r| r.action == Action::Flag)
@@ -606,7 +705,7 @@ impl Pipeline {
         flow: &Flow,
         req: &mut Request,
         resp: &mut Response,
-    ) -> Result<(), String> {
+    ) -> Result<(), Failure> {
         let engine = &self.engine;
         // The upstream already has the injected request; put the
         // placeholders back for everything that records it.
@@ -614,20 +713,25 @@ impl Pipeline {
             .injector
             .redact_request(req)
             .map_err(|e| e.to_string())?;
-        engine
-            .capture
-            .refresh_request(&flow.id, req, &lenient_body(&req.headers, &req.body));
+        engine.capture.refresh_request(
+            &flow.id,
+            req,
+            &self.lenient_body(&req.headers, &req.body).body,
+        );
         // The body decoded once, for the inspectors, redaction and capture
-        // alike (`None`: it has no Content-Encoding and is read in place).
-        // A body that cannot be decoded fails the flow closed here.
-        let decoded = match text::decoded_body(&resp.headers, &resp.body) {
-            Ok(Cow::Owned(decoded)) => Some(decoded),
-            Ok(Cow::Borrowed(_)) => None,
-            Err(e) => return Err(e.to_string()),
-        };
-        let _copy = match &decoded {
-            Some(copy) => self.hold_copy(copy.len()).await?,
-            None => None,
+        // alike (`None`: it has no Content-Encoding and is read in place),
+        // within the per-body cap, the copy reserved on the body budget as
+        // it grows and held there until this returns. A body that cannot
+        // be decoded fails the flow closed here.
+        let (decoded, _copy) = {
+            let held = engine
+                .decode
+                .decode_waiting(&resp.headers, &resp.body, text::Strictness::Lenient)
+                .await?;
+            match held.body {
+                Cow::Owned(decoded) => (Some(decoded), held.reservation),
+                Cow::Borrowed(_) => (None, None),
+            }
         };
         // No built-in inspects responses: unless a plugin (or a refusing
         // chain) does, the context — a copy of the body, its text and its
@@ -731,9 +835,11 @@ impl Pipeline {
         // What the response hook does before the body: the request put
         // back to placeholders for every record, the headers redacted.
         engine.injector.redact_request(req).ok()?;
-        engine
-            .capture
-            .refresh_request(&flow.id, req, &lenient_body(&req.headers, &req.body));
+        engine.capture.refresh_request(
+            &flow.id,
+            req,
+            &self.lenient_body(&req.headers, &req.body).body,
+        );
         let redactor = engine.injector.stream_redactor();
         let decode = redactor.as_ref().and(codec);
         if let Some(redactor) = &redactor {
@@ -921,10 +1027,12 @@ impl FlowHandler for Pipeline {
     type Flow = Flow;
 
     async fn request(&self, conn: &ConnInfo, req: &mut Request) -> RequestAction<Flow> {
-        match self.request_inner(conn, req).await {
-            Ok(action) => action,
-            Err(e) => RequestAction::Respond(self.internal_error(req, audit_direction(conn), &e)),
-        }
+        let direction = audit_direction(conn);
+        RequestAction::Respond(match self.request_inner(conn, req).await {
+            Ok(action) => return action,
+            Err(Failure::Internal(e)) => self.internal_error(req, direction, &e),
+            Err(Failure::Decode(e)) => self.undecodable_request(req, direction, &e),
+        })
     }
 
     async fn response(
@@ -936,7 +1044,10 @@ impl FlowHandler for Pipeline {
     ) {
         if let Err(e) = self.response_inner(flow, req, resp).await {
             self.engine.capture.release(&flow.id);
-            *resp = self.internal_error(req, flow.direction, &e);
+            *resp = match e {
+                Failure::Internal(e) => self.internal_error(req, flow.direction, &e),
+                Failure::Decode(e) => self.undecodable_response(req, flow.direction, &e),
+            };
         }
     }
 
@@ -976,7 +1087,11 @@ impl FlowHandler for Pipeline {
     }
 
     fn body_budget(&self, budget: &Arc<BodyBudget>) {
-        let _ = self.budget.set(Arc::clone(budget));
+        self.engine.decode.bind_budget(budget);
+    }
+
+    fn transport_settings(&self, settings: &Arc<ArcSwap<TransportSettings>>) {
+        self.engine.decode.bind_settings(settings);
     }
 
     fn flow_end(&self, _conn: &ConnInfo, flow: Flow, _end: FlowEnd) {
@@ -991,15 +1106,7 @@ impl FlowHandler for Pipeline {
         err: &UpstreamError,
     ) -> Response {
         self.engine.capture.release(&flow.id);
-        let reason = err.to_string();
-        self.engine.audit.emit(audit::upstream_error(
-            DateTime::now_utc(),
-            req,
-            flow.direction,
-            &reason,
-        ));
-        let (reason, _) = self.engine.injector.redact_text(&reason);
-        json_response(err.status(), block_body(false, &reason, &req.host))
+        self.upstream_failure(req, flow.direction, err)
     }
 
     fn transport_refusal(

@@ -293,6 +293,27 @@ fn gzip_secret() -> Vec<u8> {
     e.finish().unwrap()
 }
 
+/// A gzip body of `len` zero bytes: about a thousandth of that.
+fn gzip_zeros(len: usize) -> Vec<u8> {
+    let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    std::io::Write::write_all(&mut e, &vec![0u8; len]).unwrap();
+    e.finish().unwrap()
+}
+
+/// A zstd frame of `blocks` run-length blocks of 128 KiB of zeros each:
+/// four bytes a block.
+fn zstd_zeros(blocks: usize) -> Vec<u8> {
+    // Magic, a descriptor with no optional field, a 128 KiB window.
+    let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x38];
+    for i in 0..blocks {
+        let last = u32::from(i + 1 == blocks);
+        let header = last | 1 << 1 | (128 * 1024) << 3;
+        frame.extend_from_slice(&header.to_le_bytes()[..3]);
+        frame.push(0);
+    }
+    frame
+}
+
 trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
@@ -429,6 +450,15 @@ async fn serve_h1_echo(mut io: Box<dyn Io>) {
             let body = gzip_secret();
             let mut r = format!(
                 "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            r.extend(body);
+            r
+        } else if let Some(blocks) = path.strip_prefix("/zstd-zeros/") {
+            let body = zstd_zeros(blocks.parse().unwrap());
+            let mut r = format!(
+                "HTTP/1.1 200 OK\r\nContent-Encoding: zstd\r\nContent-Length: {}\r\n\r\n",
                 body.len()
             )
             .into_bytes();
@@ -2056,6 +2086,189 @@ async fn a_compressed_secret_echo_is_redacted_and_sent_identity() {
     assert_eq!(status, 200);
     assert_eq!(body.matches(PLACEHOLDER).count(), 200, "{body}");
     assert!(!body.contains(SECRET));
+}
+
+/// `POST` a gzip body to the mock through the forward proxy, on a
+/// connection of its own.
+async fn forward_gzip_post(eg: &Egress, port: u16, body: &[u8]) -> (String, String) {
+    let mut s = TcpStream::connect(eg.regular).await.unwrap();
+    let mut request = format!(
+        "POST http://localhost:{port}/up HTTP/1.1\r\nHost: localhost:{port}\r\n\
+         Content-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    request.extend_from_slice(body);
+    let (head, body) = roundtrip(&mut s, &request).await;
+    (head, String::from_utf8_lossy(&body).into_owned())
+}
+
+/// A small compressed request body that inflates past the per-body cap
+/// is refused with a 413 as the body itself would be: it is never
+/// decoded whole, never forwarded, and the egress keeps serving.
+#[tokio::test]
+async fn a_request_that_decodes_past_the_body_cap_is_a_413() {
+    const MIB: usize = 1024 * 1024;
+    let root = test_root();
+    let up = mock(Kind::Plain, &root).await;
+    let p = up.addr.port();
+    // With an injection rule too: the injector reads the body first.
+    for secrets in [false, true] {
+        let (handler, audit, _) = pipeline(secrets, false);
+        let eg = egress(handler, &root, vec![p], MIB, None).await;
+        let before = up.accepted.load(Ordering::SeqCst);
+        let bomb = gzip_zeros(64 * MIB);
+        assert!(bomb.len() < MIB / 8, "{}", bomb.len());
+        let (head, body) = forward_gzip_post(&eg, p, &bomb).await;
+        assert!(head.starts_with("HTTP/1.1 413"), "{head}{body}");
+        assert_eq!(
+            body,
+            format!(
+                "{{\"blocked\": true, \"reason\": \"request body exceeds the egress limit of \
+                 {MIB} bytes once its Content-Encoding is removed\", \"host\": \"localhost\", \
+                 \"by\": \"agentcage\"}}"
+            )
+        );
+        assert_eq!(
+            up.accepted.load(Ordering::SeqCst),
+            before,
+            "never forwarded"
+        );
+        let log = audit.text();
+        assert_eq!(log.matches("\"decision\": \"blocked\"").count(), 1, "{log}");
+        assert!(
+            log.contains("once its Content-Encoding is removed"),
+            "{log}"
+        );
+        assert!(!log.contains("internal_error"), "{log}");
+
+        // The egress is still there: a body that decodes to the cap
+        // exactly goes through, decoded for the inspectors and forwarded
+        // as it came.
+        let fits = gzip_zeros(MIB);
+        let (head, body) = forward_gzip_post(&eg, p, &fits).await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}{body}");
+        assert!(body.contains("Content-Encoding: gzip"), "{body}");
+        assert_eq!(up.accepted.load(Ordering::SeqCst), before + 1);
+    }
+}
+
+/// A decoded copy is reserved on the body budget while it is decoded:
+/// one the budget has no room for is a 503, not an allocation.
+#[tokio::test]
+async fn a_request_that_decodes_past_the_body_budget_is_a_503() {
+    const MIB: usize = 1024 * 1024;
+    let root = test_root();
+    let up = mock(Kind::Plain, &root).await;
+    let p = up.addr.port();
+    let (handler, audit, _) = pipeline(false, false);
+    let eg = egress_with_budget(handler, &root, vec![p], 64 * MIB, None, Some(2 * MIB)).await;
+    let (head, body) = forward_gzip_post(&eg, p, &gzip_zeros(8 * MIB)).await;
+    assert!(head.starts_with("HTTP/1.1 503"), "{head}{body}");
+    assert!(body.starts_with("{\"blocked\": true, "), "{body}");
+    assert!(
+        body.contains(&format!("buffering its {}-byte budget of bodies", 2 * MIB)),
+        "{body}"
+    );
+    assert_eq!(up.accepted.load(Ordering::SeqCst), 0, "never forwarded");
+    let log = audit.text();
+    assert_eq!(log.matches("\"decision\": \"blocked\"").count(), 1, "{log}");
+    // What it held is released: a body that fits goes through.
+    let (head, body) = forward_gzip_post(&eg, p, &gzip_zeros(MIB)).await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}{body}");
+}
+
+/// A buffered response (zstd is never streamed) that inflates past the
+/// per-body cap is the 502 of a response body over it.
+#[tokio::test]
+async fn a_response_that_decodes_past_the_body_cap_is_a_502() {
+    const MIB: usize = 1024 * 1024;
+    let root = test_root();
+    let up = mock(Kind::Plain, &root).await;
+    let p = up.addr.port();
+    let (handler, audit, capture) = pipeline(true, true);
+    let eg = egress(handler, &root, vec![p], MIB, None).await;
+    // 64 MiB of zeros in 2 KiB.
+    let got = forward_get(&eg, p, "/zstd-zeros/512", 1 << 16).await;
+    assert!(got.head.starts_with("HTTP/1.1 502"), "{}", got.head);
+    assert_eq!(
+        String::from_utf8_lossy(&got.kept),
+        format!(
+            "{{\"blocked\": false, \"reason\": \"response body exceeds the {MIB}-byte limit\", \
+             \"host\": \"localhost\", \"by\": \"agentcage\"}}"
+        )
+    );
+    let log = audit.text();
+    assert_eq!(log.matches("\"upstream_error\"").count(), 1, "{log}");
+    assert!(!log.contains("internal_error"), "{log}");
+    // The flow's capture entry was released, not left staged.
+    assert!(!std::fs::read_to_string(&capture).is_ok_and(|c| c.contains("zstd-zeros")));
+
+    // The egress is still there, and a zstd body that decodes to the
+    // cap exactly is read (nothing to redact) and sent on as it came.
+    let got = forward_get(&eg, p, "/zstd-zeros/8", 1 << 16).await;
+    assert!(got.head.starts_with("HTTP/1.1 200"), "{}", got.head);
+    assert!(got.complete);
+    assert_eq!(got.kept, zstd_zeros(8));
+}
+
+/// The Policy API reads at most 8 KiB of body, decoded: a body that
+/// only inflates past that is refused by its size check like any other.
+#[tokio::test]
+async fn a_control_host_body_that_decodes_past_the_api_limit_is_a_413() {
+    let root = test_root();
+    let (handler, audit, _) = pipeline_with(
+        false,
+        false,
+        "agents:\n  decider:\n    enable: true\n",
+        Arc::new(agentcage_egress::inspect::chain::NoPlugins),
+    );
+    let eg = egress(handler, &root, vec![80], 1 << 20, None).await;
+    let post = |body: &[u8]| {
+        let mut request = format!(
+            "POST http://agentcage.local/v1/allowlist/requests HTTP/1.1\r\n\
+             Host: agentcage.local\r\nContent-Type: application/json\r\n\
+             Content-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        request.extend_from_slice(body);
+        request
+    };
+    // 64 MiB in a body well under the API's 8 KiB.
+    let bomb = {
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        for _ in 0..64 {
+            std::io::Write::write_all(&mut e, &vec![b' '; 1 << 20]).unwrap();
+        }
+        e.finish().unwrap()
+    };
+    let mut s = TcpStream::connect(eg.regular).await.unwrap();
+    let (head, body) = roundtrip(&mut s, &post(&bomb)).await;
+    let body = String::from_utf8_lossy(&body).into_owned();
+    assert!(head.starts_with("HTTP/1.1 413"), "{head}{body}");
+    assert!(body.contains("request body too large"), "{body}");
+    assert!(audit.text().contains("body too large"), "{}", audit.text());
+
+    // One byte over, decoded, is refused the same way; within the limit
+    // the body is decoded and reaches the API's own validation.
+    let gz = |payload: &[u8]| {
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        std::io::Write::write_all(&mut e, payload).unwrap();
+        e.finish().unwrap()
+    };
+    let (head, _) = roundtrip(&mut s, &post(&gz(&vec![b' '; 8 * 1024 + 1]))).await;
+    assert!(head.starts_with("HTTP/1.1 413"), "{head}");
+    let (head, body) = roundtrip(&mut s, &post(&gz(b"{\"domain\": 7}"))).await;
+    assert!(head.starts_with("HTTP/1.1 400"), "{head}");
+    assert!(!String::from_utf8_lossy(&body).contains("too large"));
+    // And the egress still answers.
+    let (head, _) = roundtrip(
+        &mut s,
+        b"GET http://agentcage.local/v1/health HTTP/1.1\r\nHost: agentcage.local\r\n\r\n",
+    )
+    .await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
 }
 
 #[tokio::test]

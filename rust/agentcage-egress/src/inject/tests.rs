@@ -702,7 +702,11 @@ fn a_predecoded_response_redacts_exactly_as_one_decoded_lazily() {
         let mut lazy = response_of(case.get("response").unwrap());
         let mut eager = lazy.clone();
         let want = inj.redact_response(&mut lazy);
-        let decoded = match crate::text::decoded_body(&eager.headers, &eager.body) {
+        let decoded = match crate::text::decoded_body(
+            &eager.headers,
+            &eager.body,
+            crate::text::OutputLimit::new(usize::MAX),
+        ) {
             Ok(std::borrow::Cow::Owned(v)) => Some(v),
             Ok(std::borrow::Cow::Borrowed(_)) => None,
             // The pipeline fails such a response closed before redaction
@@ -833,7 +837,11 @@ fn streamed_redaction_matches_the_corpus_for_every_chunking() {
         let rules: Vec<Rule> = arr(case, "rules").iter().map(rule_of).collect();
         let inj = Injector::with_rules(rules, &[]);
         let resp = response_of(case.get("response").unwrap());
-        let Ok(decoded) = crate::text::decoded_body(&resp.headers, &resp.body) else {
+        let Ok(decoded) = crate::text::decoded_body(
+            &resp.headers,
+            &resp.body,
+            crate::text::OutputLimit::new(usize::MAX),
+        ) else {
             continue;
         };
         let mut headers = resp.headers.clone();

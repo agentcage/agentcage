@@ -509,9 +509,13 @@ mod tests {
             (StreamCodec::Deflate, "deflate", Vec::new()),
         ];
         for (codec, name, enc) in cases {
-            let want = super::super::decode_content(&enc, name)
-                .unwrap()
-                .into_owned();
+            let want = super::super::decode_content(
+                &enc,
+                name,
+                super::super::OutputLimit::new(usize::MAX),
+            )
+            .unwrap()
+            .into_owned();
             for step in [1, 7, 4096, enc.len().max(1)] {
                 for limit in [1, 1000, 64 * 1024] {
                     if step == 1 && enc.len() > 100_000 && limit == 1 {
@@ -530,9 +534,10 @@ mod tests {
         let gz = gzip(&data);
         // gzip cut short: decodes as far as it goes, no error.
         let cut = &gz[..gz.len() / 2];
-        let want = super::super::decode_content(cut, "gzip")
-            .unwrap()
-            .into_owned();
+        let want =
+            super::super::decode_content(cut, "gzip", super::super::OutputLimit::new(usize::MAX))
+                .unwrap()
+                .into_owned();
         assert_eq!(streamed(StreamCodec::Gzip, cut, 5, 100).unwrap(), want);
         // Cut inside the header: nothing, no error.
         assert_eq!(streamed(StreamCodec::Gzip, &gz[..5], 1, 100).unwrap(), b"");
@@ -540,7 +545,10 @@ mod tests {
         let mut bad = gz.clone();
         let n = bad.len();
         bad[n - 6] ^= 0xff;
-        assert!(super::super::decode_content(&bad, "gzip").is_err());
+        assert!(
+            super::super::decode_content(&bad, "gzip", super::super::OutputLimit::new(usize::MAX))
+                .is_err()
+        );
         assert!(streamed(StreamCodec::Gzip, &bad, 9, 100).is_err());
         // deflate must be complete.
         let z = zlib(&data);
@@ -563,7 +571,9 @@ mod tests {
         // + ISLASTEMPTY).
         let empty = [0x3b];
         assert_eq!(
-            super::super::decode_content(&empty, "br").unwrap().as_ref(),
+            super::super::decode_content(&empty, "br", super::super::OutputLimit::new(usize::MAX))
+                .unwrap()
+                .as_ref(),
             b""
         );
         assert_eq!(streamed(StreamCodec::Brotli, &empty, 1, 10).unwrap(), b"");
@@ -589,7 +599,11 @@ mod tests {
                 continue;
             };
             let body = super::super::tests::bytes_of(case.get("body").unwrap());
-            let want = super::super::decoded_body(&headers, &body);
+            let want = super::super::decoded_body(
+                &headers,
+                &body,
+                super::super::OutputLimit::new(usize::MAX),
+            );
             for step in [1, 3, body.len().max(1)] {
                 let got = streamed(codec, &body, step, 7);
                 match &want {

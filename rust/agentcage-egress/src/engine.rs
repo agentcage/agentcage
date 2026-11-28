@@ -50,6 +50,7 @@ use crate::policy::{PolicyApi, PolicyPaths, Revocation, SystemEnv, decider_enabl
 use crate::proxy::PassthroughMatcher;
 use crate::relays::RelaySettings;
 use crate::relays::manager::RelayManager;
+use crate::text::bounds::DecodeBounds;
 use crate::watcher::{
     AgentSpec, CallerFactory, GrantStore, RuntimeRefs, WatcherDeps, WatcherManager, WatcherPaths,
 };
@@ -188,6 +189,10 @@ pub struct Engine {
     pub audit: Arc<AuditWriter>,
     /// Secret injection and redaction.
     pub injector: Arc<Injector>,
+    /// What bounds every decoded copy of a body (the per-body cap and
+    /// the body budget, once the proxy is bound); shared with the
+    /// injector.
+    pub decode: DecodeBounds,
     /// Capture.
     pub capture: Arc<Capture>,
     /// The long-lived domain inspector (it carries the runtime grants).
@@ -291,7 +296,8 @@ impl Engine {
     #[must_use]
     pub fn boot(options: EngineOptions) -> Arc<Self> {
         let domain = Arc::new(DomainInspector::new());
-        let injector = Arc::new(Injector::new());
+        let decode = DecodeBounds::default();
+        let injector = Arc::new(Injector::bounded(decode.clone()));
         options
             .audit
             .set_redactor(Arc::clone(&injector) as Arc<dyn audit::Redactor>);
@@ -312,6 +318,7 @@ impl Engine {
             reload: Mutex::new(ReloadState::default()),
             audit: options.audit,
             injector,
+            decode,
             capture: options.capture,
             domain: Arc::clone(&domain),
             policy: RwLock::new(None),

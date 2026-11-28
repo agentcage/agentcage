@@ -165,7 +165,7 @@ Every response the egress generates itself is JSON: `{"blocked": <bool>, "reason
 - **Solution**: Retry. If it persists, the cage is moving many large bodies concurrently; streamed responses hold only a little at a time, so check whether a custom inspector that declares the response phase (which forces responses to be buffered) is loaded.
 
 #### Symptom: `413` "request body exceeds the egress limit of … bytes"
-- **Cause**: A request body over the egress's per-body limit (`egress.max_body_bytes`, 256 MiB by default). Request bodies are buffered whole so they can be inspected. A body over `max_request_body` (10 MiB by default) is blocked earlier by the `body-size` inspector with a `403`.
+- **Cause**: A request body over the egress's per-body limit (`egress.max_body_bytes`, 256 MiB by default). Request bodies are buffered whole so they can be inspected. A compressed body is also refused when it is over the limit "once its Content-Encoding is removed", however small it is on the wire. A body over `max_request_body` (10 MiB by default) is blocked earlier by the `body-size` inspector with a `403`.
 - **Solution**: Raise `max_request_body` in `cage.yaml` if the upload is legitimate; an upload over 256 MiB also needs `egress.max_body_bytes` (and a `egress.body_budget_bytes` at least as large).
 
 #### Symptom: `403` "port N is not an inspected port"
