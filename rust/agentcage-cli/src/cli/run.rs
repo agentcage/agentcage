@@ -142,6 +142,7 @@ pub(crate) fn command() -> Command {
             "dry-run",
             "Render and validate the config, print the plan, and exit without changing anything.",
         ))
+        .arg(crate::cli::args::project_scaffold_flag())
         .arg(
             Arg::new("extra_args")
                 .num_args(0..)
@@ -180,6 +181,7 @@ pub(crate) fn main(ctx: &Ctx, matches: &ArgMatches) -> ExitCode {
         pull: matches.get_flag("pull"),
         remove: matches.get_flag("rm"),
         dry_run: matches.get_flag("dry_run"),
+        project_scaffold: matches.get_flag("project_scaffold"),
     };
     // The session's own status is this process's status, which is
     // what makes
@@ -210,6 +212,7 @@ struct Options {
     pull: bool,
     remove: bool,
     dry_run: bool,
+    project_scaffold: bool,
 }
 
 #[expect(
@@ -228,13 +231,17 @@ fn execute(ctx: &Ctx, options: &Options) -> i32 {
         return 1;
     };
 
+    // The project's own `.agentcage/scaffolds/` is writable from inside
+    // a cage, so it only replaces a built-in or user scaffold when this
+    // invocation said so, and its part in the answer is always announced.
+    let scaffolds = scaffolds.prefer_project(options.project_scaffold);
+    for note in scaffolds.project_notes(&options.scaffold) {
+        eprintln!("{note}");
+    }
+
     // A scaffold may publish alternative names in its own scaffold.yaml;
     // agentcage core has no table of them.
-    let aliases = scaffolds.aliases();
-    let scaffold = aliases
-        .get(&options.scaffold)
-        .cloned()
-        .unwrap_or_else(|| options.scaffold.clone());
+    let scaffold = scaffolds.canonical(&options.scaffold);
 
     let available = scaffolds.list();
     if !available.contains(&scaffold) {
@@ -1332,6 +1339,7 @@ mod tests {
             pull: false,
             remove,
             dry_run,
+            project_scaffold: false,
         }
     }
 

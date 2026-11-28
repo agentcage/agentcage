@@ -70,7 +70,8 @@
     "tmpfs": [
       "/tmp:rw,noexec,nosuid,size=256M",
       "/workspace/.git/hooks/:rw,noexec,nosuid,nodev,size=64M,notmpcopyup",
-      "/workspace/.claude/:rw,noexec,nosuid,nodev,size=64M,tmpcopyup"
+      "/workspace/.claude/:rw,noexec,nosuid,nodev,size=64M,tmpcopyup",
+      "/workspace/.agentcage/:rw,noexec,nosuid,nodev,size=64M,tmpcopyup"
     ],
     "user": "",
     "userns": "keep-id",

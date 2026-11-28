@@ -61,6 +61,16 @@ container:
     # none of them could ever run in the cage anyway — the copy would only
     # add confusion plus a Permission denied whenever the agent edits one.
     - "/workspace/.git/hooks/:rw,noexec,nosuid,nodev,size=64M,notmpcopyup"
+    # Mask the project-local .agentcage/ so a caged agent can't plant a
+    # project scaffold (.agentcage/scaffolds/<name>/) for the operator's
+    # next host-side `agentcage run` or `agentcage init` to pick up. A
+    # scaffold is host-trusted config (secret sources, host mounts), so a
+    # planted one is a cage→host pivot.
+    # `tmpcopyup` seeds the mask with a COPY of the project's .agentcage/,
+    # so scaffolds checked into the repository stay readable in the cage.
+    # Every write lands in the cage's throwaway copy and dies with the
+    # cage; none reaches the host.
+    - "/workspace/.agentcage/:rw,noexec,nosuid,nodev,size=64M,tmpcopyup"
 
   # Resource limits — test cages are small
   memory: "1g"

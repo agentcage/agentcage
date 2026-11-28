@@ -773,14 +773,26 @@ impl AppleBackend<'_> {
             &|path| std::fs::metadata(path).is_ok_and(|m| m.is_dir()),
         );
         for mask in &unmaskable {
-            output::echo_err(&format!(
-                "warning: skipping tmpfs mask '{}' — '{}' is a file (this \
-                 project is a git worktree or submodule), so the mount point \
-                 cannot be created. The hooks directory it protects (#170) is \
-                 not reachable through this bind either; it lives in the main \
-                 repository.",
-                mask.target, mask.blocker
-            ));
+            if mask.target.starts_with("/workspace/.git/") {
+                output::echo_err(&format!(
+                    "warning: skipping tmpfs mask '{}' — '{}' is a file (this \
+                     project is a git worktree or submodule), so the mount point \
+                     cannot be created. The hooks directory it protects (#170) is \
+                     not reachable through this bind either; it lives in the main \
+                     repository.",
+                    mask.target, mask.blocker
+                ));
+            } else {
+                // Any other mask (`.claude`, `.agentcage`) has no such
+                // excuse: the path it would have covered is simply not
+                // masked in this cage, and the operator must be told.
+                output::echo_err(&format!(
+                    "warning: skipping tmpfs mask '{}' — '{}' is not a \
+                     directory, so the mount point cannot be created. That \
+                     path is NOT masked in this cage.",
+                    mask.target, mask.blocker
+                ));
+            }
         }
 
         let placeholders = self.placeholders(name, &meta);

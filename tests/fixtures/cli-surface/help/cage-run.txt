@@ -45,6 +45,9 @@ Options:
                                   secrets after the session (default).
   --dry-run                       Render and validate the config, print the
                                   plan, and exit without changing anything.
+  --project-scaffold              Let a scaffold from the project's
+                                  .agentcage/scaffolds/ replace a built-in or
+                                  user scaffold with the same name or alias.
   --no-color                      Disable colored output.
   --quiet                         Suppress progress output (spinners and banners).
   -h, --help                      Show this message and exit.

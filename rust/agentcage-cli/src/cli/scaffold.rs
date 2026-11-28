@@ -10,7 +10,7 @@ use clap::{ArgMatches, Command};
 
 use crate::cli::context::{Ctx, EXIT_FAILURE};
 
-use crate::cli::args::{TEXT, flag, group, leaf, positional, value_opt};
+use crate::cli::args::{TEXT, flag, group, leaf, positional, project_scaffold_flag, value_opt};
 
 /// `scaffold create`'s docstring, verbatim (minus click's `\\x08`).
 const CREATE_LONG: &str = "\
@@ -34,19 +34,22 @@ pub(crate) fn command() -> Command {
         .subcommand(
             leaf("edit")
                 .about("Open a user scaffold in $EDITOR.")
-                .arg(positional("name", "NAME")),
+                .arg(positional("name", "NAME"))
+                .arg(project_scaffold_flag()),
         )
         .subcommand(
             leaf("export")
                 .about("Export a scaffold to a directory.")
                 .arg(positional("name", "NAME"))
-                .arg(positional("dest", "DEST")),
+                .arg(positional("dest", "DEST"))
+                .arg(project_scaffold_flag()),
         )
         .subcommand(leaf("list").about("List all available scaffolds."))
         .subcommand(
             leaf("show")
                 .about("Show details of a scaffold.")
-                .arg(positional("name", "NAME")),
+                .arg(positional("name", "NAME"))
+                .arg(project_scaffold_flag()),
         )
 }
 
@@ -63,13 +66,14 @@ fn create() -> Command {
             "Fork an existing scaffold as starting point.",
         ))
         .arg(flag("force", "force", "Overwrite existing scaffold."))
+        .arg(project_scaffold_flag())
 }
 
 // ── the bodies ───────────────────────────────────────────────
 
 /// `scaffold_cli.scaffold_create`.
 pub(crate) fn create_main(ctx: &Ctx, matches: &ArgMatches) -> ExitCode {
-    let Ok(scaffolds) = resolve_search_path(ctx) else {
+    let Ok(scaffolds) = resolve_for(ctx, matches) else {
         return ExitCode::from(EXIT_FAILURE);
     };
     let name = named(matches, "name");
@@ -93,6 +97,9 @@ pub(crate) fn create_main(ctx: &Ctx, matches: &ArgMatches) -> ExitCode {
     }
 
     if let Some(from) = matches.get_one::<String>("from_scaffold") {
+        // Forking copies the source into the user directory, where it is
+        // trusted from then on, so which source was copied has to be said.
+        announce(&scaffolds, from);
         let Some(source) = scaffolds.resolve(from) else {
             let available = scaffolds.list();
             eprintln!(
@@ -149,7 +156,7 @@ pub(crate) fn list_main(ctx: &Ctx) -> ExitCode {
             let meta = scaffolds.meta(name).unwrap_or_default();
             [
                 name.clone(),
-                scaffolds.source(name).label().to_owned(),
+                source_cell(&scaffolds, name),
                 meta.lifecycle,
                 meta.description,
             ]
@@ -178,10 +185,11 @@ pub(crate) fn list_main(ctx: &Ctx) -> ExitCode {
 
 /// `scaffold_cli.scaffold_show`.
 pub(crate) fn show_main(ctx: &Ctx, matches: &ArgMatches) -> ExitCode {
-    let Ok(scaffolds) = resolve_search_path(ctx) else {
+    let Ok(scaffolds) = resolve_for(ctx, matches) else {
         return ExitCode::from(EXIT_FAILURE);
     };
     let name = named(matches, "name");
+    announce(&scaffolds, &name);
     let Some(dir) = scaffolds.resolve(&name) else {
         return not_found(&name);
     };
@@ -212,10 +220,11 @@ pub(crate) fn show_main(ctx: &Ctx, matches: &ArgMatches) -> ExitCode {
 
 /// `scaffold_cli.scaffold_edit`.
 pub(crate) fn edit_main(ctx: &Ctx, matches: &ArgMatches) -> ExitCode {
-    let Ok(scaffolds) = resolve_search_path(ctx) else {
+    let Ok(scaffolds) = resolve_for(ctx, matches) else {
         return ExitCode::from(EXIT_FAILURE);
     };
     let name = named(matches, "name");
+    announce(&scaffolds, &name);
     let Some(dir) = scaffolds.resolve(&name) else {
         return not_found(&name);
     };
@@ -315,10 +324,11 @@ pub(crate) fn delete_main(ctx: &Ctx, matches: &ArgMatches) -> ExitCode {
 
 /// `scaffold_cli.scaffold_export`.
 pub(crate) fn export_main(ctx: &Ctx, matches: &ArgMatches) -> ExitCode {
-    let Ok(scaffolds) = resolve_search_path(ctx) else {
+    let Ok(scaffolds) = resolve_for(ctx, matches) else {
         return ExitCode::from(EXIT_FAILURE);
     };
     let name = named(matches, "name");
+    announce(&scaffolds, &name);
     let Some(source) = scaffolds.resolve(&name) else {
         return not_found(&name);
     };
@@ -347,6 +357,31 @@ fn resolve_search_path(ctx: &Ctx) -> Result<agentcage_cli::scaffold::Scaffolds, 
     agentcage_cli::scaffold::Scaffolds::system(ctx.runner.as_ref()).map_err(|error| {
         eprintln!("error: could not unpack the bundled scaffolds: {error}");
     })
+}
+
+/// The search path for a command that takes `--project-scaffold`.
+fn resolve_for(ctx: &Ctx, matches: &ArgMatches) -> Result<agentcage_cli::scaffold::Scaffolds, ()> {
+    Ok(resolve_search_path(ctx)?.prefer_project(matches.get_flag("project_scaffold")))
+}
+
+/// Say, on stderr, what part the project's scaffolds played in
+/// answering `name`.
+fn announce(scaffolds: &agentcage_cli::scaffold::Scaffolds, name: &str) {
+    for note in scaffolds.project_notes(name) {
+        eprintln!("{note}");
+    }
+}
+
+/// `scaffold list`'s SOURCE cell. A project scaffold passed over for a
+/// user or built-in one of the same name is still named, so a planted
+/// one is visible in the listing.
+fn source_cell(scaffolds: &agentcage_cli::scaffold::Scaffolds, name: &str) -> String {
+    let label = scaffolds.source(name).label();
+    if scaffolds.skipped_project(name).is_some() {
+        format!("{label} (local ignored)")
+    } else {
+        label.to_owned()
+    }
 }
 
 fn named(matches: &ArgMatches, id: &str) -> String {

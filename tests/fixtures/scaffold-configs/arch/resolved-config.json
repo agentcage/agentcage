@@ -76,7 +76,8 @@
     "timeout_stop_sec": 30,
     "tmpfs": [
       "/tmp:rw,noexec,nosuid,size=64M",
-      "/workspace/.git/hooks/:rw,noexec,nosuid,nodev,size=64M,notmpcopyup"
+      "/workspace/.git/hooks/:rw,noexec,nosuid,nodev,size=64M,notmpcopyup",
+      "/workspace/.agentcage/:rw,noexec,nosuid,nodev,size=64M,tmpcopyup"
     ],
     "user": "",
     "userns": "",

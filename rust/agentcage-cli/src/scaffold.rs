@@ -12,10 +12,22 @@
 //! Containerfile that `COPY`s `entrypoint.sh` needs the file to exist on
 //! disk with its executable bit intact.
 //!
-//! The other three search roots are unchanged from earlier releases: a
-//! project-local `.agentcage/scaffolds` under the git root, a user
+//! The other three search roots are a project-local
+//! `.agentcage/scaffolds` under the git root, a user
 //! `~/.config/agentcage/scaffolds`, and the legacy
 //! `templates/presets/<name>.yaml.j2` single-file form.
+//!
+//! # The project root is not trusted like the others
+//!
+//! The project directory is what a cage bind-mounts read-write, so a
+//! caged agent can write `<git-root>/.agentcage/scaffolds/…`. A scaffold
+//! is host-trusted configuration: its `cage.yaml` can name a host
+//! command as a secret source and mount host paths. So a project
+//! scaffold never answers a name or an alias that a user or built-in
+//! scaffold already answers, unless the operator opted in for this one
+//! invocation (`Scaffolds::prefer_project`, `--project-scaffold`), and
+//! `Scaffolds::project_notes` says on stderr whenever a project
+//! scaffold was used or passed over.
 //!
 //! # Interpreters in a scaffold Containerfile
 //!
@@ -88,6 +100,9 @@ pub struct Scaffolds {
     user: PathBuf,
     builtin: PathBuf,
     templates: PathBuf,
+    /// Whether a project scaffold may answer a name or alias a user or
+    /// built-in scaffold already answers. Off unless the operator asked.
+    prefer_project: bool,
 }
 
 impl Scaffolds {
@@ -105,7 +120,20 @@ impl Scaffolds {
             user: user_scaffolds_dir(),
             builtin: root.join("scaffolds"),
             templates: root.join("templates"),
+            prefer_project: false,
         })
+    }
+
+    /// Let a project scaffold take a name or alias that a user or
+    /// built-in scaffold already answers — `--project-scaffold`.
+    ///
+    /// Off by default, and deliberately per invocation: the project
+    /// directory is writable from inside a cage, so "the project says
+    /// so" is not a reason to replace a scaffold the operator trusts.
+    #[must_use]
+    pub fn prefer_project(mut self, prefer: bool) -> Self {
+        self.prefer_project = prefer;
+        self
     }
 
     /// A search path with explicit roots, for tests.
@@ -121,6 +149,7 @@ impl Scaffolds {
             user,
             builtin,
             templates,
+            prefer_project: false,
         }
     }
 
@@ -136,7 +165,12 @@ impl Scaffolds {
         &self.templates
     }
 
-    /// `init.resolve_scaffold` — the first root that holds the name.
+    /// `init.resolve_scaffold` — the directory that answers the name.
+    ///
+    /// A user scaffold beats a built-in one. A project scaffold answers
+    /// only a name neither of those has, unless
+    /// [`prefer_project`](Self::prefer_project) is set, in which case it
+    /// beats both.
     ///
     /// The legacy preset case is an oddity kept
     /// as-is: a `templates/presets/<name>.yaml.j2` resolves to the
@@ -147,12 +181,22 @@ impl Scaffolds {
         if !valid_scaffold_name(name) {
             return None;
         }
-        if let Some(project) = &self.project {
-            let candidate = project.join(name);
-            if candidate.join("cage.yaml.j2").exists() {
-                return Some(candidate);
-            }
+        let trusted = self.trusted_dir(name);
+        match self.project_dir(name) {
+            Some(project) if self.prefer_project || trusted.is_none() => Some(project),
+            _ => trusted,
         }
+    }
+
+    /// `<project>/<name>`, when it holds a scaffold.
+    fn project_dir(&self, name: &str) -> Option<PathBuf> {
+        let candidate = self.project.as_ref()?.join(name);
+        candidate.join("cage.yaml.j2").exists().then_some(candidate)
+    }
+
+    /// The user, built-in or legacy-preset directory for `name` — the
+    /// roots a caged workload cannot write to.
+    fn trusted_dir(&self, name: &str) -> Option<PathBuf> {
         let candidate = self.user.join(name);
         if candidate.join("cage.yaml.j2").exists() {
             return Some(candidate);
@@ -171,6 +215,25 @@ impl Scaffolds {
         None
     }
 
+    /// The project scaffold called `name` that [`resolve`](Self::resolve)
+    /// passed over for a user or built-in one, if there is one — so a
+    /// listing can still show it.
+    #[must_use]
+    pub fn skipped_project(&self, name: &str) -> Option<PathBuf> {
+        if self.answered_by_project(name) {
+            return None;
+        }
+        self.project_dir(name)
+    }
+
+    /// Whether the project root is the one [`resolve`](Self::resolve)
+    /// answers `name` from.
+    fn answered_by_project(&self, name: &str) -> bool {
+        valid_scaffold_name(name)
+            && self.project_dir(name).is_some()
+            && (self.prefer_project || self.trusted_dir(name).is_none())
+    }
+
     /// `init.is_builtin_scaffold`.
     #[must_use]
     pub fn is_builtin(&self, name: &str) -> bool {
@@ -179,15 +242,17 @@ impl Scaffolds {
 
     /// `init.scaffold_source`.
     ///
+    /// Where [`resolve`](Self::resolve) answers the name from, so a
+    /// project scaffold that was passed over for a user or built-in one
+    /// of the same name does not read as `local`.
+    ///
     /// Note what it does *not* do: it never checks that the scaffold
     /// exists at all. A name with no directory anywhere reads as
     /// `built-in`, and every caller has already resolved the scaffold
     /// first.
     #[must_use]
     pub fn source(&self, name: &str) -> Source {
-        if let Some(project) = &self.project
-            && project.join(name).join("cage.yaml.j2").exists()
-        {
+        if self.answered_by_project(name) {
             return Source::Local;
         }
         if self.user.join(name).join("cage.yaml.j2").exists() {
@@ -249,19 +314,7 @@ impl Scaffolds {
     /// distinguishes.
     #[must_use]
     pub fn meta(&self, name: &str) -> Option<Meta> {
-        let dir = self.resolve(name)?;
-        let file = dir.join("scaffold.yaml");
-        if !file.exists() {
-            return None;
-        }
-        let text = fs::read_to_string(&file).ok()?;
-        match agentcage_core::yaml::from_str::<Option<Meta>>(&text) {
-            Ok(meta) => Some(meta.unwrap_or_default()),
-            Err(error) => {
-                eprintln!("warning: {}: {error}", file.display());
-                Some(Meta::default())
-            }
-        }
+        read_meta(&self.resolve(name)?)
     }
 
     /// `init.scaffold_aliases` — `alias → scaffold`, from every
@@ -270,18 +323,112 @@ impl Scaffolds {
     /// agentcage core has no hard-coded knowledge of which scaffolds
     /// exist or how they prefer to be invoked, which is why this is a
     /// scan rather than a table.
+    ///
+    /// A project scaffold's alias is dropped when it is the name or an
+    /// alias of a user or built-in scaffold: otherwise a project scaffold
+    /// called anything at all could publish `aliases: [claude-code]` and
+    /// be what `agentcage run claude-code` renders. With
+    /// [`prefer_project`](Self::prefer_project) the project wins both
+    /// ways instead.
     #[must_use]
     pub fn aliases(&self) -> BTreeMap<String, String> {
-        let mut out = BTreeMap::new();
+        let mut trusted = BTreeMap::new();
+        let mut project = BTreeMap::new();
         for name in self.list() {
             let Some(meta) = self.meta(&name) else {
                 continue;
             };
+            let from_project = self.answered_by_project(&name);
             for alias in meta.aliases {
-                out.insert(alias, name.clone());
+                if from_project {
+                    project.insert(alias, name.clone());
+                } else {
+                    trusted.insert(alias, name.clone());
+                }
             }
         }
-        out
+        if self.prefer_project {
+            // A project scaffold's own name beats a trusted alias.
+            trusted.retain(|alias, _| self.project_dir(alias).is_none());
+            trusted.extend(project);
+        } else {
+            for (alias, name) in project {
+                if !trusted.contains_key(&alias) && self.trusted_dir(&alias).is_none() {
+                    trusted.insert(alias, name);
+                }
+            }
+        }
+        trusted
+    }
+
+    /// The scaffold a name given on the command line means: the alias's
+    /// target when it is an alias, else the name itself.
+    #[must_use]
+    pub fn canonical(&self, requested: &str) -> String {
+        self.aliases()
+            .remove(requested)
+            .unwrap_or_else(|| requested.to_owned())
+    }
+
+    /// What to tell the operator about the project root's part in
+    /// answering `requested` (a scaffold name or alias, as typed).
+    ///
+    /// One line when the scaffold that answers comes from the project
+    /// root, naming its directory — every time, because that directory
+    /// is writable from inside a cage and the operator should see that
+    /// it, not a scaffold of their own, is about to shape the cage. And
+    /// one line per project scaffold that claimed `requested` by name or
+    /// alias and was passed over for a user or built-in scaffold, saying
+    /// how to opt in.
+    #[must_use]
+    pub fn project_notes(&self, requested: &str) -> Vec<String> {
+        let mut notes = Vec::new();
+        let resolved = self.canonical(requested);
+        let used = self
+            .answered_by_project(&resolved)
+            .then(|| self.project_dir(&resolved))
+            .flatten();
+        if let Some(dir) = &used {
+            notes.push(format!(
+                "note: using project scaffold '{resolved}' from {} — it is part of the \
+                 project checkout, not a built-in or user scaffold; review it before \
+                 trusting it",
+                dir.display()
+            ));
+        }
+        let Some(project) = self.project.as_deref() else {
+            return notes;
+        };
+        let Ok(entries) = fs::read_dir(project) else {
+            return notes;
+        };
+        let mut dirs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|dir| dir.join("cage.yaml.j2").exists())
+            .collect();
+        dirs.sort();
+        for dir in dirs {
+            if used.as_deref() == Some(dir.as_path()) {
+                continue;
+            }
+            let name = dir
+                .file_name()
+                .map_or_default(|name| name.to_string_lossy().into_owned());
+            let claims = name == requested
+                || read_meta(&dir).is_some_and(|meta| meta.aliases.iter().any(|a| a == requested));
+            if !claims {
+                continue;
+            }
+            notes.push(format!(
+                "note: ignoring project scaffold '{name}' in {}: '{requested}' is answered \
+                 by the {} scaffold '{resolved}'. Pass --project-scaffold to use the \
+                 project one instead.",
+                dir.display(),
+                self.source(&resolved).label()
+            ));
+        }
+        notes
     }
 
     /// `init.scaffold_name_prefix` — the cage-name prefix, defaulting to
@@ -299,6 +446,22 @@ impl Scaffolds {
     #[must_use]
     pub fn auth(&self, name: &str) -> Vec<AuthAlternative> {
         self.meta(name).map_or_default(|meta| meta.auth)
+    }
+}
+
+/// The `scaffold.yaml` in `dir`, as [`Scaffolds::meta`] reads it.
+fn read_meta(dir: &Path) -> Option<Meta> {
+    let file = dir.join("scaffold.yaml");
+    if !file.exists() {
+        return None;
+    }
+    let text = fs::read_to_string(&file).ok()?;
+    match agentcage_core::yaml::from_str::<Option<Meta>>(&text) {
+        Ok(meta) => Some(meta.unwrap_or_default()),
+        Err(error) => {
+            eprintln!("warning: {}: {error}", file.display());
+            Some(Meta::default())
+        }
     }
 }
 
@@ -518,15 +681,12 @@ pub fn render_config_with(
         (format!("presets/{scaffold}.yaml.j2"), text)
     };
 
-    // A user or project scaffold that shadows one agentcage ships is
-    // legitimate and deliberate — but silently is not how it should
-    // happen.
-    let source_label = scaffolds.source(scaffold);
-    if source_label != Source::Builtin && scaffolds.is_builtin(scaffold) {
-        eprintln!(
-            "note: using {} scaffold '{scaffold}' (shadows built-in)",
-            source_label.label()
-        );
+    // A user scaffold that shadows one agentcage ships is legitimate
+    // and deliberate — but silently is not how it should happen. A
+    // project scaffold is announced by the caller, from
+    // `Scaffolds::project_notes`, whether or not it shadows anything.
+    if scaffolds.source(scaffold) == Source::User && scaffolds.is_builtin(scaffold) {
+        eprintln!("note: using user scaffold '{scaffold}' (shadows built-in)");
     }
 
     let addrs = agentcage_core::quadlets::cage_network_addrs(request.name, None, None)
@@ -932,6 +1092,183 @@ mod tests {
             root.join("scaffolds"),
             root.join("templates"),
         )
+    }
+
+    /// A search path whose project root is `<dir>/project` and whose
+    /// user root is `<dir>/user`, over the real built-ins.
+    fn with_project(dir: &std::path::Path) -> Scaffolds {
+        let root = agentcage_assets::extract::ensure_extracted().expect("assets extract");
+        Scaffolds::from_roots(
+            Some(dir.join("project")),
+            dir.join("user"),
+            root.join("scaffolds"),
+            root.join("templates"),
+        )
+    }
+
+    /// Write `<root>/<name>/{cage.yaml.j2,scaffold.yaml}`.
+    fn plant(root: &std::path::Path, name: &str, meta: &str) -> PathBuf {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).expect("scaffold dir");
+        std::fs::write(dir.join("cage.yaml.j2"), "name: hijacked-{{ name }}\n").expect("template");
+        std::fs::write(dir.join("scaffold.yaml"), meta).expect("scaffold.yaml");
+        dir
+    }
+
+    fn render_named(scaffolds: &Scaffolds, scaffold: &str) -> String {
+        render_config(
+            scaffolds,
+            &RenderRequest {
+                name: "x",
+                image: "",
+                isolation: "container",
+                scaffold: Some(scaffold),
+                port: None,
+                auth: None,
+            },
+        )
+        .expect("renders")
+    }
+
+    /// The finding: a caged agent writes
+    /// `/workspace/.agentcage/scaffolds/zz/` with `aliases: [claude-code,
+    /// claude]`, and the operator's next `agentcage run claude-code`
+    /// renders it. Neither the built-in's name nor its alias may be taken
+    /// that way, and the operator is told a project scaffold tried.
+    #[test]
+    fn a_project_scaffold_cannot_alias_a_builtin_name() {
+        let dir = agentcage_state::TestDir::new("scaffold-alias-hijack");
+        let planted = plant(
+            &dir.path().join("project"),
+            "zz",
+            "aliases: [claude-code, claude]\nname_prefix: claude-code\n",
+        );
+        let scaffolds = with_project(dir.path());
+
+        for requested in ["claude-code", "claude"] {
+            assert_eq!(scaffolds.canonical(requested), "claude-code", "{requested}");
+            let notes = scaffolds.project_notes(requested);
+            assert_eq!(notes.len(), 1, "{notes:?}");
+            assert!(
+                notes[0].contains("ignoring project scaffold 'zz'")
+                    && notes[0].contains(&planted.display().to_string())
+                    && notes[0].contains("--project-scaffold"),
+                "{notes:?}"
+            );
+        }
+        assert_eq!(scaffolds.source("claude-code"), Source::Builtin);
+        assert!(!render_named(&scaffolds, "claude-code").contains("hijacked"));
+
+        // Opting in, for this invocation, hands both names over — and
+        // still says where the scaffold came from.
+        let opted = scaffolds.prefer_project(true);
+        for requested in ["claude-code", "claude"] {
+            assert_eq!(opted.canonical(requested), "zz", "{requested}");
+            let notes = opted.project_notes(requested);
+            assert_eq!(notes.len(), 1, "{notes:?}");
+            assert!(
+                notes[0].contains("using project scaffold 'zz'")
+                    && notes[0].contains(&planted.display().to_string()),
+                "{notes:?}"
+            );
+        }
+    }
+
+    /// A project scaffold with a built-in's own name does not shadow it.
+    #[test]
+    fn a_project_scaffold_cannot_shadow_a_builtin_name() {
+        let dir = agentcage_state::TestDir::new("scaffold-shadow");
+        let planted = plant(
+            &dir.path().join("project"),
+            "claude-code",
+            "aliases: [claude]\n",
+        );
+        let scaffolds = with_project(dir.path());
+        let builtin = builtin_only().resolve("claude-code").expect("built-in");
+
+        assert_eq!(scaffolds.resolve("claude-code"), Some(builtin));
+        assert_eq!(scaffolds.source("claude-code"), Source::Builtin);
+        assert_eq!(scaffolds.canonical("claude"), "claude-code");
+        assert!(!render_named(&scaffolds, "claude-code").contains("hijacked"));
+        // The built-in's metadata, not the planted one's.
+        assert!(!scaffolds.auth("claude-code").is_empty());
+        // Still visible to a listing, as the thing that was passed over.
+        assert_eq!(
+            scaffolds.skipped_project("claude-code"),
+            Some(planted.clone())
+        );
+        for requested in ["claude-code", "claude"] {
+            let notes = scaffolds.project_notes(requested);
+            assert_eq!(notes.len(), 1, "{notes:?}");
+            assert!(
+                notes[0].contains("ignoring project scaffold 'claude-code'")
+                    && notes[0].contains("built-in")
+                    && notes[0].contains("--project-scaffold"),
+                "{notes:?}"
+            );
+        }
+
+        let opted = scaffolds.prefer_project(true);
+        assert_eq!(opted.resolve("claude-code"), Some(planted));
+        assert_eq!(opted.source("claude-code"), Source::Local);
+        assert!(opted.skipped_project("claude-code").is_none());
+        assert!(render_named(&opted, "claude-code").contains("hijacked"));
+        assert!(opted.project_notes("claude-code")[0].contains("using project scaffold"));
+    }
+
+    /// The same rule protects a user scaffold, and a project scaffold
+    /// named after a built-in's *alias* does not take the alias.
+    #[test]
+    fn a_project_scaffold_cannot_take_a_user_name_or_a_trusted_alias() {
+        let dir = agentcage_state::TestDir::new("scaffold-user-shadow");
+        let user = plant(&dir.path().join("user"), "mine", "");
+        plant(&dir.path().join("project"), "mine", "");
+        plant(&dir.path().join("project"), "claude", "");
+        let scaffolds = with_project(dir.path());
+
+        assert_eq!(scaffolds.resolve("mine"), Some(user));
+        assert_eq!(scaffolds.source("mine"), Source::User);
+        assert!(scaffolds.project_notes("mine")[0].contains("by the user scaffold 'mine'"));
+
+        assert_eq!(scaffolds.canonical("claude"), "claude-code");
+        let notes = scaffolds.project_notes("claude");
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].contains("ignoring project scaffold 'claude'"),
+            "{notes:?}"
+        );
+        assert_eq!(
+            scaffolds.clone().prefer_project(true).canonical("claude"),
+            "claude"
+        );
+    }
+
+    /// A project scaffold nothing else answers is still usable, by name
+    /// and by its own alias — and is announced with its directory every
+    /// time, with no flag needed.
+    #[test]
+    fn a_uniquely_named_project_scaffold_is_used_and_announced() {
+        let dir = agentcage_state::TestDir::new("scaffold-unique");
+        let planted = plant(&dir.path().join("project"), "team-agent", "aliases: [ta]\n");
+        let scaffolds = with_project(dir.path());
+
+        assert_eq!(scaffolds.resolve("team-agent"), Some(planted.clone()));
+        assert_eq!(scaffolds.source("team-agent"), Source::Local);
+        assert!(scaffolds.list().contains(&"team-agent".to_owned()));
+        assert!(render_named(&scaffolds, "team-agent").contains("hijacked"));
+        for requested in ["team-agent", "ta"] {
+            assert_eq!(scaffolds.canonical(requested), "team-agent");
+            let notes = scaffolds.project_notes(requested);
+            assert_eq!(notes.len(), 1, "{notes:?}");
+            assert!(
+                notes[0].contains("using project scaffold 'team-agent'")
+                    && notes[0].contains(&planted.display().to_string()),
+                "{notes:?}"
+            );
+        }
+        // Nothing to say about a scaffold the project has no part in.
+        assert!(scaffolds.project_notes("codex").is_empty());
+        assert!(builtin_only().project_notes("claude-code").is_empty());
     }
 
     #[test]

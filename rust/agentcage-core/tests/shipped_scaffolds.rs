@@ -392,6 +392,33 @@ fn git_hooks_mask_present() {
     }
 }
 
+/// Every workspace-bind-mount scaffold masks `/workspace/.agentcage/` so a
+/// caged agent cannot write a project scaffold
+/// (`.agentcage/scaffolds/<name>/`) for the operator's next host-side
+/// `agentcage run` to render. `tmpcopyup`, so scaffolds checked into the
+/// project stay readable in the cage.
+#[test]
+fn dotagentcage_mask_present() {
+    for scaffold in WORKSPACE_BINDMOUNT_SCAFFOLDS {
+        let cfg = rendered(scaffold);
+        let entry = mask(&cfg, "/workspace/.agentcage/")
+            .unwrap_or_else(|| panic!("{scaffold} lacks the .agentcage mask"));
+        assert!(entry.contains("noexec"), "{scaffold}: {entry:?}");
+        assert!(
+            agentcage_core::volume_mounts::tmpfs_wants_copyup(entry),
+            "{scaffold}: {entry:?}"
+        );
+        // The shipped template is what the fixture was rendered from.
+        assert!(
+            read(&scaffolds_dir().join(scaffold).join("cage.yaml.j2"))
+                .contains("\n    - \"/workspace/.agentcage/:"),
+            "{scaffold}: cage.yaml.j2 lacks the .agentcage mask"
+        );
+    }
+    // A named volume, not a host bind: nothing on the host to write to.
+    assert!(mask(&rendered("openclaw"), "/workspace/.agentcage/").is_none());
+}
+
 /// claude-code also masks `/workspace/.claude/` so a caged agent cannot
 /// plant a `settings.json` hooks block another cage honours (#173).
 #[test]

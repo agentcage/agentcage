@@ -12,7 +12,7 @@ agentcage includes hardened, pre-configured scaffolds for leading AI agent harne
 
 | Scaffold | Alias | Default Lifecycle | Description |
 | :--- | :--- | :--- | :--- |
-| **`claude-code`** | `claude` | `interactive` | Anthropic's Claude Code CLI. Pre-configures `anthropic.com` and `claude.com` allowlists, injects `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN`, and masks `.git/hooks` and `.claude/`. |
+| **`claude-code`** | `claude` | `interactive` | Anthropic's Claude Code CLI. Pre-configures `anthropic.com` and `claude.com` allowlists, injects `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN`, and masks `.git/hooks`, `.claude/` and `.agentcage/`. |
 | **`codex`** | — | `interactive` | OpenAI Codex CLI on `debian:stable-slim`, installed from upstream's checksum-verified standalone release (no Node.js). Allowlists `api.openai.com` and injects `OPENAI_API_KEY`. |
 | **`pi`** | — | `interactive` | Pi.dev autonomous terminal coding agent harness. Supports Anthropic/OpenAI keys or in-cage `/login`. |
 | **`openclaw`** | — | `service` | Full-featured OpenClaw agent with browser automation and local web gateway (`127.0.0.1:18789`). Supports nested rootless containers and named volume caches. |
@@ -124,13 +124,30 @@ secret_injection:
 
 ## Scaffold Resolution Hierarchy
 
-When you request a scaffold by name (e.g. `agentcage run my-scaffold`), agentcage searches directories in this strict order:
+When you request a scaffold by name or alias (e.g. `agentcage run my-scaffold`), agentcage looks in three places:
 
-1. **Project Scaffolds (`<git-root>/.agentcage/scaffolds/<name>/`)**: Scaffolds checked into your repository. This allows teams to version-control project-specific agent environments.
-2. **User Scaffolds (`~/.config/agentcage/scaffolds/<name>/`)**: Personal custom scaffolds stored in your user profile.
-3. **Built-In Scaffolds**: Pre-packaged templates distributed with the agentcage package.
+1. **User Scaffolds (`~/.config/agentcage/scaffolds/<name>/`)**: Personal custom scaffolds stored in your user profile.
+2. **Built-In Scaffolds**: Pre-packaged templates distributed with the agentcage package.
+3. **Project Scaffolds (`<git-root>/.agentcage/scaffolds/<name>/`)**: Scaffolds checked into your repository. This allows teams to version-control project-specific agent environments.
 
-*A project-level scaffold overrides a user scaffold of the same name, which in turn overrides a built-in scaffold.*
+*A user scaffold overrides a built-in scaffold of the same name, and prints a note when it does.*
+
+### Project scaffolds are not trusted by default
+
+A scaffold is configuration agentcage trusts on the host: its `cage.yaml.j2` can name a host command as a secret source and mount host paths. The project directory is also what a cage mounts read-write at `/workspace`, so anything in it may have been written by an agent. Project scaffolds therefore follow these rules:
+
+- **A project scaffold never replaces a user or built-in scaffold on its own.** If its name, or one of the `aliases` in its `scaffold.yaml`, is already the name or an alias of a user or built-in scaffold, the user or built-in scaffold is used. agentcage prints a `note: ignoring project scaffold ...` line on stderr that names the project scaffold's directory.
+- **`--project-scaffold` opts in for one invocation.** With it, the project scaffold takes the name or alias. The flag is accepted by `agentcage run`, `agentcage init`, and `agentcage scaffold create`, `show`, `edit` and `export`. There is no setting that turns it on permanently.
+- **A project scaffold with a name and aliases nothing else uses works without the flag.** Each time it is used, agentcage prints a `note: using project scaffold '<name>' from <directory> ...` line on stderr. Read the scaffold before you rely on it.
+- **Listings still show project scaffolds.** `agentcage scaffold list` reports the source of each name as `local`, `user` or `built-in`, and shows `(local ignored)` beside a name whose project scaffold was passed over. `agentcage init --list-scaffolds` names the directory of each project scaffold.
+
+The shipped scaffolds also mask `/workspace/.agentcage/` with a tmpfs, so a caged agent can read the project's scaffolds but cannot write to the directory on the host. Add the same `tmpfs` entry to your own scaffolds and `cage.yaml` files that mount a project read-write:
+
+```yaml
+container:
+  tmpfs:
+    - "/workspace/.agentcage/:rw,noexec,nosuid,nodev,size=64M,tmpcopyup"
+```
 
 ---
 
@@ -151,7 +168,7 @@ Create a new custom scaffold by cloning an existing template:
 ```bash
 agentcage scaffold create my-custom-agent --from claude-code
 ```
-This copies the scaffold files into `~/.config/agentcage/scaffolds/my-custom-agent/`.
+This copies the scaffold files into `~/.config/agentcage/scaffolds/my-custom-agent/`. Forking a project scaffold makes the copy a user scaffold, which agentcage trusts, so review it first.
 
 ### 3. Edit a Scaffold
 Opens the scaffold template files in `$EDITOR`:

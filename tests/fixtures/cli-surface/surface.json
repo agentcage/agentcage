@@ -311,7 +311,7 @@
     "groups": 7,
     "hidden_options": 4,
     "nodes": 48,
-    "options": 139,
+    "options": 145,
     "passthrough_commands": 2,
     "top_level": 7,
     "variadic_arguments": 4
@@ -3053,6 +3053,29 @@
         {
           "count": false,
           "default": false,
+          "dest": "project_scaffold",
+          "help": "Let a scaffold from the project's .agentcage/scaffolds/ replace a built-in or user scaffold with the same name or alias.",
+          "hidden": false,
+          "is_eager": false,
+          "is_flag": true,
+          "kind": "option",
+          "metavar": null,
+          "multiple": false,
+          "nargs": 1,
+          "opts": [
+            "--project-scaffold"
+          ],
+          "prompt": null,
+          "required": false,
+          "secondary_opts": [],
+          "show_default": false,
+          "type": {
+            "name": "boolean"
+          }
+        },
+        {
+          "count": false,
+          "default": false,
           "dest": "help",
           "help": "Show this message and exit.",
           "hidden": false,
@@ -4362,6 +4385,29 @@
         {
           "count": false,
           "default": false,
+          "dest": "project_scaffold",
+          "help": "Let a scaffold from the project's .agentcage/scaffolds/ replace a built-in or user scaffold with the same name or alias.",
+          "hidden": false,
+          "is_eager": false,
+          "is_flag": true,
+          "kind": "option",
+          "metavar": null,
+          "multiple": false,
+          "nargs": 1,
+          "opts": [
+            "--project-scaffold"
+          ],
+          "prompt": null,
+          "required": false,
+          "secondary_opts": [],
+          "show_default": false,
+          "type": {
+            "name": "boolean"
+          }
+        },
+        {
+          "count": false,
+          "default": false,
           "dest": "help",
           "help": "Show this message and exit.",
           "hidden": false,
@@ -4508,6 +4554,29 @@
           "nargs": 1,
           "opts": [
             "--force"
+          ],
+          "prompt": null,
+          "required": false,
+          "secondary_opts": [],
+          "show_default": false,
+          "type": {
+            "name": "boolean"
+          }
+        },
+        {
+          "count": false,
+          "default": false,
+          "dest": "project_scaffold",
+          "help": "Let a scaffold from the project's .agentcage/scaffolds/ replace a built-in or user scaffold with the same name or alias.",
+          "hidden": false,
+          "is_eager": false,
+          "is_flag": true,
+          "kind": "option",
+          "metavar": null,
+          "multiple": false,
+          "nargs": 1,
+          "opts": [
+            "--project-scaffold"
           ],
           "prompt": null,
           "required": false,
@@ -4672,6 +4741,29 @@
         {
           "count": false,
           "default": false,
+          "dest": "project_scaffold",
+          "help": "Let a scaffold from the project's .agentcage/scaffolds/ replace a built-in or user scaffold with the same name or alias.",
+          "hidden": false,
+          "is_eager": false,
+          "is_flag": true,
+          "kind": "option",
+          "metavar": null,
+          "multiple": false,
+          "nargs": 1,
+          "opts": [
+            "--project-scaffold"
+          ],
+          "prompt": null,
+          "required": false,
+          "secondary_opts": [],
+          "show_default": false,
+          "type": {
+            "name": "boolean"
+          }
+        },
+        {
+          "count": false,
+          "default": false,
           "dest": "help",
           "help": "Show this message and exit.",
           "hidden": false,
@@ -4753,6 +4845,29 @@
           "type": {
             "name": "path",
             "path_exists": false
+          }
+        },
+        {
+          "count": false,
+          "default": false,
+          "dest": "project_scaffold",
+          "help": "Let a scaffold from the project's .agentcage/scaffolds/ replace a built-in or user scaffold with the same name or alias.",
+          "hidden": false,
+          "is_eager": false,
+          "is_flag": true,
+          "kind": "option",
+          "metavar": null,
+          "multiple": false,
+          "nargs": 1,
+          "opts": [
+            "--project-scaffold"
+          ],
+          "prompt": null,
+          "required": false,
+          "secondary_opts": [],
+          "show_default": false,
+          "type": {
+            "name": "boolean"
           }
         },
         {
@@ -4860,6 +4975,29 @@
           "secondary_opts": [],
           "type": {
             "name": "text"
+          }
+        },
+        {
+          "count": false,
+          "default": false,
+          "dest": "project_scaffold",
+          "help": "Let a scaffold from the project's .agentcage/scaffolds/ replace a built-in or user scaffold with the same name or alias.",
+          "hidden": false,
+          "is_eager": false,
+          "is_flag": true,
+          "kind": "option",
+          "metavar": null,
+          "multiple": false,
+          "nargs": 1,
+          "opts": [
+            "--project-scaffold"
+          ],
+          "prompt": null,
+          "required": false,
+          "secondary_opts": [],
+          "show_default": false,
+          "type": {
+            "name": "boolean"
           }
         },
         {
