@@ -133,7 +133,7 @@ The default is `Phases::ALL`. That is always correct (nothing a plugin implement
 | `headers` | `(name, value)` pairs in wire order, case and duplicates kept. `ctx.header(name)` and `ctx.header_values(name)` match names case-insensitively. |
 | `content_type` | The `Content-Type` value, or `""`. |
 | `body` | The body with any `Content-Encoding` removed, or `None`. |
-| `body_text` | The body decoded as text (declared charset, else UTF-8 for JSON/HTML/XML/JS/CSS, else Latin-1), or `None`. |
+| `body_text` | The body decoded as text (declared charset, else UTF-8 for JSON/HTML/XML/JS/CSS, else Latin-1), or `None`. The sender picks the declared charset, and a server may ignore it: an ASCII body sent as `charset=utf-16le` reads as CJK here. An inspector that matches patterns should match `body` too, as the built-ins do. |
 | `body_size`, `body_entropy` | Size in bytes; Shannon entropy in bits per byte (`None` for an empty body). |
 | `prior_results` | Findings from inspectors earlier in the chain (built-ins run first). |
 | `direction` | `Outbound` (cage to world) or `Inbound` (reverse-proxied traffic to a port the cage exposes). |

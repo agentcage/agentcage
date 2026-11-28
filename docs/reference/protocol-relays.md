@@ -256,7 +256,7 @@ Anything else gets `501` and is not added to the transaction: a comment, whitesp
 
 The relay sends the upstream the address it parsed, written as `MAIL FROM:<local@domain>` or `RCPT TO:<local@domain>`, never the text the cage sent.
 
-Every message body goes through the egress's inspector chain before it is forwarded. That's the same chain HTTP requests use, minus the domain inspector (`recipient_allowlist` does that job here). The `secrets` inspector blocks on relays unless `secrets.action` says otherwise. A block answers `550 5.7.0 <reason>`. A `flag` delivers the message and records `smtp_data_flag`.
+Every message body goes through the egress's inspector chain before it is forwarded. That's the same chain HTTP requests use, minus the domain inspector (`recipient_allowlist` does that job here). The `secrets` inspector blocks on relays unless `secrets.action` says otherwise, and scans the whole message whatever its `Content-Type` header says. A block answers `550 5.7.0 <reason>`. A `flag` delivers the message and records `smtp_data_flag`.
 
 Other commands:
 - `RSET`, `NOOP`: `250`

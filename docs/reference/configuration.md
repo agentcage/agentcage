@@ -383,6 +383,12 @@ rate_limit: # per host, in the egress
   burst: 50
 ```
 
+What a request says about its own body does not decide whether the body is inspected:
+
+- **`secrets`** scans the method, the URL, every header name and value, and the body, whatever the `Content-Type`. A body declared `image/png` or `application/octet-stream` is scanned like any other. The body is read twice when the two readings differ: in the charset the request declares (a `charset=` parameter or a byte-order mark) and as plain UTF-8, and a match in either counts.
+- **`content-type`** compares the media type (`type/subtype`, trimmed, case-insensitive) with `application/json`, `application/xml`, `text/*`, `application/x-www-form-urlencoded` and `multipart/form-data`. A request with `Content-Type` values naming different media types is treated as text and gets no `host_exempt_content_types` exemption. The base64 check also reads the body in both charsets. A request with no `Content-Type` at all is not checked by this inspector.
+- **`entropy`** still skips bodies declared `image/*`, `application/gzip` or `application/zip` (`exempt_content_types`): compressed data is high-entropy by nature, so the inspector cannot tell a real image from ciphertext labelled as one. `secrets` and `body-size` still apply to those bodies.
+
 An `inspectors:` entry naming a built-in replaces that built-in's whole configuration (and can enable `entropy`):
 
 ```yaml

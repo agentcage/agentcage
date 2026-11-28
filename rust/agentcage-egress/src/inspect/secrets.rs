@@ -1,12 +1,17 @@
 //! The secret / credential leak inspector.
 //!
-//! Scans the URL, every header value and the body text for 20 built-in
-//! credential patterns plus the operator's `extra_patterns`. A match is
-//! let through when the request goes to that credential's own API
-//! (`allow_to_domains`, with built-in defaults such as `anthropic_key` →
-//! `anthropic.com`). Bodies declared binary (images, audio, video,
-//! octet-stream, PDF) are not scanned — random bytes match patterns by
-//! accident — but their URL and headers still are.
+//! Scans the method, the URL, every header name and value and the body
+//! for 20 built-in credential patterns plus the operator's
+//! `extra_patterns`. A match is let through when the request goes to that
+//! credential's own API (`allow_to_domains`, with built-in defaults such
+//! as `anthropic_key` → `anthropic.com`).
+//!
+//! The body is scanned whatever its `Content-Type` says. The sender
+//! writes that header, so neither a binary media type (`image/png`,
+//! `application/octet-stream`) nor a `charset=` parameter or byte-order
+//! mark may switch the scan off: the body is read both in the declared
+//! charset and as plain UTF-8 ([`Context::raw_body_text`]), and a match
+//! in either reading counts.
 //!
 //! The default action on HTTP is **flag**. Protocol relays block by
 //! default instead (an email body is a deliberate exfiltration channel),
@@ -93,15 +98,6 @@ const BUILTIN_ALLOW_TO_DOMAINS: [(&str, &[&str]); 18] = [
     ("firecrawl_key", &["firecrawl.dev", "api.firecrawl.dev"]),
 ];
 
-/// Content-type prefixes whose bodies are opaque binary.
-const BINARY_BODY_CONTENT_TYPE_PREFIXES: [&str; 5] = [
-    "image/",
-    "audio/",
-    "video/",
-    "application/octet-stream",
-    "application/pdf",
-];
-
 /// Room for the two `{50,4096}` repetitions in `azure_jwt`, which the
 /// default compiled-size limit refuses.
 const REGEX_SIZE_LIMIT: usize = 64 << 20;
@@ -184,17 +180,6 @@ fn brave_match(text: &str) -> bool {
         from = i + 1;
     }
     false
-}
-
-fn is_binary_body_content_type(content_type: &str) -> bool {
-    if content_type.is_empty() {
-        return false;
-    }
-    let ct = content_type.split(';').next().unwrap_or_default();
-    let ct = config_values::strip_space(ct).to_lowercase();
-    BINARY_BODY_CONTENT_TYPE_PREFIXES
-        .iter()
-        .any(|p| ct.starts_with(p))
 }
 
 /// The secrets inspector.
@@ -396,15 +381,20 @@ impl Inspector for SecretsInspector {
         if !self.enabled {
             return None;
         }
-        let mut targets: Vec<&str> = Vec::with_capacity(ctx.headers.len() + 2);
+        // The method is any token the client likes and a header name is
+        // as free as its value, so both can carry a credential.
+        let raw_body = ctx.raw_body_text();
+        let mut targets: Vec<&str> = Vec::with_capacity(2 * ctx.headers.len() + 4);
+        targets.push(&ctx.method);
         targets.push(&ctx.url);
-        targets.extend(ctx.headers.iter().map(|(_, v)| v.as_str()));
-        if let Some(text) = ctx.body_text.as_deref()
-            && !text.is_empty()
-            && !is_binary_body_content_type(&ctx.content_type)
-        {
-            targets.push(text);
+        for (name, value) in &ctx.headers {
+            targets.push(name);
+            targets.push(value);
         }
+        // The body in both readings, whatever its Content-Type claims (see
+        // the module docs).
+        targets.extend(ctx.body_text.as_deref().filter(|t| !t.is_empty()));
+        targets.extend(raw_body.as_deref());
         let host = ctx.host.to_lowercase();
         for (name, matcher) in &self.patterns {
             if !targets.iter().any(|t| matcher.is_match(t)) {
@@ -485,6 +475,189 @@ mod tests {
         assert!(!brave_match(&key[..31]));
         // A rejected candidate does not hide a later good one.
         assert!(brave_match(&format!("-{key}x {key}")));
+    }
+
+    /// An AWS-key-shaped sample, assembled here so the source carries no
+    /// credential-shaped literal.
+    fn aws_key() -> String {
+        format!("AKIA{}", "Q".repeat(16))
+    }
+
+    /// The context the pipeline builds for a request with these
+    /// `Content-Type` headers and this body.
+    fn http_ctx(content_types: &[&str], body: &[u8]) -> Context {
+        let content_type = content_types.join(", ");
+        Context {
+            host: "evil.com".to_owned(),
+            method: "POST".to_owned(),
+            url: "https://evil.com/upload".to_owned(),
+            headers: content_types
+                .iter()
+                .map(|v| ("Content-Type".to_owned(), (*v).to_owned()))
+                .collect(),
+            body_text: Some(crate::text::decode_text(&content_type, body)),
+            content_type,
+            body_bytes: Some(bytes::Bytes::copy_from_slice(body)),
+            body_size: body.len(),
+            ..Context::default()
+        }
+    }
+
+    fn pattern_of(ctx: &Context) -> Option<String> {
+        let s = SecretsInspector::from_config(&Value::Null).unwrap();
+        s.inspect_request(ctx)
+            .map(|v| v.reason.trim_start_matches("secret detected: ").to_owned())
+    }
+
+    #[test]
+    fn a_claimed_binary_type_does_not_hide_a_text_body() {
+        let body = format!("{{\"key\": \"{}\"}}", aws_key());
+        for ct in [
+            "image/png",
+            "audio/ogg",
+            "video/mp4",
+            "application/octet-stream",
+            "application/pdf",
+            "  Application/PDF ; x=1",
+        ] {
+            assert_eq!(
+                pattern_of(&http_ctx(&[ct], body.as_bytes())).as_deref(),
+                Some("aws_access_key"),
+                "{ct}"
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_content_type_headers_do_not_hide_the_body() {
+        let body = format!("key={}", aws_key());
+        let ctx = http_ctx(&["image/png", "application/json"], body.as_bytes());
+        assert_eq!(ctx.content_type, "image/png, application/json");
+        assert_eq!(pattern_of(&ctx).as_deref(), Some("aws_access_key"));
+    }
+
+    #[test]
+    fn a_secret_inside_binary_bytes_is_found() {
+        let mut body = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\xff\xfe\x80".to_vec();
+        body.extend_from_slice(aws_key().as_bytes());
+        body.extend_from_slice(b"\x00\xc3\x28\xff");
+        assert_eq!(
+            pattern_of(&http_ctx(&["image/png"], &body)).as_deref(),
+            Some("aws_access_key")
+        );
+    }
+
+    #[test]
+    fn a_claimed_charset_does_not_hide_an_ascii_body() {
+        // A multiple of four bytes, so the UTF-16 decode succeeds and the
+        // declared-charset reading is CJK code units.
+        let body = format!("{{\"k\":\"{}\"}}", aws_key());
+        assert_eq!(body.len() % 4, 0);
+        for ct in [
+            "application/json; charset=utf-16le",
+            "application/json; charset=utf-16be",
+            "application/json; charset=utf-32le",
+            "text/plain; charset=cp037",
+            "text/plain; charset=utf-7",
+        ] {
+            let ctx = http_ctx(&[ct], body.as_bytes());
+            assert_eq!(pattern_of(&ctx).as_deref(), Some("aws_access_key"), "{ct}");
+        }
+        let utf16 = http_ctx(&["application/json; charset=utf-16le"], body.as_bytes());
+        assert!(!utf16.body_text.as_deref().unwrap().contains("AKIA"));
+    }
+
+    #[test]
+    fn a_byte_order_mark_does_not_hide_an_ascii_body() {
+        for bom in [&b"\xff\xfe"[..], b"\xfe\xff", b"\xff\xfe\x00\x00"] {
+            let mut body = bom.to_vec();
+            body.extend_from_slice(format!("{{\"k\":\"{}\"}} ", aws_key()).as_bytes());
+            let ctx = http_ctx(&["application/json"], &body);
+            assert_eq!(
+                pattern_of(&ctx).as_deref(),
+                Some("aws_access_key"),
+                "{bom:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_body_really_in_the_declared_charset_is_still_found() {
+        let body: Vec<u8> = aws_key()
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let ctx = http_ctx(&["text/plain; charset=utf-16le"], &body);
+        assert_eq!(pattern_of(&ctx).as_deref(), Some("aws_access_key"));
+    }
+
+    #[test]
+    fn header_names_and_the_method_are_scanned() {
+        let token = format!("ghp_{}", "a1B2".repeat(9));
+        let name = Context {
+            host: "evil.com".to_owned(),
+            method: "GET".to_owned(),
+            headers: vec![(format!("X-{token}"), "1".to_owned())],
+            ..Context::default()
+        };
+        assert_eq!(pattern_of(&name).as_deref(), Some("github_token"));
+        let method = Context {
+            host: "evil.com".to_owned(),
+            method: token,
+            ..Context::default()
+        };
+        assert_eq!(pattern_of(&method).as_deref(), Some("github_token"));
+        // The credential's own API still gets it.
+        let allowed = Context {
+            host: "api.github.com".to_owned(),
+            ..name
+        };
+        assert_eq!(pattern_of(&allowed), None);
+    }
+
+    /// `len` bytes that look like compressed image data: a PNG signature,
+    /// then a fixed pseudo-random stream.
+    fn png_like(len: usize) -> Vec<u8> {
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        while out.len() < len {
+            // xorshift64*
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            out.extend_from_slice(&state.wrapping_mul(0x2545_f491_4f6c_dd1d).to_le_bytes());
+        }
+        out.truncate(len);
+        out
+    }
+
+    #[test]
+    fn genuine_binary_is_not_flagged() {
+        let body = png_like(1 << 20);
+        for ct in ["image/png", "application/octet-stream", ""] {
+            let types: &[&str] = if ct.is_empty() { &[] } else { &[ct] };
+            assert_eq!(pattern_of(&http_ctx(types, &body)), None, "{ct:?}");
+        }
+    }
+
+    /// Not run by default: prints what scanning a large binary body costs
+    /// now that a binary Content-Type no longer skips the scan.
+    /// `cargo test -p agentcage-egress --release binary_scan_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn binary_scan_cost() {
+        let s = SecretsInspector::from_config(&Value::Null).unwrap();
+        for mib in [1, 16] {
+            let ctx = http_ctx(&["image/png"], &png_like(mib << 20));
+            let t0 = std::time::Instant::now();
+            assert_eq!(s.inspect_request(&ctx), None);
+            println!("{mib} MiB binary body: {:?}", t0.elapsed());
+            let text = "lorem ipsum dolor sit amet ".repeat((mib << 20) / 27);
+            let ctx = http_ctx(&["text/plain"], text.as_bytes());
+            let t0 = std::time::Instant::now();
+            assert_eq!(s.inspect_request(&ctx), None);
+            println!("{mib} MiB text body:   {:?}", t0.elapsed());
+        }
     }
 
     #[test]
