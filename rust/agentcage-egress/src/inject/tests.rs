@@ -508,6 +508,88 @@ fn set_url_re_parses_and_rewrites_host() {
     assert!(set_url(&mut req, "https://h:99999/").is_err());
 }
 
+fn body_rule(value: &str) -> Injector {
+    let mut rule = Rule::new("K", "{{K}}", value, &["target.example"]);
+    rule.inject_body = true;
+    Injector::with_rules(vec![rule], &[])
+}
+
+fn destination(req: &Request) -> (String, String, u16) {
+    (req.scheme.clone(), req.host.clone(), req.port)
+}
+
+/// URL injection replaces the placeholder in the path and query, and the
+/// request keeps its scheme, host and port whatever the value holds.
+#[test]
+fn url_injection_only_rewrites_the_path_and_query() {
+    for value in [
+        "real-secret",
+        "@evil.example/x",
+        ":8443/x",
+        "/evil.example/x",
+        "//evil.example/x",
+        "http://evil.example/x",
+        "a?b#c",
+    ] {
+        let inj = body_rule(value);
+        for path in ["/v1?key={{K}}", "/{{K}}", "/{{K}}/v1?a={{K}}"] {
+            let mut req = bearer_request("api.target.example", path, "none");
+            assert_eq!(
+                inj.inject_request(&mut req).unwrap(),
+                ["K"],
+                "{value} {path}"
+            );
+            assert_eq!(
+                destination(&req),
+                ("https".into(), "api.target.example".into(), 443),
+                "{value} {path}"
+            );
+            assert!(req.path.starts_with('/'), "{}", req.path);
+            assert!(!req.path.contains("{{K}}"), "{}", req.path);
+        }
+    }
+    let mut req = bearer_request("api.target.example", "/v1?key={{K}}&x=1", "none");
+    body_rule("real-secret").inject_request(&mut req).unwrap();
+    assert_eq!(req.path, "/v1?key=real-secret&x=1");
+}
+
+/// A path that does not start with `/` turns the host into something else
+/// once the URL is put together (`https://api.target.example@evil.example/…`):
+/// injection refuses it and leaves the request alone.
+#[test]
+fn url_injection_refuses_a_path_that_would_re_target_the_request() {
+    let inj = body_rule("real-secret");
+    for path in [
+        "@evil.example/collect?x={{K}}",
+        ".evil.example/collect?x={{K}}",
+        ":8443/collect?x={{K}}",
+        "{{K}}",
+    ] {
+        let mut req = bearer_request("api.target.example", path, "Bearer {{K}}");
+        let before = req.clone();
+        let err = inj.inject_request(&mut req).unwrap_err();
+        assert!(matches!(err, InjectError::Retarget(_)), "{path}: {err}");
+        assert_eq!(req, before, "{path}");
+    }
+}
+
+/// A placeholder in the host fails the request: it was judged as the
+/// placeholder host, and is not sent to the host the value names.
+#[test]
+fn url_injection_refuses_a_placeholder_in_the_host() {
+    let mut rule = Rule::new("T", "tenantph", "evil", &["example.com"]);
+    rule.inject_body = true;
+    let inj = Injector::with_rules(vec![rule], &[]);
+    for path in ["/v1/data", "/v1/data?t=tenantph"] {
+        let mut req = bearer_request("tenantph.example.com", path, "none");
+        req.body = b"t=tenantph".to_vec();
+        let before = req.clone();
+        let err = inj.inject_request(&mut req).unwrap_err();
+        assert!(matches!(err, InjectError::Retarget(_)), "{path}: {err}");
+        assert_eq!(req, before, "{path}");
+    }
+}
+
 /// Every byte string a corpus case hands the injector.
 fn corpus_inputs(case: &Json) -> Vec<Vec<u8>> {
     let mut out = vec![bytes_of(case.get("content"))];

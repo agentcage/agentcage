@@ -8,8 +8,9 @@
 //! derives (a minted access token). Strict mode, the default, only touches
 //! credential-bearing headers (a name containing `auth`, `key` or `token`,
 //! or listed in `inject_headers`), including inside `Authorization:
-//! Basic`; `inject_body: true` also rewrites the URL (which may re-target
-//! the request), every header and the body.
+//! Basic`; `inject_body: true` also rewrites the URL's path and query
+//! (never its scheme, host or port: a placeholder there fails the
+//! request), every header and the body.
 //!
 //! The other direction is redaction: every real value, and every token a
 //! transform minted that may still be live, is swapped back to its
@@ -76,6 +77,9 @@ pub enum InjectError {
     Body(DecodeError),
     /// Rewriting the URL produced one that does not parse.
     Url(String),
+    /// Injecting into the URL would have changed where the request goes
+    /// (its scheme, host or port).
+    Retarget(String),
 }
 
 impl std::fmt::Display for InjectError {
@@ -83,6 +87,10 @@ impl std::fmt::Display for InjectError {
         match self {
             Self::Body(e) => write!(f, "{e}"),
             Self::Url(e) => write!(f, "invalid URL after rewrite: {e}"),
+            Self::Retarget(e) => write!(
+                f,
+                "injecting into the URL would change the request's destination: {e}"
+            ),
         }
     }
 }
@@ -886,10 +894,61 @@ fn is_valid_host(host: &str) -> bool {
     trimmed.split('.').all(label_ok) || host.parse::<std::net::IpAddr>().is_ok()
 }
 
+/// A URL as [`set_url`] assigns it to a request.
+struct Target {
+    scheme: String,
+    host: String,
+    port: u16,
+    path: String,
+}
+
 /// Assign `url` to the request, as setting the URL did: scheme, host,
 /// port and path re-parsed (the port defaulting from the scheme), and a
 /// `Host` header, if present, rewritten to `host[:port]`.
 fn set_url(req: &mut Request, url: &str) -> Result<(), String> {
+    assign_target(req, parse_target(url)?);
+    Ok(())
+}
+
+/// Replace `placeholder` with `value` in the request's path and query,
+/// and nowhere else in its URL. Whether anything was replaced.
+///
+/// The destination (scheme, host and port) was judged by `inject_to` and
+/// by every inspector before injection, so injection must not move it. A
+/// placeholder in the host, or a rewritten URL that parses to another
+/// scheme, host or port, is an error: the request is not sent.
+fn inject_url(req: &mut Request, placeholder: &str, value: &str) -> Result<bool, InjectError> {
+    let url = req.url();
+    if !url.contains(placeholder) {
+        return Ok(false);
+    }
+    let authority = url.strip_suffix(req.path.as_str()).unwrap_or(&url);
+    if authority.contains(placeholder) || !req.path.contains(placeholder) {
+        return Err(InjectError::Retarget(
+            "the placeholder is in the host".into(),
+        ));
+    }
+    if !req.path.starts_with('/') {
+        return Err(InjectError::Retarget(
+            "the request path does not start with '/'".into(),
+        ));
+    }
+    let rewritten = format!("{authority}{}", req.path.replace(placeholder, value));
+    let target = parse_target(&rewritten).map_err(InjectError::Url)?;
+    if target.scheme != req.scheme
+        || !target.host.eq_ignore_ascii_case(&req.host)
+        || target.port != req.port
+    {
+        return Err(InjectError::Retarget(
+            "the rewritten URL names another scheme, host or port".into(),
+        ));
+    }
+    assign_target(req, target);
+    Ok(true)
+}
+
+/// Scheme, host, port and path of `url`, as [`set_url`] assigns them.
+fn parse_target(url: &str) -> Result<Target, String> {
     let parts = urlsplit(url);
     let host = parts.hostname().ok_or("no hostname given")?;
     if !is_valid_host(&host) {
@@ -935,10 +994,19 @@ fn set_url(req: &mut Request, url: &str) -> Result<(), String> {
     if !path.is_ascii() {
         return Err("non-ASCII path".into());
     }
-    req.scheme = parts.scheme;
-    req.host = host;
-    req.port = port;
-    req.path = path;
+    Ok(Target {
+        scheme: parts.scheme,
+        host,
+        port,
+        path,
+    })
+}
+
+fn assign_target(req: &mut Request, target: Target) {
+    req.scheme = target.scheme;
+    req.host = target.host;
+    req.port = target.port;
+    req.path = target.path;
     if req.headers.contains("host") {
         let default = matches!(
             (req.scheme.as_str(), req.port),
@@ -956,7 +1024,6 @@ fn set_url(req: &mut Request, url: &str) -> Result<(), String> {
         };
         req.headers.set("host", value);
     }
-    Ok(())
 }
 
 // ── Rules ────────────────────────────────────────────────
@@ -1527,17 +1594,9 @@ impl Injector {
             };
             let mut injected = false;
             if rule.inject_body {
-                // Setting the URL re-parses it, host included: a
-                // placeholder in the host name was judged by inject_to
-                // and every inspector as the placeholder host, and the
-                // request now goes to the host the value names. Current
-                // behaviour, pinned by a test, not a decision.
-                let url = req.url();
-                if url.contains(&rule.placeholder) {
-                    set_url(req, &url.replace(&rule.placeholder, &value))
-                        .map_err(InjectError::Url)?;
-                    injected = true;
-                }
+                // Path and query only: the destination was judged
+                // before injection and must not move.
+                injected |= inject_url(req, &rule.placeholder, &value)?;
             }
             let (ph, value) = (rule.placeholder.as_bytes(), value.as_bytes());
             if rule.inject_body {
