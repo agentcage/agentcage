@@ -55,7 +55,7 @@ agentcage enforces eight independent defensive rings between the agent workload 
 
 ### Layer 1: Network Confinement
 - **Internal Network**: Workload containers attach to an unrouted Podman network (`Internal=true`).
-- **Default-Drop Forwarding**: The egress container enforces `iptables -P FORWARD DROP` and `ip6tables -P FORWARD DROP`.
+- **Default-Drop Forwarding**: The egress container enforces `iptables -P FORWARD DROP` and `ip6tables -P FORWARD DROP`, and does not start if either fails. On `apple-container` the cage microVM also drops all of its own IPv6 traffic except loopback.
 - **Protocol Drops**: Raw UDP, ICMP, and unapproved TCP ports are dropped at the packet filter level. Ports in `ports.tcp.allow` (default: 80, 443) are redirected to the egress proxy, except those also in `ports.tcp.passthrough`, which are forwarded uninspected.
 - **Forward-proxy ports**: The forward proxy (`HTTPS_PROXY`) only connects to the same inspected ports. A `CONNECT host:22` is refused with a `403`, so the proxy cannot be used to reach a port the packet filter drops.
 

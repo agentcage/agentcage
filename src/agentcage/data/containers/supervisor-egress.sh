@@ -363,10 +363,19 @@ iptables -A OUTPUT -p icmp --icmp-type redirect -j DROP \
 # doesn't bridge with other rootless containers) or adding host-level
 # pf/nft rules outside the container's reach.
 
-# IPv6 forwarding default-DROP. Best-effort — some kernels (notably
-# minimal CI environments) ship without ip6tables loaded; loud DROP is
-# still preferable to silent forwarding so we keep it best-effort here.
-ip6tables -P FORWARD DROP 2>/dev/null || log "warn: ip6tables FORWARD DROP unavailable (no v6 stack?)"
+# IPv6 forwarding default-DROP. Everything above is IPv4: nothing claims
+# or filters an IPv6 packet, so the cage must not be able to route one
+# through this egress. A kernel with an IPv6 stack (either /proc entry
+# exists) has to take the policy, or the egress does not start; a log
+# line was all that used to mark a failure here. Only a kernel booted
+# without IPv6 (`ipv6.disable=1`) has nothing to forward, and may lack
+# ip6tables support altogether.
+if [ -e /proc/net/if_inet6 ] || [ -e /proc/sys/net/ipv6 ]; then
+  ip6tables -P FORWARD DROP \
+    || die "ip6tables FORWARD DROP policy failed while the kernel has IPv6" 18
+else
+  log "no IPv6 stack in this kernel; skipping the ip6tables FORWARD DROP policy"
+fi
 
 # Both sysctls below are also settable at container-creation time via
 # the Quadlet's `Sysctl=` directive (the container/vm backends do this

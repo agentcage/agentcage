@@ -71,9 +71,11 @@ The workload's default gateway is the egress container. The workload has no `CAP
 
 On `apple-container` the cage microVM boots on a vmnet subnet whose host gateway NATs to the internet, with its default route pointing there. `cage-init.sh` removes that route and drops ICMP redirects before anything else, so nothing leaves the cage until it has pointed the default route at the egress, and `cage start` returns only after it has.
 
+The cage's path out is IPv4 only, and an `apple-container` network can hand the microVM IPv6 addresses. So before it touches the IPv4 route, `cage-init.sh` sets `ip6tables` policy `DROP` on `INPUT`, `OUTPUT` and `FORWARD`, accepts only loopback, and removes any IPv6 default route. In the same stage it drops all TCP and UDP to the vmnet host gateway and allows UDP port 53 only from the in-cage `dnsmasq`. None of this is best-effort: if `iptables` or `ip6tables` is missing, a rule fails (a kernel without the `owner` match, for example) or the gateway address cannot be derived, `cage-init.sh` exits (status 5 for IPv6, 6 for IPv4) and `cage start` fails with a pointer to `container logs <name>`. Only a kernel with no IPv6 stack at all skips the IPv6 rules.
+
 ### C. Default-deny packet filtering
 The supervisor installs the egress's netfilter rules before anything else starts:
-- **Default policy**: `iptables -P FORWARD DROP` and `ip6tables -P FORWARD DROP`.
+- **Default policy**: `iptables -P FORWARD DROP` and `ip6tables -P FORWARD DROP`. Both are fatal: the egress does not start if either fails. The IPv6 policy is skipped only when the kernel has no IPv6 stack.
 - **Inspected ports**: every port in `ports.tcp.allow` that is not in `ports.tcp.passthrough` (by default 80 and 443) is redirected to the transparent listener, plain HTTP and TLS alike:
   ```bash
   iptables -t nat -A PREROUTING -p tcp --dport 80  -j REDIRECT --to-ports 8443

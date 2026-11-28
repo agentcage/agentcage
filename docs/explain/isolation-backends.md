@@ -59,6 +59,7 @@ The `apple-container` backend is designed specifically for Apple Silicon Macs ru
 - Instead of running a heavy virtual machine, it leverages Apple's native container virtualization framework to spin up **two lightweight Linux microVMs per cage** (`<name>-cage` and `<name>-egress`).
 - The egress microVM acts as the network router and supervisor, running `dnsmasq` and the egress proxy (`agentcage-egress`), from the same egress image the other backends use.
 - Managed on macOS by a unified agentcage supervisor and launchd daemon.
+- The cage microVM sits on a vmnet subnet with the macOS host, so its init script (`cage-init.sh`) locks its own network down before the workload starts: IPv6 is dropped entirely except loopback, the host gateway is unreachable over TCP and UDP, and only the in-cage `dnsmasq` may send DNS. If any of those rules cannot be installed the cage does not start.
 
 ### Strengths
 - **Native Hardware Isolation**: Each container runs inside its own isolated microVM with a dedicated Linux kernel boundary. Even a kernel exploit inside the cage cannot reach the macOS host kernel.
@@ -70,6 +71,8 @@ The `apple-container` backend is designed specifically for Apple Silicon Macs ru
 - **Mount Path Restrictions**: Host volume mounts must reside under `$HOME`.
 - **Writable Rootfs**: The Apple container runtime does not currently enforce read-only container root filesystems (`read_only: true` is warned).
 - **Port Publishing**: Inbound host ports cannot be published to `127.0.0.1`; local services inside the cage must be accessed via their virtual network IP.
+- **IPv4 Only**: The cage has no IPv6 connectivity, to the internet, the host or other microVMs. Only IPv6 loopback (`::1`) works inside it.
+- **Base Image Needs `iptables` and `ip6tables`**: agentcage installs them on Debian, Ubuntu and Alpine bases. A cage whose image lacks either fails at start with `cage-init` exit status 5 or 6; `container logs <name>` names the missing rule.
 
 ---
 

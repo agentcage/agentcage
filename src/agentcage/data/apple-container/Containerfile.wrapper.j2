@@ -48,6 +48,11 @@ USER root
 # might still work if the binaries are already present in the base.
 # Failure here surfaces as cage-init's "command not found" at boot time,
 # which `container logs` shows clearly.
+#
+# cage-init's stage 0 needs ip6tables as well as iptables and refuses to
+# start the cage without it. Debian's iptables package carries both, and
+# so does Alpine's from 3.19; older Alpine releases ship ip6tables as a
+# package of its own, hence the second, best-effort `apk add`.
 RUN if command -v apt-get >/dev/null 2>&1; then \
         apt-get update -qq \
         && apt-get install -y --no-install-recommends \
@@ -55,7 +60,8 @@ RUN if command -v apt-get >/dev/null 2>&1; then \
             dnsmasq-base \
         && rm -rf /var/lib/apt/lists/* ; \
     elif command -v apk >/dev/null 2>&1; then \
-        apk add --no-cache iproute2 libcap iputils ca-certificates iptables dnsmasq ; \
+        apk add --no-cache iproute2 libcap iputils ca-certificates iptables dnsmasq \
+        && (apk add --no-cache ip6tables || true) ; \
     fi
 
 # CTF F2 (0.22.6): the cage's /etc/resolv.conf defaulted to the apple-

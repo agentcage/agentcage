@@ -9,11 +9,14 @@
 # iptables, no jq, no secrets.
 #
 # Stages:
-#   0. Fail closed: remove the boot-time default route via the vmnet host
-#      gateway, so nothing leaves the cage before stage B, and drop ICMP
-#      redirects for the life of the cage.
+#   0. Fail closed: contain IPv6 inside the cage (nothing but loopback),
+#      remove the boot-time default route via the vmnet host gateway, so
+#      nothing leaves the cage before stage B, and drop ICMP redirects for
+#      the life of the cage.
 #   0'. Lock down the OUTPUT chain: no TCP/UDP to the host gateway, and
 #      UDP :53 only from the in-cage dnsmasq.
+#      Every rule of stages 0 and 0' is fatal: a cage that cannot install
+#      its lockdown does not start (exit 5 for IPv6, 6 for IPv4).
 #   A. Wait for the egress sibling to be ARP-reachable. Apple's container
 #      network plugin is eventually-consistent; without this wait the
 #      `ip route replace default` below can succeed before the L2 path
@@ -31,8 +34,13 @@
 #      cage-cmd.sh — shlex.quote'd host-side so no metacharacter risk).
 #
 # Runs as root with --cap-add CAP_NET_ADMIN granted at container run.
-# CAP_NET_ADMIN is needed for stage 0's `ip route del` and stage B's
-# `ip route replace`; capsh drops it before the workload runs.
+# CAP_NET_ADMIN is needed for stage 0's `ip route del`, the netfilter
+# rules of stages 0 and 0', and stage B's `ip route replace`; capsh drops
+# it before the workload runs.
+#
+# Exit codes: 1 egress sibling missing or unreachable, 2 default route,
+# 3 cage image lacks capsh or a uid-1000 user, 4 dnsmasq, 5 IPv6
+# containment, 6 IPv4 lockdown rules.
 #
 # POSIX sh, not bash — Apple's `container run` execs us directly without
 # a login shell; we must not depend on bash-isms.
@@ -60,7 +68,47 @@ die() { log "FATAL: $1"; exit "${2:-99}"; }
 # /proc/sys is read-only in this microVM, so accept_redirects cannot be
 # switched off; dropping redirects at INPUT, which runs before the kernel
 # acts on one, does the same.
-log "stage 0: removing the boot-time default route until stage B; dropping ICMP redirects"
+#
+# IPv6 goes first. The cage's only legitimate path out is IPv4: stage B's
+# default route, the egress sibling's PREROUTING REDIRECT, the proxy and
+# both dnsmasqs are all IPv4, and dnsmasq strips AAAA answers. Everything
+# below this block (the default route, the host-gateway drops, the UDP
+# :53 owner rule) is IPv4 only, so an IPv6 address on eth0 (apple-
+# container networks can carry an IPv6 prefix, and a link-local address
+# needs no prefix at all) would be a way out, and a way to the host,
+# that none of it covers. So nothing but loopback speaks IPv6 here:
+# policy DROP on all three chains, `lo` accepted. That drops neighbour
+# discovery and router advertisements too, which is the point; no
+# ICMPv6 is needed for a path the cage must not have. The default routes
+# are removed as well, but a router advertisement could put one back, so
+# the netfilter policy is what holds. Policies are set before the `lo`
+# accepts so there is no moment with an open chain.
+#
+# A kernel without an IPv6 stack (`ipv6.disable=1`: neither /proc entry
+# exists) has nothing to contain. Any other kernel must take every rule,
+# or the cage does not start.
+log "stage 0: containing IPv6; removing the boot-time default route until stage B; dropping ICMP redirects"
+if [ -e /proc/net/if_inet6 ] || [ -e /proc/sys/net/ipv6 ]; then
+  command -v ip6tables >/dev/null 2>&1 \
+    || die "ip6tables missing while the kernel has IPv6 — the cage could reach the internet and the host over IPv6, past the egress" 5
+  for chain in OUTPUT INPUT FORWARD; do
+    ip6tables -P "${chain}" DROP \
+      || die "ip6tables ${chain} DROP policy failed — IPv6 is not contained" 5
+  done
+  ip6tables -A OUTPUT -o lo -j ACCEPT \
+    || die "ip6tables loopback OUTPUT ACCEPT failed" 5
+  ip6tables -A INPUT -i lo -j ACCEPT \
+    || die "ip6tables loopback INPUT ACCEPT failed" 5
+  i=0
+  while [ -n "$(ip -6 route show default 2>/dev/null)" ] && [ "$i" -lt 8 ]; do
+    ip -6 route del default 2>/dev/null || true
+    i=$((i + 1))
+  done
+  [ -z "$(ip -6 route show default 2>/dev/null)" ] \
+    || die "failed to remove the boot-time IPv6 default route — CAP_NET_ADMIN missing?" 5
+else
+  log "stage 0: this kernel has no IPv6 stack — nothing to contain"
+fi
 i=0
 while [ -n "$(ip -4 route show default 2>/dev/null)" ] && [ "$i" -lt 8 ]; do
   ip -4 route del default 2>/dev/null || true
@@ -68,16 +116,10 @@ while [ -n "$(ip -4 route show default 2>/dev/null)" ] && [ "$i" -lt 8 ]; do
 done
 [ -z "$(ip -4 route show default 2>/dev/null)" ] \
   || die "failed to remove the boot-time default route via the host gateway — CAP_NET_ADMIN missing?" 2
-if command -v iptables >/dev/null 2>&1; then
-  iptables -A INPUT -p icmp --icmp-type redirect -j DROP \
-    || log "warn: iptables ICMP redirect DROP failed — a redirect could route a destination around the egress"
-else
-  log "warn: iptables missing — ICMP redirects are honoured, so a redirect could route a destination around the egress"
-fi
-if command -v ip6tables >/dev/null 2>&1; then
-  ip6tables -A INPUT -p ipv6-icmp --icmpv6-type redirect -j DROP \
-    || log "warn: ip6tables ICMPv6 redirect DROP failed"
-fi
+command -v iptables >/dev/null 2>&1 \
+  || die "iptables missing — the cage cannot drop ICMP redirects or close its path to the host gateway" 6
+iptables -A INPUT -p icmp --icmp-type redirect -j DROP \
+  || die "iptables ICMP redirect DROP failed — a redirect could route a destination around the egress" 6
 
 #-- Stage 0'. Lock down the OUTPUT chain ---------------------------------
 # Two cage→outside abuse paths get closed here. They are closed before
@@ -114,31 +156,33 @@ _local_ip=$(ip -o -4 addr show eth0 2>/dev/null \
   | awk '/inet / {sub(/\/.*/,"",$4); print $4; exit}')
 _apple_host_gw=$(printf '%s\n' "${_local_ip}" \
   | awk -F. 'NF==4 {print $1"."$2"."$3".1"}')
-if [ -n "${_apple_host_gw}" ] && command -v iptables >/dev/null 2>&1; then
-  log "stage 0': dropping cage→host-gateway ${_apple_host_gw} (all TCP/UDP); restricting outbound UDP :53 to the in-cage dnsmasq uid"
-  iptables -A OUTPUT -d "${_apple_host_gw}" -p tcp -j DROP \
-    || log "warn: iptables TCP DROP rule for ${_apple_host_gw} failed (cage→host SSH/ARD remains reachable)"
-  iptables -A OUTPUT -d "${_apple_host_gw}" -p udp -j DROP \
-    || log "warn: iptables UDP DROP rule for ${_apple_host_gw} failed"
-  # Only the in-cage dnsmasq (acdns, uid 201) may originate UDP :53
-  # to external resolvers. Loopback traffic is allowed first so the
-  # workload's regular `getent` / `socket.gethostbyname` lookups reach
-  # the local dnsmasq on 127.0.0.1:53 — otherwise the uid-owner rule
-  # would catch them too (uid 1000 → dst :53 → DROP) and break all
-  # DNS in the cage. Without the loopback exemption, the only way to
-  # query DNS would be `dig @127.0.0.1` running as acdns, which no
-  # workload does.
-  #
-  # If acdns wasn't created (wrapper image without dnsmasq) the
-  # DROP rule still installs and blocks ALL non-loopback UDP :53 —
-  # safer than leaving the exfil channel open silently.
-  iptables -A OUTPUT -o lo -p udp --dport 53 -j ACCEPT \
-    || log "warn: iptables loopback :53 ACCEPT failed — workload DNS may break"
-  iptables -A OUTPUT -p udp --dport 53 -m owner ! --uid-owner 201 -j DROP \
-    || log "warn: iptables UDP-53 uid-owner DROP failed — workload can DNS-tunnel via direct UDP :53 to any resolver"
-else
-  log "warn: cannot derive apple-vmnet gateway IP or iptables missing — cage→host lockdown skipped"
-fi
+[ -n "${_apple_host_gw}" ] \
+  || die "cannot derive the vmnet host gateway from eth0's IPv4 address — the cage's path to the host cannot be closed" 6
+log "stage 0': dropping cage→host-gateway ${_apple_host_gw} (all TCP/UDP); restricting outbound UDP :53 to the in-cage dnsmasq uid"
+iptables -A OUTPUT -d "${_apple_host_gw}" -p tcp -j DROP \
+  || die "iptables TCP DROP rule for ${_apple_host_gw} failed — the host's services (SSH, ARD) would stay reachable from the cage" 6
+iptables -A OUTPUT -d "${_apple_host_gw}" -p udp -j DROP \
+  || die "iptables UDP DROP rule for ${_apple_host_gw} failed" 6
+# Only the in-cage dnsmasq (acdns, uid 201) may originate UDP :53
+# to external resolvers. Loopback traffic is allowed first so the
+# workload's regular `getent` / `socket.gethostbyname` lookups reach
+# the local dnsmasq on 127.0.0.1:53 — otherwise the uid-owner rule
+# would catch them too (uid 1000 → dst :53 → DROP) and break all
+# DNS in the cage. Without the loopback exemption, the only way to
+# query DNS would be `dig @127.0.0.1` running as acdns, which no
+# workload does.
+#
+# If acdns wasn't created (wrapper image without dnsmasq) the
+# DROP rule still installs and blocks ALL non-loopback UDP :53 —
+# safer than leaving the exfil channel open silently.
+#
+# The owner rule needs the kernel's xt_owner match. Without it the
+# rule fails and the cage stops here: a log line was all that stood
+# between a workload and `dig @1.1.1.1`.
+iptables -A OUTPUT -o lo -p udp --dport 53 -j ACCEPT \
+  || die "iptables loopback :53 ACCEPT failed" 6
+iptables -A OUTPUT -p udp --dport 53 -m owner ! --uid-owner 201 -j DROP \
+  || die "iptables UDP :53 uid-owner DROP failed (xt_owner missing?) — the workload could tunnel DNS to any resolver" 6
 
 #-- Stage A. Wait for egress sibling reachable -----------------------------
 # AGENTCAGE_EGRESS_IP is passed by the backend's `start()` after reading

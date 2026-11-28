@@ -485,9 +485,11 @@ fn cage_init_fails_closed_before_waiting_for_the_egress() {
     let text = cage_init();
     let stage_a = index_of(&text, r#"log "stage A: waiting for egress sibling"#);
     for line in [
+        r#"ip6tables -P "${chain}" DROP"#,
+        "ip6tables -A OUTPUT -o lo -j ACCEPT",
+        "ip -6 route del default",
         "ip -4 route del default",
         "iptables -A INPUT -p icmp --icmp-type redirect -j DROP",
-        "ip6tables -A INPUT -p ipv6-icmp --icmpv6-type redirect -j DROP",
         r#"iptables -A OUTPUT -d "${_apple_host_gw}" -p tcp -j DROP"#,
         r#"iptables -A OUTPUT -d "${_apple_host_gw}" -p udp -j DROP"#,
         "iptables -A OUTPUT -p udp --dport 53 -m owner ! --uid-owner 201 -j DROP",
@@ -501,79 +503,360 @@ fn cage_init_fails_closed_before_waiting_for_the_egress() {
         index_of(&text, "ip route replace default via") > stage_a,
         "stage B still points the route at the egress, after stage A"
     );
+    // None of it is best-effort: a rule that fails stops the cage.
+    let lockdown = &text[index_of(&text, "#-- Stage 0. Fail closed")..stage_a];
+    assert!(
+        !lockdown.contains(r#"log "warn"#),
+        "stages 0 and 0' must die, not warn"
+    );
 }
 
-/// Stage 0 as a standalone script, with `ip` stubbed by a shell function
-/// that reports `routes` boot-time default routes and removes one per
-/// `ip -4 route del default` unless `stuck`. Returns the exit code and
-/// the commands the stubs saw, or `None` when `sh` is unavailable.
-fn run_stage_zero(name: &str, routes: u32, stuck: bool) -> Option<(i32, String)> {
-    if Command::new("sh").arg("-c").arg(":").output().is_err() {
-        eprintln!("skipping: sh is not available");
+/// What the stubbed microVM looks like to stages 0 and 0'.
+#[derive(Clone, Copy)]
+struct Lockdown {
+    /// Whether the kernel has an IPv6 stack (the `/proc` entries exist).
+    ipv6: bool,
+    /// Boot-time default routes per family.
+    routes4: u32,
+    routes6: u32,
+    /// A family (`"-4"` or `"-6"`) whose default route will not go.
+    stuck: Option<&'static str>,
+    /// eth0's IPv4 address, or none at all.
+    local_ip: Option<&'static str>,
+    /// A netfilter command containing this text fails.
+    fail: Option<&'static str>,
+    /// `iptables` or `ip6tables` is not installed.
+    missing: Option<&'static str>,
+}
+
+impl Lockdown {
+    /// A healthy apple-container cage: dual-stack kernel, one boot-time
+    /// default route per family, every tool present and working.
+    const HEALTHY: Self = Self {
+        ipv6: true,
+        routes4: 1,
+        routes6: 1,
+        stuck: None,
+        local_ip: Some("192.168.66.3"),
+        fail: None,
+        missing: None,
+    };
+}
+
+/// Where `tool` is, searched like `sh` would.
+fn find_on_path(tool: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(tool))
+        .find(|candidate| candidate.is_file())
+}
+
+/// Stages 0 and 0' as a standalone script, with `ip`, `iptables` and
+/// `ip6tables` stubbed by shell functions and the two `/proc` paths that
+/// say whether the kernel has IPv6 pointed into a scratch directory.
+/// `PATH` holds nothing but `awk`, so a netfilter tool the host happens
+/// to have cannot stand in for one the case says is missing. Returns the
+/// exit code and the commands the stubs saw, or `None` when `/bin/sh` or
+/// `awk` is unavailable.
+#[cfg(unix)]
+fn run_lockdown(name: &str, case: Lockdown) -> Option<(i32, String)> {
+    let awk = find_on_path("awk").filter(|_| Path::new("/bin/sh").exists());
+    let Some(awk) = awk else {
+        eprintln!("skipping: /bin/sh or awk is not available");
         return None;
-    }
+    };
     let text = cage_init();
     let start = index_of(&text, "#-- Stage 0. Fail closed");
-    let end = index_from(&text, "#-- Stage 0'.", start);
+    let end = index_from(&text, "#-- Stage A. Wait", start);
     let dir = scratch(name);
-    let state = dir.join("routes");
-    let log = dir.join("calls.log");
-    fs::write(&state, routes.to_string()).expect("state");
-    let stubs = r#"set -eu
+    let at = |leaf: &str| dir.join(leaf).display().to_string();
+    let bin = dir.join("bin");
+    fs::create_dir_all(&bin).expect("bin dir");
+    std::os::unix::fs::symlink(awk, bin.join("awk")).expect("awk link");
+    fs::write(dir.join("routes-4"), format!("{}\n", case.routes4)).expect("state");
+    fs::write(dir.join("routes-6"), format!("{}\n", case.routes6)).expect("state");
+    if case.ipv6 {
+        fs::create_dir_all(dir.join("sys-ipv6")).expect("ipv6 marker");
+    }
+    let stages = &text[start..end];
+    assert!(stages.contains("/proc/net/if_inet6") && stages.contains("/proc/sys/net/ipv6"));
+    let stages = stages
+        .replace("/proc/net/if_inet6", &at("if_inet6"))
+        .replace("/proc/sys/net/ipv6", &at("sys-ipv6"));
+    let mut stubs = r#"set -eu
 log() { printf '%s\n' "$*" >&2; }
 die() { log "FATAL: $1"; exit "${2:-99}"; }
 ip() {
-  printf 'ip %s\n' "$*" >> 'LOG'
-  n=$(cat 'STATE')
-  if [ "$*" = "-4 route show default" ]; then
-    if [ "$n" -gt 0 ]; then printf 'default via 192.168.66.1 dev eth0\n'; fi
-  elif [ "$*" = "-4 route del default" ] && [ STUCK = 0 ]; then
-    printf '%s\n' "$((n - 1))" > 'STATE'
-  fi
+  printf 'ip %s\n' "$*" >> 'DIR/calls.log'
+  case "$*" in
+    "-4 route show default"|"-6 route show default")
+      read -r n < "DIR/routes$1"
+      if [ "$n" -gt 0 ]; then printf 'default via gateway dev eth0\n'; fi ;;
+    "-4 route del default"|"-6 route del default")
+      read -r n < "DIR/routes$1"
+      if [ "$1" != 'STUCK' ]; then printf '%s\n' "$((n - 1))" > "DIR/routes$1"; fi ;;
+    "-o -4 addr show eth0")
+      ADDR ;;
+  esac
 }
-iptables() { printf 'iptables %s\n' "$*" >> 'LOG'; }
-ip6tables() { printf 'ip6tables %s\n' "$*" >> 'LOG'; }
+netfilter() {
+  printf '%s\n' "$*" >> 'DIR/calls.log'
+  case "$*" in *'FAIL'*) return 1 ;; esac
+}
 "#
-    .replace("LOG", &log.display().to_string())
-    .replace("STATE", &state.display().to_string())
-    .replace("STUCK", if stuck { "1" } else { "0" });
-    let script = dir.join("stage0.sh");
-    fs::write(&script, format!("{stubs}{}", &text[start..end])).expect("script");
-    let out = Command::new("sh").arg(&script).output().expect("sh runs");
-    let calls = fs::read_to_string(&log).unwrap_or_default();
+    .replace("DIR", &dir.display().to_string())
+    .replace("STUCK", case.stuck.unwrap_or("none"))
+    .replace("FAIL", case.fail.unwrap_or("<no rule fails>"))
+    .replace(
+        "ADDR",
+        &case.local_ip.map_or_else(
+            || ":".to_owned(),
+            |ip| format!("printf '2: eth0    inet {ip}/24 brd + scope global eth0\\n'"),
+        ),
+    );
+    let stub = "TOOL() { netfilter \"TOOL $*\"; }\n";
+    for tool in ["iptables", "ip6tables"] {
+        if case.missing != Some(tool) {
+            stubs.push_str(&stub.replace("TOOL", tool));
+        }
+    }
+    let script = dir.join("lockdown.sh");
+    fs::write(&script, format!("{stubs}{stages}")).expect("script");
+    let out = Command::new("/bin/sh")
+        .arg(&script)
+        .env("PATH", &bin)
+        .output()
+        .expect("sh runs");
+    let calls = fs::read_to_string(dir.join("calls.log")).unwrap_or_default();
     let _ = fs::remove_dir_all(&dir);
     Some((out.status.code().unwrap_or(-1), calls))
 }
 
-/// Every boot-time default route goes, and the redirect drops install.
+/// No POSIX shell to run the stages in.
+#[cfg(not(unix))]
+fn run_lockdown(_name: &str, _case: Lockdown) -> Option<(i32, String)> {
+    None
+}
+
+/// Every boot-time default route goes, for both families, and the whole
+/// lockdown installs: IPv6 closed to everything but loopback, ICMP
+/// redirects dropped, the host gateway unreachable, UDP :53 for acdns
+/// only.
 #[test]
-fn cage_init_stage_zero_removes_every_default_route() {
-    let Some((code, calls)) = run_stage_zero("stage0-removes", 2, false) else {
+fn cage_init_lockdown_installs_every_rule() {
+    let case = Lockdown {
+        routes4: 2,
+        routes6: 2,
+        ..Lockdown::HEALTHY
+    };
+    let Some((code, calls)) = run_lockdown("lockdown-installs", case) else {
         return;
     };
     assert_eq!(code, 0, "{calls}");
-    assert_eq!(
-        calls.matches("ip -4 route del default").count(),
-        2,
-        "{calls}"
-    );
-    assert!(
-        calls.contains("iptables -A INPUT -p icmp --icmp-type redirect -j DROP"),
-        "{calls}"
-    );
-    assert!(
-        calls.contains("ip6tables -A INPUT -p ipv6-icmp --icmpv6-type redirect -j DROP"),
-        "{calls}"
-    );
+    for family in ["-4", "-6"] {
+        assert_eq!(
+            calls
+                .matches(&format!("ip {family} route del default"))
+                .count(),
+            2,
+            "{calls}"
+        );
+    }
+    for rule in [
+        "ip6tables -P OUTPUT DROP",
+        "ip6tables -P INPUT DROP",
+        "ip6tables -P FORWARD DROP",
+        "ip6tables -A OUTPUT -o lo -j ACCEPT",
+        "ip6tables -A INPUT -i lo -j ACCEPT",
+        "iptables -A INPUT -p icmp --icmp-type redirect -j DROP",
+        "iptables -A OUTPUT -d 192.168.66.1 -p tcp -j DROP",
+        "iptables -A OUTPUT -d 192.168.66.1 -p udp -j DROP",
+        "iptables -A OUTPUT -o lo -p udp --dport 53 -j ACCEPT",
+        "iptables -A OUTPUT -p udp --dport 53 -m owner ! --uid-owner 201 -j DROP",
+    ] {
+        assert!(calls.lines().any(|line| line == rule), "{rule:?}\n{calls}");
+    }
+    // IPv6 is closed before anything else happens, and loopback is the
+    // only thing ever accepted.
+    assert!(calls.starts_with("ip6tables -P OUTPUT DROP\n"), "{calls}");
+    for line in calls.lines().filter(|line| line.starts_with("ip6tables")) {
+        assert!(
+            line.ends_with(" DROP") || line.contains(" lo "),
+            "an IPv6 rule that accepts more than loopback: {line}"
+        );
+    }
 }
 
 /// A route that will not go stops the cage instead of starting it open.
 #[test]
-fn cage_init_stage_zero_dies_when_the_route_stays() {
-    let Some((code, calls)) = run_stage_zero("stage0-stuck", 1, true) else {
+fn cage_init_lockdown_dies_when_a_default_route_stays() {
+    for (family, expected) in [("-4", 2), ("-6", 5)] {
+        let case = Lockdown {
+            stuck: Some(family),
+            ..Lockdown::HEALTHY
+        };
+        let Some((code, calls)) = run_lockdown("lockdown-stuck", case) else {
+            return;
+        };
+        assert_eq!(code, expected, "{family}\n{calls}");
+    }
+}
+
+/// Before the fix the only IPv6 rule dropped `ICMPv6` redirects: a cage
+/// whose vmnet network handed it IPv6 reached the internet and the host
+/// over it, past the egress. A kernel with IPv6 and no way to close it
+/// does not get a cage.
+#[test]
+fn cage_init_lockdown_dies_when_ipv6_cannot_be_contained() {
+    let missing = Lockdown {
+        missing: Some("ip6tables"),
+        ..Lockdown::HEALTHY
+    };
+    let Some((code, calls)) = run_lockdown("lockdown-no-ip6tables", missing) else {
         return;
     };
-    assert_eq!(code, 2, "{calls}");
+    assert_eq!(code, 5, "{calls}");
+    assert!(
+        !calls.contains("iptables -A OUTPUT"),
+        "died first:\n{calls}"
+    );
+    for rule in [
+        "ip6tables -P OUTPUT DROP",
+        "ip6tables -P INPUT DROP",
+        "ip6tables -P FORWARD DROP",
+        "ip6tables -A OUTPUT -o lo -j ACCEPT",
+        "ip6tables -A INPUT -i lo -j ACCEPT",
+    ] {
+        let case = Lockdown {
+            fail: Some(rule),
+            ..Lockdown::HEALTHY
+        };
+        let (code, calls) = run_lockdown("lockdown-ip6tables-fails", case).expect("ran above");
+        assert_eq!(code, 5, "{rule:?}\n{calls}");
+    }
+}
+
+/// A kernel booted without IPv6 has nothing to contain, so a missing
+/// ip6tables is not an error there; the IPv4 lockdown still installs.
+#[test]
+fn cage_init_lockdown_skips_ipv6_only_when_the_kernel_has_none() {
+    let case = Lockdown {
+        ipv6: false,
+        missing: Some("ip6tables"),
+        ..Lockdown::HEALTHY
+    };
+    let Some((code, calls)) = run_lockdown("lockdown-no-ipv6", case) else {
+        return;
+    };
+    assert_eq!(code, 0, "{calls}");
+    assert!(!calls.contains("ip6tables"), "{calls}");
+    assert!(!calls.contains("ip -6"), "{calls}");
+    assert!(calls.contains("--uid-owner 201 -j DROP"), "{calls}");
+}
+
+/// Before the fix every IPv4 rule was `|| log "warn…"` and a missing
+/// iptables skipped the block: a kernel without `xt_owner` left direct
+/// UDP :53 open, and the host gateway reachable, behind a log line.
+#[test]
+fn cage_init_lockdown_dies_when_an_ipv4_rule_fails() {
+    let missing = Lockdown {
+        missing: Some("iptables"),
+        ..Lockdown::HEALTHY
+    };
+    let Some((code, calls)) = run_lockdown("lockdown-no-iptables", missing) else {
+        return;
+    };
+    assert_eq!(code, 6, "{calls}");
+    for rule in [
+        "--icmp-type redirect",
+        "-p tcp -j DROP",
+        "192.168.66.1 -p udp -j DROP",
+        "-o lo -p udp --dport 53 -j ACCEPT",
+        "-m owner",
+    ] {
+        let case = Lockdown {
+            fail: Some(rule),
+            ..Lockdown::HEALTHY
+        };
+        let (code, calls) = run_lockdown("lockdown-iptables-fails", case).expect("ran above");
+        assert_eq!(code, 6, "{rule:?}\n{calls}");
+    }
+}
+
+/// Without eth0's address there is no gateway to drop, and the cage used
+/// to carry on with the whole of stage 0' skipped.
+#[test]
+fn cage_init_lockdown_dies_when_the_gateway_cannot_be_derived() {
+    let case = Lockdown {
+        local_ip: None,
+        ..Lockdown::HEALTHY
+    };
+    let Some((code, calls)) = run_lockdown("lockdown-no-gateway", case) else {
+        return;
+    };
+    assert_eq!(code, 6, "{calls}");
+    assert!(!calls.contains("iptables -A OUTPUT -d"), "{calls}");
+}
+
+/// The egress supervisor's IPv6 FORWARD policy as a standalone script.
+/// Returns the exit code and the `ip6tables` calls, or `None` without
+/// `/bin/sh`.
+fn run_egress_ipv6_policy(name: &str, ipv6: bool, works: bool) -> Option<(i32, String)> {
+    if !Path::new("/bin/sh").exists() {
+        eprintln!("skipping: /bin/sh is not available");
+        return None;
+    }
+    let text = supervisor();
+    let start = index_of(&text, "# IPv6 forwarding default-DROP.");
+    let end = index_from(&text, "# Both sysctls below", start);
+    let dir = scratch(name);
+    let at = |leaf: &str| dir.join(leaf).display().to_string();
+    if ipv6 {
+        fs::write(dir.join("if_inet6"), "").expect("ipv6 marker");
+    }
+    let block = &text[start..end];
+    assert!(block.contains("/proc/net/if_inet6") && block.contains("/proc/sys/net/ipv6"));
+    let block = block
+        .replace("/proc/net/if_inet6", &at("if_inet6"))
+        .replace("/proc/sys/net/ipv6", &at("sys-ipv6"));
+    let stubs = r#"set -eu
+log() { printf '%s\n' "$*" >&2; }
+die() { log "FATAL: $1"; exit "${2:-99}"; }
+ip6tables() { printf 'ip6tables %s\n' "$*" >> 'LOG'; return STATUS; }
+"#
+    .replace("LOG", &at("calls.log"))
+    .replace("STATUS", if works { "0" } else { "1" });
+    let script = dir.join("ipv6-policy.sh");
+    fs::write(&script, format!("{stubs}{block}")).expect("script");
+    let out = Command::new("/bin/sh")
+        .arg(&script)
+        .output()
+        .expect("sh runs");
+    let calls = fs::read_to_string(dir.join("calls.log")).unwrap_or_default();
+    let _ = fs::remove_dir_all(&dir);
+    Some((out.status.code().unwrap_or(-1), calls))
+}
+
+/// The egress drops IPv6 forwarding or does not start. The policy used
+/// to be `|| log "warn…"`: where it failed, a cage with an IPv6 route
+/// through the egress was forwarded with no proxy in the way.
+#[test]
+fn supervisor_dies_when_ipv6_forwarding_cannot_be_dropped() {
+    let Some((code, calls)) = run_egress_ipv6_policy("egress-v6-ok", true, true) else {
+        return;
+    };
+    assert_eq!((code, calls.as_str()), (0, "ip6tables -P FORWARD DROP\n"));
+    let (code, calls) = run_egress_ipv6_policy("egress-v6-fails", true, false).expect("ran above");
+    assert_eq!(code, 18, "{calls}");
+    // No IPv6 stack: nothing to forward, and ip6tables is not asked.
+    let (code, calls) = run_egress_ipv6_policy("egress-no-v6", false, false).expect("ran above");
+    assert_eq!((code, calls.as_str()), (0, ""));
+    // Applied before the ready marker the backends wait for.
+    let text = supervisor();
+    assert!(
+        index_of(&text, "ip6tables -P FORWARD DROP \\\n")
+            < index_of(&text, "\ntouch /var/log/agentcage/ready\n")
+    );
 }
 
 /// The egress never sends an ICMP redirect: on apple-container one would
