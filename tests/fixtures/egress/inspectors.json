@@ -498,7 +498,7 @@
           "expect": [
             "a..b.net",
             "example.com",
-            "trailing.org."
+            "trailing.org"
           ]
         },
         {
@@ -514,24 +514,12 @@
         {
           "op": "inspect",
           "host": "example.com.",
-          "expect": {
-            "inspector": "domain",
-            "action": "block",
-            "reason": "domain not in allowlist: example.com.",
-            "severity": "error",
-            "metadata": {}
-          }
+          "expect": null
         },
         {
           "op": "inspect",
           "host": "trailing.org",
-          "expect": {
-            "inspector": "domain",
-            "action": "block",
-            "reason": "domain not in allowlist: trailing.org",
-            "severity": "error",
-            "metadata": {}
-          }
+          "expect": null
         },
         {
           "op": "inspect",
@@ -589,7 +577,7 @@
         {
           "op": "matches",
           "host": "example.com.",
-          "expect": false
+          "expect": true
         },
         {
           "op": "matches",
@@ -609,12 +597,12 @@
         {
           "op": "matches_baseline",
           "host": "trailing.org",
-          "expect": false
+          "expect": true
         },
         {
           "op": "matches_baseline",
           "host": "x.trailing.org",
-          "expect": false
+          "expect": true
         }
       ]
     },
@@ -657,7 +645,13 @@
         {
           "op": "inspect",
           "host": "evil.com.",
-          "expect": null
+          "expect": {
+            "inspector": "domain",
+            "action": "block",
+            "reason": "domain in blocklist: evil.com.",
+            "severity": "error",
+            "metadata": {}
+          }
         },
         {
           "op": "inspect",
@@ -1030,7 +1024,7 @@
       ]
     },
     {
-      "name": "expires keys are dot-stripped, baseline is not",
+      "name": "expires keys and baseline entries are both dot-stripped",
       "inspector": "domain",
       "now": "2026-08-30T14:20:00+00:00",
       "steps": [
@@ -1049,7 +1043,13 @@
         {
           "op": "inspect",
           "host": "a.com.",
-          "expect": null
+          "expect": {
+            "inspector": "domain",
+            "action": "block",
+            "reason": "domain allowlist entry expired: a.com (was allowed until its TTL elapsed)",
+            "severity": "error",
+            "metadata": {}
+          }
         },
         {
           "op": "inspect",
@@ -1057,7 +1057,7 @@
           "expect": {
             "inspector": "domain",
             "action": "block",
-            "reason": "domain not in allowlist: a.com",
+            "reason": "domain allowlist entry expired: a.com (was allowed until its TTL elapsed)",
             "severity": "error",
             "metadata": {}
           }

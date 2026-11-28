@@ -20,11 +20,14 @@
 //! everywhere, with the state behind one lock.
 //!
 //! Matching is by suffix label: `example.com` covers the apex and every
-//! subdomain, there is no wildcard syntax, and a request host's trailing
-//! dot is *not* stripped for the inspector check (`example.com.` does not
-//! match `example.com`), while grant lookups and the baseline/grant-only
-//! helpers do strip it. Both quirks are the replaced implementation's and
-//! are kept.
+//! subdomain, and there is no wildcard syntax. Case and trailing dots do
+//! not count: a host is ASCII-lowercased and its trailing dots stripped
+//! before it is matched, and so is every baseline entry, so
+//! `Example.COM.` and `example.com` are one name in both modes. (The
+//! replaced implementation kept a request host's trailing dot, which let
+//! `blocked.example.` past a blocklist.) Lowercasing a host is ASCII-only
+//! on purpose: a non-ASCII host never folds onto an ASCII entry, and the
+//! request pipeline refuses such a host before it gets here.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -49,7 +52,7 @@ pub struct DomainConfig {
     /// `"allowlist"`, `"blocklist"`, or whatever the legacy `mode:` key
     /// held (`None` when absent). Anything but the first two default-denies.
     mode: Option<String>,
-    /// Lowercased baseline entries (not trailing-dot-stripped).
+    /// Lowercased, trailing-dot-stripped baseline entries.
     baseline: BTreeSet<String>,
     /// Lowercased, trailing-dot-stripped domain → raw `expires_at`.
     expires: HashMap<String, String>,
@@ -142,7 +145,8 @@ impl DomainConfig {
     }
 }
 
-/// `{d.lower() for d in config[key]}`.
+/// `config[key]` as a set, each entry in the form hosts are matched in:
+/// lowercased, trailing dots stripped.
 fn lowered_list(map: &Mapping, key: &str) -> Result<BTreeSet<String>, String> {
     let Some(Value::Sequence(items)) = map.get(key) else {
         return Err(format!("domains.{key} must be a list of domain names"));
@@ -150,7 +154,7 @@ fn lowered_list(map: &Mapping, key: &str) -> Result<BTreeSet<String>, String> {
     items
         .iter()
         .map(|v| match v {
-            Value::String(s) => Ok(s.to_lowercase()),
+            Value::String(s) => Ok(normalise(s)),
             _ => Err(format!("domains.{key} entries must be strings")),
         })
         .collect()
@@ -159,6 +163,12 @@ fn lowered_list(map: &Mapping, key: &str) -> Result<BTreeSet<String>, String> {
 /// `domain.lower().rstrip(".")`, the grant-key normalisation.
 fn normalise(domain: &str) -> String {
     domain.to_lowercase().trim_end_matches('.').to_owned()
+}
+
+/// A request host as it is matched: ASCII-lowercased (never Unicode case
+/// folding, which maps U+212A to `k`), trailing dots stripped.
+fn host_key(host: &str) -> String {
+    host.trim_end_matches('.').to_ascii_lowercase()
 }
 
 /// Every suffix of `host` split on `.`, longest first:
@@ -218,12 +228,12 @@ impl State {
     }
 
     fn matches(&self, host: &str) -> bool {
-        let host = host.to_lowercase();
+        let host = host_key(host);
         suffixes(&host).any(|s| self.in_domain_set(s))
     }
 
     fn matched_expired(&self, host: &str, now: Timestamp) -> Option<String> {
-        let host = host.to_lowercase();
+        let host = host_key(host);
         let mut expired_longest = None;
         for suffix in suffixes(&host) {
             if !self.in_domain_set(suffix) {
@@ -385,6 +395,23 @@ impl DomainInspector {
                 "no domain allowlist configured (default-deny): {host}"
             )),
         }
+    }
+
+    /// In blocklist mode, the block verdict for `name` when it is on the
+    /// list; `None` otherwise and in every other mode. For a name a flow
+    /// carries beside its request host (the TLS SNI of a request that
+    /// names only an address).
+    #[must_use]
+    pub fn blocklist_verdict(&self, name: &str) -> Option<Verdict> {
+        let state = self.read();
+        (state.config.mode.as_deref() == Some("blocklist") && state.matches(name)).then(|| {
+            Verdict::new(
+                NAME,
+                Action::Block,
+                format!("domain in blocklist: {name}"),
+                Severity::Error,
+            )
+        })
     }
 
     // ── Grants ───────────────────────────────────────────────

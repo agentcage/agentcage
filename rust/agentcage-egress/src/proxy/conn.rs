@@ -294,7 +294,8 @@ pub(crate) async fn exchange<H: FlowHandler>(
         tls,
         host: req.host.clone(),
         port: req.port,
-        sni: upstream_sni(conn, &req),
+        // In the host's spelling, whichever of the two it came from.
+        sni: upstream_sni(conn, &req).map(|sni| super::canonical_host(&sni).unwrap_or(sni)),
         alpn: offers,
         epoch: handler.upstream_epoch(),
     };

@@ -51,7 +51,7 @@ use crate::policy::{CONTENT_TYPE, ControlRequest};
 use crate::proxy::{
     BodyBudget, ConnInfo, ConnectDecision, ConnectTarget, Direction, FlowEnd, FlowHandler, Refusal,
     RequestAction, Reservation, ResponseStream, TransportSettings, UpstreamError, WsMessage,
-    WsVerdict, make_response, parse_authority, retarget_to_host,
+    WsVerdict, canonical_host, make_response, parse_authority, retarget_to_host,
 };
 use crate::text;
 use crate::text::bounds::Decoded;
@@ -552,6 +552,67 @@ impl Pipeline {
         resp
     }
 
+    /// Step 5, second half: put `req.host` in its one canonical spelling
+    /// ([`canonical_host`]) before anything judges, counts, records or
+    /// dials it, and refuse a host that has none. It runs after the
+    /// re-target, where every listener and protocol path has settled on
+    /// its host. The `Host` header is not touched: the upstream sees the
+    /// name as the client wrote it.
+    fn canonicalise_host(
+        &self,
+        req: &mut Request,
+        direction: AuditDirection,
+        live: &Live,
+    ) -> Option<Response> {
+        if let Some(host) = canonical_host(&req.host) {
+            req.host = host;
+            return None;
+        }
+        let reason = format!(
+            "invalid request host {}: a host must be an IP address or a DNS name of ASCII \
+             letters, digits, '-' and '_' (an internationalised name is sent as punycode)",
+            quote_text(&req.host)
+        );
+        record(
+            req,
+            direction,
+            Decision::Blocked,
+            "invalid request host",
+            &[],
+        )
+        .emit(&*self.engine.audit, live.log_allowed);
+        Some(json_response(400, block_body(true, &reason, &req.host)))
+    }
+
+    /// Blocklist mode judges names, and a TLS request without a `Host`
+    /// header leaves the destination address as its host while the
+    /// upstream handshake still carries the client's SNI: judge that name
+    /// too. Allowlist mode needs nothing here (the address itself has to
+    /// be allowed).
+    fn sni_blocklisted(&self, conn: &ConnInfo, req: &mut Request, live: &Live) -> Option<Response> {
+        if conn.direction() == Direction::Inbound {
+            return None;
+        }
+        req.host.parse::<std::net::IpAddr>().ok()?;
+        let sni = conn.sni.as_deref().filter(|s| !s.is_empty())?;
+        let name = canonical_host(sni).unwrap_or_else(|| sni.to_ascii_lowercase());
+        let verdict = live.chain.domain().blocklist_verdict(&name)?;
+        Some(self.blocked(live, req, AuditDirection::Outbound, "", &[verdict]))
+    }
+
+    /// Everything that judges the request by its host alone, once the
+    /// host is settled: its canonical spelling, steps 6 and 7, and the
+    /// blocklist's look at the SNI.
+    fn host_checks(&self, conn: &ConnInfo, req: &mut Request, live: &Live) -> Option<Response> {
+        if let Some(resp) = self.canonicalise_host(req, audit_direction(conn), live) {
+            return Some(resp);
+        }
+        if let Some(resp) = self.host_gates(req, live) {
+            return Some(resp);
+        }
+        self.sni_blocklisted(conn, req, live)
+    }
+
     /// Steps 6 and 7: the per-host rate limit and the rebind backstop.
     fn host_gates(&self, req: &Request, live: &Live) -> Option<Response> {
         let engine = &self.engine;
@@ -615,7 +676,8 @@ impl Pipeline {
             // Step 5: follow the Host name, keep the destination port.
             retarget_to_host(req);
         }
-        if let Some(resp) = self.host_gates(req, &live) {
+        // One spelling of the host from here on, for every gate below.
+        if let Some(resp) = self.host_checks(conn, req, &live) {
             return Ok(RequestAction::Respond(resp));
         }
         // Step 8: injection policy (no mutation), then step 9: the

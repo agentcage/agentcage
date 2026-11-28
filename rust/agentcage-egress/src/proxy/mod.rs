@@ -793,6 +793,35 @@ pub fn host_port(scheme: &str, host: &str, port: u16) -> String {
     }
 }
 
+/// The one spelling of a request host that every gate, the inspectors,
+/// the rate-limit key, injection matching, the upstream connection (its
+/// SNI and certificate name included) and the audit record use: ASCII
+/// lowercase, trailing dots stripped, an IPv6 literal in its canonical
+/// text. `None` for anything that is neither an IP literal nor a DNS name
+/// of non-empty labels over `[a-z0-9_-]` (at most 63 bytes each, 253 in
+/// all): a non-ASCII or control byte is refused, never case-folded, so no
+/// two gates can read one request as two names. An internationalised name
+/// arrives as punycode, which passes.
+#[must_use]
+pub fn canonical_host(host: &str) -> Option<String> {
+    let name = host.trim_end_matches('.');
+    if let Ok(ip) = name.parse::<std::net::IpAddr>() {
+        return Some(ip.to_string());
+    }
+    if name.is_empty() || name.len() > 253 {
+        return None;
+    }
+    name.split('.')
+        .all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        })
+        .then(|| name.to_ascii_lowercase())
+}
+
 /// Re-target an outbound request to the name in its `Host` header, keeping
 /// the destination port (a port in the header is ignored), and rewrite an
 /// existing `Host` header to `host[:port]` to match — what setting the
@@ -964,6 +993,38 @@ mod tests {
         assert_eq!(parse_authority("[::1]"), ("::1".into(), None));
         assert_eq!(parse_authority("::1"), ("::1".into(), None));
         assert_eq!(parse_authority("a:b"), ("a:b".into(), None));
+    }
+
+    #[test]
+    fn canonical_hosts_are_lowercase_dotless_and_ascii_only() {
+        let ok = |h: &str| canonical_host(h);
+        assert_eq!(ok("Example.COM").as_deref(), Some("example.com"));
+        assert_eq!(ok("example.com.").as_deref(), Some("example.com"));
+        assert_eq!(ok("EXAMPLE.com...").as_deref(), Some("example.com"));
+        assert_eq!(
+            ok("xn--bcher-kva.example").as_deref(),
+            Some("xn--bcher-kva.example")
+        );
+        assert_eq!(
+            ok("_srv.my_host.example").as_deref(),
+            Some("_srv.my_host.example")
+        );
+        // Address literals, IPv6 in one spelling.
+        assert_eq!(ok("127.0.0.1").as_deref(), Some("127.0.0.1"));
+        assert_eq!(ok("127.0.0.1.").as_deref(), Some("127.0.0.1"));
+        assert_eq!(ok("0:0:0:0:0:0:0:1").as_deref(), Some("::1"));
+        assert_eq!(ok("2001:DB8::A").as_deref(), Some("2001:db8::a"));
+        // Refused, not folded: U+212A lowercases to an ASCII `k`.
+        assert_eq!(ok("bloc\u{212a}ed.example"), None);
+        assert_eq!(ok("b\u{fc}cher.example"), None);
+        for bad in [
+            "", ".", "a..b", ".a", "a b", "a\tb", "a\0b", "a/b", "a@b", "a:b", "[::1]", "a%2eb",
+        ] {
+            assert_eq!(ok(bad), None, "{bad:?}");
+        }
+        assert_eq!(ok(&"a".repeat(64)), None);
+        assert!(ok(&"a".repeat(63)).is_some());
+        assert_eq!(ok(&vec!["a".repeat(63); 4].join(".")), None);
     }
 
     #[test]
