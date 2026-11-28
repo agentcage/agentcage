@@ -403,7 +403,15 @@ async fn stream<H: FlowHandler>(
     let mut req_budget = super::budget::Reservation::new(&shared.budget);
     let mut resp_budget = super::budget::Reservation::new(&shared.budget);
     let mut refused_body = false;
+    // The same rule as the HTTP/1 request line: `:path` is origin-form,
+    // or `*` on OPTIONS. The codec refuses most other paths itself, but
+    // lets `?query` and `*` on any method through.
+    let path = parts.uri.path_and_query().map_or("/", |p| p.as_str());
     let answer = match read_body(&mut body, max, declared, &mut req_budget).await {
+        Ok(_) if !conn::valid_path(&method, path) => Answer::Whole(conn::error_response(
+            400,
+            &format!("Bad HTTP request path: {path:?}"),
+        )),
         Ok(body) => {
             let req = request_from_h2(&parts, body, &conn);
             match conn::exchange(&shared, &conn, req, &offers, &mut resp_budget).await {

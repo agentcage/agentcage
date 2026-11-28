@@ -815,7 +815,7 @@ async fn reverse<H: FlowHandler>(shared: Arc<Shared<H>>, mut info: ConnInfo, mut
     }
 }
 
-fn error_response(status: u16, message: &str) -> Response {
+pub(crate) fn error_response(status: u16, message: &str) -> Response {
     let mut resp = super::make_response(
         status,
         &[("Connection", "close"), ("Content-Type", "text/plain")],
@@ -876,6 +876,15 @@ fn absolute_form(target: &str) -> Option<(&str, &str)> {
     let valid = chars.next().is_some_and(|c| c.is_ascii_alphabetic())
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
     valid.then_some((scheme, rest))
+}
+
+/// Whether `path` is a request path the pipeline accepts: origin-form
+/// (`/a?b`), or `*` on `OPTIONS`. Anything else would change what
+/// [`Request::url`] names once it is appended to the host: `@evil/x`
+/// turns the host into userinfo, `:81/x` adds a port, `.evil/x` extends
+/// the name.
+pub(crate) fn valid_path(method: &str, path: &str) -> bool {
+    path.starts_with('/') || (path == "*" && method.eq_ignore_ascii_case("OPTIONS"))
 }
 
 /// What the next HTTP/1 request on a connection turned out to be.
@@ -961,6 +970,11 @@ async fn next_request<H: FlowHandler>(
             return Next::Close;
         }
     };
+    if !valid_path(&parsed.method, &path) {
+        let msg = format!("Bad HTTP request line: {:?}", parsed.target);
+        reply(client, &error_response(400, &msg), "GET").await;
+        return Next::Close;
+    }
     let mut req = Request {
         method: parsed.method,
         scheme,

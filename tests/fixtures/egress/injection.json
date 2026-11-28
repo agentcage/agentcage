@@ -1672,7 +1672,7 @@
    }
   },
   {
-   "name": "inject/host-placeholder-retargets",
+   "name": "inject/host-placeholder-fails-closed",
    "op": "inject",
    "rules": [
     {
@@ -1700,23 +1700,7 @@
     "port": 443
    },
    "expect": {
-    "names": [
-     "TENANT"
-    ],
-    "request": {
-     "method": "POST",
-     "scheme": "https",
-     "host": "tenant0a1b2c3d4e5f.example.com",
-     "port": 443,
-     "path": "/v1/data",
-     "headers": [
-      [
-       "Host",
-       "tenant0a1b2c3d4e5f.example.com"
-      ]
-     ],
-     "body": ""
-    }
+    "error": "ValueError"
    }
   },
   {

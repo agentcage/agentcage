@@ -2059,6 +2059,151 @@ async fn a_client_that_goes_away_stops_the_upstream_read() {
     assert!(sent > 0 && sent < 256 << 20, "{sent}");
 }
 
+// ── Request targets and URL injection ────────────────────────
+
+/// A pipeline with one `inject_body` rule: `placeholder` for [`SECRET`]
+/// on `localhost`.
+fn url_injecting_pipeline(placeholder: &str) -> (Arc<agentcage_egress::flow::Pipeline>, Sink) {
+    let extra = format!(
+        "secret_injection:\n  rules:\n    - env: TEST_TOKEN\n      placeholder: \"{placeholder}\"\n      inject_to: [localhost]\n      inject_body: true\n"
+    );
+    let (handler, sink, _) = pipeline_with(
+        false,
+        false,
+        &extra,
+        Arc::new(agentcage_egress::inspect::chain::NoPlugins),
+    );
+    (handler, sink)
+}
+
+/// `GET @host:port/… HTTP/1.1` with `Host: localhost` used to be judged
+/// as a request to `localhost` and then, once URL injection re-parsed
+/// `http://localhost@host:port/…`, sent with the real secret to
+/// `host:port`. A request target that is not origin-form is now a 400 on
+/// every listener, and nothing reaches either upstream.
+#[tokio::test]
+async fn a_request_target_that_would_re_target_the_request_is_a_400() {
+    let root = test_root();
+    let up = mock(Kind::Plain, &root).await;
+    let other = mock(Kind::Plain, &root).await;
+    let (p, q) = (up.addr.port(), other.addr.port());
+    let (handler, sink) = url_injecting_pipeline(PLACEHOLDER);
+    let eg = egress(handler, &root, vec![p, q], 1 << 20, None).await;
+    *eg.original_dst.lock().unwrap() = up.addr;
+    let targets = [
+        format!("@127.0.0.1:{q}/collect?x={PLACEHOLDER}"),
+        format!(".evil.example:{q}/collect?x={PLACEHOLDER}"),
+        format!("collect?x={PLACEHOLDER}"),
+        // `*` is for OPTIONS only.
+        "*".to_string(),
+    ];
+    for listener in [eg.regular, eg.transparent] {
+        for target in &targets {
+            let mut s = TcpStream::connect(listener).await.unwrap();
+            let (head, body) = roundtrip(
+                &mut s,
+                format!("GET {target} HTTP/1.1\r\nHost: localhost:{p}\r\n\r\n").as_bytes(),
+            )
+            .await;
+            assert!(head.starts_with("HTTP/1.1 400"), "{target}: {head}");
+            assert!(!String::from_utf8_lossy(&body).contains(SECRET));
+            // The connection is closed after the refusal.
+            let mut rest = Vec::new();
+            assert_eq!(s.read_to_end(&mut rest).await.unwrap_or(0), 0, "{target}");
+        }
+    }
+    assert_eq!(up.accepted.load(Ordering::SeqCst), 0);
+    assert_eq!(other.accepted.load(Ordering::SeqCst), 0);
+    assert!(!sink.text().contains(SECRET));
+
+    // Control: origin-form is injected and relayed (the echo comes back
+    // with the secret redacted to its placeholder).
+    let mut s = TcpStream::connect(eg.regular).await.unwrap();
+    let (head, body) = roundtrip(
+        &mut s,
+        format!("GET /collect?x={PLACEHOLDER} HTTP/1.1\r\nHost: localhost:{p}\r\n\r\n").as_bytes(),
+    )
+    .await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert!(
+        String::from_utf8_lossy(&body).starts_with(&format!("GET /collect?x={PLACEHOLDER} ")),
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(up.accepted.load(Ordering::SeqCst), 1);
+    assert_eq!(other.accepted.load(Ordering::SeqCst), 0);
+    assert!(sink.text().contains("TEST_TOKEN"), "{}", sink.text());
+}
+
+/// The same rule for an HTTP/2 `:path`. The codec already refuses a path
+/// that starts with anything but `/`, `?` or `#` (`@evil.example/…` is a
+/// stream error, and the client library cannot even send it); what it
+/// lets through, a path with no leading `/` and `*` on any method, is a
+/// 400.
+#[tokio::test]
+async fn an_h2_path_that_is_not_origin_form_is_a_400() {
+    let root = test_root();
+    let up = mock(Kind::Tls(&[b"h2"]), &root).await;
+    let (handler, sink) = url_injecting_pipeline(PLACEHOLDER);
+    let eg = egress(handler, &root, vec![up.addr.port()], 1 << 20, None).await;
+    *eg.original_dst.lock().unwrap() = up.addr;
+    let tcp = TcpStream::connect(eg.transparent).await.unwrap();
+    let tls = client_tls(&eg.ca, &[b"h2"])
+        .connect(sn("localhost"), tcp)
+        .await
+        .unwrap();
+    let (sender, conn) = h2::client::handshake(tls).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    for path in [format!("?x={PLACEHOLDER}"), "*".to_string()] {
+        let mut sender = sender.clone().ready().await.unwrap();
+        let mut parts = http::uri::Parts::default();
+        parts.scheme = Some(http::uri::Scheme::HTTPS);
+        parts.authority = Some(format!("localhost:{}", up.addr.port()).parse().unwrap());
+        parts.path_and_query = Some(path.parse().unwrap());
+        let req = http::Request::builder()
+            .method("GET")
+            .uri(http::Uri::from_parts(parts).unwrap())
+            .body(())
+            .unwrap();
+        let (resp, _) = sender.send_request(req, true).unwrap();
+        let resp = resp.await.unwrap();
+        assert_eq!(resp.status().as_u16(), 400, "{path}");
+    }
+    assert_eq!(up.accepted.load(Ordering::SeqCst), 0);
+    assert!(!sink.text().contains(SECRET));
+}
+
+/// A placeholder in the host name: the request was judged as the
+/// placeholder host, so injection fails it (502, `internal_error`)
+/// instead of sending it to the host the value names.
+#[tokio::test]
+async fn a_placeholder_in_the_host_fails_the_request() {
+    let root = test_root();
+    let up = mock(Kind::Plain, &root).await;
+    let p = up.addr.port();
+    let (handler, sink) = url_injecting_pipeline("tenantph");
+    let eg = egress(handler, &root, vec![p], 1 << 20, None).await;
+    let mut s = TcpStream::connect(eg.regular).await.unwrap();
+    let (head, body) = roundtrip(
+        &mut s,
+        format!(
+            "GET http://tenantph.localhost:{p}/v1?t=tenantph HTTP/1.1\r\nHost: tenantph.localhost:{p}\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await;
+    let body = String::from_utf8_lossy(&body);
+    assert!(head.starts_with("HTTP/1.1 502"), "{head}");
+    assert!(body.contains("change the request's destination"), "{body}");
+    assert!(!body.contains(SECRET), "{body}");
+    let audit = sink.text();
+    assert!(audit.contains("internal_error"), "{audit}");
+    assert!(!audit.contains(SECRET), "{audit}");
+    assert_eq!(up.accepted.load(Ordering::SeqCst), 0);
+}
+
 // ── Upstream pooling and TLS resumption ──────────────────────
 
 /// One HTTP/1 request in a fresh `CONNECT` tunnel (a fresh client
