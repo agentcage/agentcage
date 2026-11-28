@@ -306,7 +306,8 @@ impl ResponseStream for PipelineStream {
 }
 
 /// Redact the response head with `forms`, as the buffered path redacts
-/// headers.
+/// the headers and the HTTP/1 reason phrase.
 pub(super) fn redact_head(head: &mut Response, forms: &[Arc<SecretForms>]) {
     let _ = crate::inject::Injector::redact_headers_with(&mut head.headers, forms);
+    let _ = crate::inject::Injector::redact_reason_with(&mut head.reason, forms);
 }

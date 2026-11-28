@@ -214,7 +214,7 @@ secret_injection:
 - **`inject_body`** *(boolean, default: false)*: Also replace the placeholder in the URL's path and query, in every header and in the body. Injection never changes where the request goes: a placeholder in the host name is not replaced, and the request fails with a `502`. A rewritten body is sent without `Content-Encoding` and with a corrected `Content-Length`.
 - **`transform`** *(string, optional)*: `google-jwt-bearer` turns a Google service-account key into short-lived OAuth access tokens: the egress signs an RS256 JWT, exchanges it at `transform_config.audience` (default `https://oauth2.googleapis.com/token`) for `transform_config.scopes`, caches the token until `refresh_margin` seconds (default 300) before it expires, mints at most `mint_rate_per_hour` (default 60) tokens an hour, and injects the token instead of the key. Minted tokens are redacted like the key itself.
 
-Setting a header collapses its duplicates into one comma-joined value. Every real value (and every live minted token) is redacted back to its placeholder in responses, WebSocket messages, the capture file and the audit log, including its percent-encoded, JSON-escaped and base64 forms.
+Setting a header collapses its duplicates into one comma-joined value. Every real value (and every live minted token) is redacted back to its placeholder in responses, WebSocket messages, the capture file and the audit log, including its percent-encoded, JSON-escaped, HTML-escaped and base64 forms (see [Architecture](../explain/architecture.md#f-secret-injection-and-redaction) for exactly what is matched). A rule whose value is too long for its encoded forms to be matched (tens of kilobytes) is not loaded, with a log line.
 
 ---
 

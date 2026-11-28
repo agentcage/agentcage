@@ -1148,3 +1148,488 @@ fn a_compressed_request_body_is_read_in_every_member() {
     assert!(inj.check_injection_policy(&req).is_err());
     assert!(inj.inject_request(&mut req).is_err());
 }
+
+// ── Forms honest upstreams produce (short Basic secrets, wrapped ──
+// ── base64, the reason phrase, HTML references) ──────────────────
+
+/// A response with `body`.
+fn body_response(body: &[u8]) -> Response {
+    Response {
+        status: 200,
+        body: body.to_vec(),
+        ..Response::default()
+    }
+}
+
+/// A request to `host` carrying `Authorization: Basic base64(credential)`.
+fn basic_request(host: &str, credential: &str) -> Request {
+    bearer_request(
+        host,
+        "/",
+        &format!("Basic {}", b64_encode_std(credential.as_bytes())),
+    )
+}
+
+/// A secret shorter than the base64 minimum, echoed inside the Basic
+/// credential it was injected into (an httpbin-style `/headers` body), is
+/// redacted: the injector remembers the credentials it sent.
+#[test]
+fn a_short_secret_echoed_in_a_basic_credential_is_redacted_in_the_body() {
+    let ph = "agentcage:secret:PW:00ff";
+    let inj = Injector::with_rules(vec![Rule::new("PW", ph, "hunter2", &["example.com"])], &[]);
+    let sent = b64_encode_std(b"user:hunter2");
+    let redacted = b64_encode_std(format!("user:{ph}").as_bytes());
+    let echo = format!("{{\"headers\": {{\"Authorization\": \"Basic {sent}\"}}}}");
+
+    // Nothing was sent yet: base64 of a 7-byte value is not looked for.
+    let mut resp = body_response(echo.as_bytes());
+    assert!(inj.redact_response(&mut resp).unwrap().is_empty());
+
+    let mut req = basic_request("api.example.com", &format!("user:{ph}"));
+    assert_eq!(inj.inject_request(&mut req).unwrap(), ["PW"]);
+    assert_eq!(
+        req.headers.get("authorization").unwrap(),
+        format!("Basic {sent}")
+    );
+
+    let mut resp = body_response(echo.as_bytes());
+    assert_eq!(inj.redact_response(&mut resp).unwrap(), ["PW"]);
+    assert_eq!(
+        String::from_utf8(resp.body).unwrap(),
+        format!("{{\"headers\": {{\"Authorization\": \"Basic {redacted}\"}}}}")
+    );
+
+    // Unpadded, in a WebSocket frame; in an audit string; in a header of
+    // another name; and streamed.
+    let padded = b64_encode_std(b"u1:hunter2");
+    assert!(padded.ends_with('='));
+    let mut req = basic_request("api.example.com", &format!("u1:{ph}"));
+    inj.inject_request(&mut req).unwrap();
+    let unpadded = padded.trim_end_matches('=');
+    let (frame, names) = inj.redact_ws_content(format!("auth {unpadded} end").as_bytes());
+    assert_eq!(names, ["PW"]);
+    let frame = String::from_utf8(frame).unwrap();
+    let want = b64_encode_std(format!("u1:{ph}").as_bytes());
+    assert_eq!(frame, format!("auth {} end", want.trim_end_matches('=')));
+    assert_eq!(
+        inj.redact_str(&format!("Basic {sent}")),
+        format!("Basic {redacted}")
+    );
+    let mut resp = body_response(b"");
+    resp.headers.add("X-Echo", sent.as_str());
+    assert_eq!(inj.redact_response(&mut resp).unwrap(), ["PW"]);
+    assert_eq!(resp.headers.get("x-echo").unwrap(), redacted);
+    let mut rng = Rng(0x1234_5678_9abc_def1);
+    for body in [
+        echo.clone(),
+        format!("{sent}\n{padded}\n"),
+        format!("a {sent}{sent} b"),
+    ] {
+        assert!(assert_stream_equivalent(
+            &inj,
+            &Headers::new(),
+            body.as_bytes(),
+            &mut rng
+        ));
+    }
+
+    // The request as capture records it is put back too.
+    let mut req = basic_request("api.example.com", "user:hunter2");
+    assert_eq!(inj.redact_request(&mut req).unwrap(), ["PW"]);
+    assert_eq!(
+        req.headers.get("authorization").unwrap(),
+        format!("Basic {redacted}")
+    );
+
+    // A credential that was never sent is not looked for.
+    let other = b64_encode_std(b"nobody:hunter2");
+    let mut resp = body_response(other.as_bytes());
+    assert!(inj.redact_response(&mut resp).unwrap().is_empty());
+}
+
+/// The remembered credentials are bounded, most recent kept, and follow
+/// an unchanged rule across a reload.
+#[test]
+fn remembered_basic_credentials_are_bounded_and_survive_a_reload() {
+    let cfg = agentcage_core::yaml::load(
+        "- env: PW\n  placeholder: 'agentcage:secret:PW:00ff'\n  inject_to: [example.com]\n",
+    )
+    .unwrap();
+    let build = |_: &str, _: &str, _: &Value| -> Result<Arc<dyn Transform>, TransformError> {
+        unreachable!("no transform configured")
+    };
+    let hunter = |_: &str| "hunter2".to_owned();
+    let inj = Injector::new();
+    inj.configure_with(Some(&cfg), &hunter, &build);
+    for i in 0..=BASIC_REMEMBERED {
+        let mut req = basic_request(
+            "api.example.com",
+            &format!("user{i}:agentcage:secret:PW:00ff"),
+        );
+        inj.inject_request(&mut req).unwrap();
+    }
+    assert_eq!(inj.rules()[0].basic_credentials().len(), BASIC_REMEMBERED);
+    let newest = b64_encode_std(format!("user{BASIC_REMEMBERED}:hunter2").as_bytes());
+    let oldest = b64_encode_std(b"user0:hunter2");
+    assert_ne!(inj.redact_str(&newest), newest);
+    assert_eq!(inj.redact_str(&oldest), oldest);
+
+    inj.configure_with(Some(&cfg), &hunter, &build);
+    assert_ne!(inj.redact_str(&newest), newest);
+
+    // A new value: the old credentials no longer hold a secret.
+    inj.configure_with(Some(&cfg), &|_: &str| "hunter3".to_owned(), &build);
+    assert_eq!(inj.redact_str(&newest), newest);
+
+    // A value of eight bytes or more needs no memory: its own base64
+    // forms are matched whatever the user name.
+    let inj = Injector::with_rules(
+        vec![Rule::new("PW", "{{PW}}", "hunter22", &["example.com"])],
+        &[],
+    );
+    let mut req = basic_request("api.example.com", "user:{{PW}}");
+    inj.inject_request(&mut req).unwrap();
+    assert!(inj.rules()[0].basic_credentials().is_empty());
+    assert_eq!(
+        inj.redact_str(&b64_encode_std(b"anyone:hunter22")),
+        b64_encode_std(b"anyone:{{PW}}")
+    );
+}
+
+/// `blob` wrapped every `width` characters with `eol`.
+fn wrap(blob: &str, width: usize, eol: &str) -> String {
+    blob.as_bytes()
+        .chunks(width)
+        .map(|line| std::str::from_utf8(line).unwrap())
+        .collect::<Vec<_>>()
+        .join(eol)
+}
+
+/// Base64 wrapped at 60, 64 or 76 columns (the GitHub contents API, PEM,
+/// MIME), with LF, CRLF or their JSON escapes, is redacted; the
+/// placeholder form is written on one line. Streaming gives the same
+/// bytes.
+#[test]
+fn line_wrapped_base64_is_redacted() {
+    let secret = "sk-live-0123456789abcdef";
+    let ph = "agentcage:secret:K:1";
+    let inj = Injector::with_rules(vec![Rule::new("K", ph, secret, &[])], &[]);
+    let mut rng = Rng(0x0bad_cafe_dead_beef);
+    for prefix in ["", "a", "ab", "export API_KEY="] {
+        let plain = format!(
+            "{prefix}{}\ntoken = {secret}\n{}\n",
+            "# settings ".repeat(9),
+            "x = 1\n".repeat(30)
+        );
+        let blob = b64_encode_std(plain.as_bytes());
+        let want = b64_encode_std(plain.replace(secret, ph).as_bytes());
+        for width in [60, 64, 76] {
+            for eol in ["\n", "\r\n", "\\n", "\\r\\n"] {
+                let wrapped = wrap(&blob, width, eol);
+                let body = format!("{{\"content\": \"{wrapped}\", \"encoding\": \"base64\"}}\n");
+                let mut resp = body_response(body.as_bytes());
+                assert_eq!(
+                    inj.redact_response(&mut resp).unwrap(),
+                    ["K"],
+                    "{width} {eol:?}"
+                );
+                assert_eq!(
+                    String::from_utf8(resp.body).unwrap(),
+                    format!("{{\"content\": \"{want}\", \"encoding\": \"base64\"}}\n"),
+                    "{width} {eol:?}"
+                );
+                assert!(assert_stream_equivalent(
+                    &inj,
+                    &Headers::new(),
+                    body.as_bytes(),
+                    &mut rng
+                ));
+                // A MIME part: the blob on its own lines, a trailing break.
+                let body = format!("Content-Transfer-Encoding: base64\r\n\r\n{wrapped}{eol}--b--");
+                assert!(assert_stream_equivalent(
+                    &inj,
+                    &Headers::new(),
+                    body.as_bytes(),
+                    &mut rng
+                ));
+                let (text, names) = inj.redact_text(&body);
+                assert_eq!(names, ["K"]);
+                assert!(text.contains(&want), "{width} {eol:?}: {text}");
+            }
+        }
+    }
+
+    // A wrapped blob without the value is left as it is, line breaks and
+    // all; so is text whose lines merely end in long tokens.
+    let blob = wrap(
+        &b64_encode_std("nothing to see ".repeat(40).as_bytes()),
+        76,
+        "\n",
+    );
+    for body in [
+        blob.clone(),
+        format!("commit 8ae96fbe0123456789abcdef0123456789abcdef\nAuthor: someone\n{secret}\n"),
+    ] {
+        let mut resp = body_response(body.as_bytes());
+        let _ = inj.redact_response(&mut resp).unwrap();
+        assert_eq!(
+            String::from_utf8(resp.body).unwrap(),
+            body.replace(secret, ph)
+        );
+        assert_stream_equivalent(&inj, &Headers::new(), body.as_bytes(), &mut rng);
+    }
+}
+
+/// Random bodies dense in wrapped spellings, line breaks and base64-like
+/// lines: streamed redaction equals buffered redaction for every cut.
+#[test]
+fn streamed_redaction_matches_buffered_on_wrapped_bodies() {
+    let values = [
+        "sk-live-0123456789abcdef",
+        "tok_9f8e7d6c5b4a",
+        "abc/def+ghi==",
+    ];
+    let eols = ["\n", "\r\n", "\\n", "\\r\\n"];
+    let fillers: [&[u8]; 10] = [
+        b"\n",
+        b"\r\n",
+        b"\r",
+        b"\\n",
+        b"\\r\\n",
+        b"\\",
+        b"AAAABBBBccccdddd0123",
+        b"QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=",
+        b" ",
+        b"\"}\n\n",
+    ];
+    let mut rng = Rng(0xfeed_face_0123_4567);
+    let mut changed = 0;
+    for round in 0..150 {
+        let picked: Vec<&str> = (0..=rng.below(2))
+            .map(|_| values[rng.below(values.len())])
+            .collect();
+        let rules: Vec<Rule> = picked
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                Rule::new(
+                    &format!("SECRET_{i}"),
+                    &format!("agentcage:secret:SECRET_{i}:{round:04x}"),
+                    v,
+                    &[],
+                )
+            })
+            .collect();
+        let inj = Injector::with_rules(rules, &[]);
+        let mut body = Vec::new();
+        for _ in 0..rng.below(8) {
+            match rng.below(3) {
+                0 => {
+                    let v = picked[rng.below(picked.len())];
+                    let pad = "p".repeat(rng.below(70));
+                    let blob = b64_encode_std(format!("{pad}{v}{pad}{v}!").as_bytes());
+                    let width = [16, 17, 20, 60, 76][rng.below(5)];
+                    body.extend_from_slice(
+                        wrap(&blob, width, eols[rng.below(eols.len())]).as_bytes(),
+                    );
+                }
+                1 => body.extend_from_slice(fillers[rng.below(fillers.len())]),
+                _ => body.extend((0..rng.below(40)).map(|_| b"ab0+/=\n\r\\nr "[rng.below(12)])),
+            }
+        }
+        if assert_stream_equivalent(&inj, &Headers::new(), &body, &mut rng) {
+            changed += 1;
+        }
+    }
+    assert!(changed > 50, "{changed}");
+}
+
+/// What wrapped base64 costs a stream: a line break is held only while
+/// the stream looks like base64 there, and a wrapped blob of any size
+/// goes through in bounded pieces.
+#[test]
+fn streamed_wrapped_base64_is_held_in_bounded_pieces() {
+    let inj = Injector::with_rules(
+        vec![Rule::new(
+            "K",
+            "agentcage:secret:K:1",
+            "sk-live-0123456789",
+            &[],
+        )],
+        &[],
+    );
+    let mut red = inj.stream_redactor().unwrap();
+    let mut out = Vec::new();
+    // Ordinary text lines are released at their newline.
+    red.push(bytes::Bytes::from_static(b"step 1 done\n"), &mut out)
+        .unwrap();
+    assert_eq!(red.held(), 0);
+    // A line of base64 is held while the next line may continue it...
+    let line = bytes::Bytes::from_static(b"QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo0\n");
+    red.push(line.clone(), &mut out).unwrap();
+    assert_eq!(red.held(), line.len());
+    red.push(line.clone(), &mut out).unwrap();
+    assert_eq!(red.held(), 2 * line.len());
+    // ...and released when it does not.
+    red.push(bytes::Bytes::from_static(b"\n"), &mut out)
+        .unwrap();
+    assert_eq!(red.held(), 0);
+
+    // A wrapped blob longer than `WRAP_MAX` is not held whole.
+    let mut red = inj.stream_redactor().unwrap();
+    let mut out = Vec::new();
+    let chunk: bytes::Bytes = line
+        .iter()
+        .copied()
+        .cycle()
+        .take(line.len() * 4096)
+        .collect();
+    let mut most = 0;
+    let mut sent = 0;
+    while sent < WRAP_MAX + WRAP_MAX / 4 {
+        red.push(chunk.clone(), &mut out).unwrap();
+        sent += chunk.len();
+        most = most.max(red.held());
+    }
+    red.finish(&mut out);
+    assert!(most <= WRAP_MAX + chunk.len(), "{most}");
+    assert_eq!(out.iter().map(bytes::Bytes::len).sum::<usize>(), sent);
+}
+
+/// The reason phrase of an HTTP/1 status line is the upstream's to
+/// choose: it is redacted like a header value, and counts as a redaction.
+#[test]
+fn the_reason_phrase_is_redacted() {
+    let secret = "sk-live-0123456789abcdef";
+    let inj = Injector::with_rules(vec![Rule::new("K", "{{K}}", secret, &[])], &[]);
+    let mut resp = Response {
+        status: 401,
+        reason: format!("Invalid token {secret}"),
+        ..Response::default()
+    };
+    assert_eq!(inj.redact_response(&mut resp).unwrap(), ["K"]);
+    assert_eq!(resp.reason, "Invalid token {{K}}");
+
+    // The streaming head does the same.
+    let red = inj.stream_redactor().unwrap();
+    let mut reason = format!("Bad {}", fully_percent_encoded(secret));
+    assert_eq!(
+        Injector::redact_reason_with(&mut reason, red.forms()),
+        [true]
+    );
+    assert_eq!(reason, "Bad %7B%7BK%7D%7D");
+    let mut reason = "Unauthorized".to_owned();
+    assert_eq!(
+        Injector::redact_reason_with(&mut reason, red.forms()),
+        [false]
+    );
+    assert_eq!(reason, "Unauthorized");
+}
+
+/// A value echoed into HTML with its special characters written as
+/// character references (named, decimal or hex) is redacted.
+#[test]
+fn html_character_references_are_redacted() {
+    let secret = "p&ss<w>\"q'+/=x";
+    let inj = Injector::with_rules(vec![Rule::new("K", "<K&1>", secret, &[])], &[]);
+    let spellings = [
+        "p&amp;ss&lt;w&gt;&quot;q&apos;+/=x",
+        "p&amp;ss&lt;w&gt;&quot;q&#39;+/=x",
+        "p&amp;ss&lt;w&gt;&quot;q&#x27;&#x2B;&#x2F;&#x3D;x",
+        "p&#38;ss&#60;w&#62;&#34;q&#39;&#43;&#47;&#61;x",
+        "p&#x26;ss&#x3c;w&#X3E;&#x22;q&#x27;&#x2b;&#x2f;&#x3d;x",
+        "p&#038;ss&#0060;w&#62;&#34;q&#39;&#43;&#47;&#61;x",
+    ];
+    let mut rng = Rng(0x5eed_5eed_5eed_5eed);
+    for spelling in spellings {
+        let body = format!("<pre>token: {spelling}</pre>\n");
+        let mut resp = body_response(body.as_bytes());
+        assert_eq!(inj.redact_response(&mut resp).unwrap(), ["K"], "{spelling}");
+        // The placeholder is written HTML-escaped, as the match was.
+        assert_eq!(
+            String::from_utf8(resp.body).unwrap(),
+            "<pre>token: &lt;K&amp;1&gt;</pre>\n",
+            "{spelling}"
+        );
+        assert!(assert_stream_equivalent(
+            &inj,
+            &Headers::new(),
+            body.as_bytes(),
+            &mut rng
+        ));
+    }
+    // The literal still takes the literal placeholder.
+    assert_eq!(inj.redact_str(&format!("x {secret} y")), "x <K&1> y");
+    // A double-escaped echo is not a form of the value (documented).
+    let twice = "p&amp;amp;ss&amp;lt;w";
+    assert_eq!(inj.redact_str(twice), twice);
+}
+
+/// A value too long for its pattern to compile is a load error for its
+/// rule, not a panic.
+#[test]
+fn a_value_too_long_to_match_is_a_load_error() {
+    let huge = "ab".repeat(200_000);
+    assert!(SecretForms::try_new(&huge, "{{K}}", "K").is_err());
+    let cfg = agentcage_core::yaml::load(
+        "- env: HUGE\n  placeholder: '{{HUGE}}'\n  inject_to: [example.com]\n- env: OK\n  placeholder: '{{OK}}'\n  inject_to: [example.com]\n",
+    )
+    .unwrap();
+    let build = |_: &str, _: &str, _: &Value| -> Result<Arc<dyn Transform>, TransformError> {
+        unreachable!("no transform configured")
+    };
+    let inj = Injector::new();
+    inj.configure_with(
+        Some(&cfg),
+        &|name: &str| {
+            if name == "HUGE" {
+                "ab".repeat(200_000)
+            } else {
+                "sk-live-0123456789abcdef".to_owned()
+            }
+        },
+        &build,
+    );
+    let names: Vec<String> = inj.rules().iter().map(|r| r.name.clone()).collect();
+    assert_eq!(names, ["OK"]);
+}
+
+/// The escaped-form pattern of a 4 KB value stays far below the regex
+/// size limit (10 MiB by default): the HTML references only add
+/// alternatives to the characters that have escapes at all.
+#[test]
+fn a_4_kb_value_compiles_with_room_to_spare() {
+    let mut rng = Rng(0x4b4b_4b4b_4b4b_4b4b);
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let value: String = (0..4096)
+        .map(|_| char::from(alphabet[rng.below(alphabet.len())]))
+        .collect();
+    let source = SecretForms::pattern_source(&value);
+    let min_limit = |source: &str| {
+        (1..=160usize)
+            .map(|i| i * 64 * 1024)
+            .find(|&limit| {
+                regex::bytes::RegexBuilder::new(source)
+                    .size_limit(limit)
+                    .build()
+                    .is_ok()
+            })
+            .unwrap()
+    };
+    // Without the HTML references, as the pattern was before them.
+    let strip =
+        Regex::new(r"\|&#0\*[0-9]+;\|&#\[xX\]0\*[^;]+;(?:\|&(?:amp|lt|gt|quot|apos);)?").unwrap();
+    let before =
+        String::from_utf8(strip.replace_all(source.as_bytes(), &b""[..]).into_owned()).unwrap();
+    eprintln!(
+        "4 KB value: pattern source {} -> {} bytes, compiled size limit needed {} -> {} KiB",
+        before.len(),
+        source.len(),
+        min_limit(&before) / 1024,
+        min_limit(&source) / 1024
+    );
+    assert!(source.len() < 64 * 1024, "{}", source.len());
+    assert!(min_limit(&source) <= 2 * 1024 * 1024);
+    let forms = SecretForms::new(&value, "{{K}}", "K");
+    assert_eq!(forms.redact(value.as_bytes()).unwrap(), b"{{K}}");
+}
