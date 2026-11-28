@@ -17,6 +17,8 @@ agentcage provides built-in commands to create portable, self-contained backup t
   - `cage.yaml.bak`, `cage.yaml.rejected` and build noise (`.git`, `node_modules`, `__pycache__`, `*.pyc`, `*.deleted.*`).
 
   A restore skips these names even when a hand-made archive includes them.
+
+  A symbolic link in the build context is carried as a link when its target is relative, stays inside the state directory and has no `..` after a directory name (`../shared/tool.py` is carried, `shared/../tool.py` isn't). `cage backup` skips any other link with a warning and never copies what it points at. `cage restore` refuses an archive with a link anywhere else, or with a member whose path passes through a link, since `cage backup` writes neither.
 - **`volumes/`**: one `<name>.tar` for each `container.named_volumes` entry that exists, from `podman volume export`. On `vm` the export runs in the cage's Lima VM, so the VM has to be running: `cage backup` refuses a `vm` cage with named volumes whose VM is stopped, rather than writing a backup without them. `apple-container` has no named volumes.
 - **`capture/capture.jsonl`**: the capture log, when it isn't empty. An `apple-container` backup also carries **`audit/audit.jsonl`**.
 - **`secrets/`** (only with `--include-secrets`, not on `apple-container`): one file per stored secret, holding its **plaintext value**. Without the flag no values travel, and the restore lists the secrets you have to set again.

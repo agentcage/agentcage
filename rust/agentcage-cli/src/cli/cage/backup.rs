@@ -690,8 +690,9 @@ fn collect_backup_entry(path: &Path, relative: &str, members: &mut Vec<Member>) 
             // copies host content into the backup.
             eprintln!(
                 "warning: skipped symlink {relative} -> {target} — it points \
-                 outside the cage's config dir, which a backup cannot carry; \
-                 re-create it on the restore host"
+                 outside the cage's config dir, or climbs with `..` after a \
+                 directory name, which a backup cannot carry; re-create it on \
+                 the restore host"
             );
         }
         return;
@@ -958,8 +959,16 @@ fn restore_inner(ctx: &Ctx, matches: &ArgMatches) -> Result<(), ExitCode> {
     let backup_dir = staging.path().join(ROOT);
 
     // ── Preflight ───────────────────────────────────────
+    //
+    // The links first: everything below reads the extracted tree, and
+    // this is what makes "a path under `backup_dir`" mean "a file the
+    // archive carried".
+    if let Err(message) = check_staged_links(&backup_dir) {
+        eprintln!("error: invalid backup — {message}");
+        return Err(ExitCode::from(EXIT_FAILURE));
+    }
     let config_src = backup_dir.join("config");
-    if !config_src.join("cage.yaml").is_file() {
+    if !is_staged_file(&config_src.join("cage.yaml")) {
         eprintln!("error: invalid backup — missing config/cage.yaml");
         return Err(ExitCode::from(EXIT_FAILURE));
     }
@@ -1283,7 +1292,7 @@ fn restore_apple(
     }
     for sub in ["capture", "audit"] {
         let source = backup_dir.join(format!("{sub}/{sub}.jsonl"));
-        if source.is_file()
+        if is_staged_file(&source)
             && let Err(error) = std::fs::copy(&source, logs_dir.join(format!("{sub}.jsonl")))
         {
             eprintln!("warning: could not restore {sub}.jsonl: {error}");
@@ -1354,6 +1363,82 @@ fn report_backend_error(error: &BackendError) -> ExitCode {
     ExitCode::from(EXIT_FAILURE)
 }
 
+/// Is `path` a regular file — itself, not what a link at `path`
+/// reaches?
+///
+/// What every reader of an extracted backup asks instead of
+/// `Path::is_file`, which follows links. `archive::extract_into` keeps
+/// an archive's links inside the staging directory and
+/// [`check_staged_links`] keeps them inside `config/`, so this is the
+/// third check rather than the only one: a reader that copies a staged
+/// file into a cage's state, or into a secret, should not depend on
+/// either of those to know it is reading the archive's own bytes.
+fn is_staged_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
+}
+
+/// As [`is_staged_file`], for a directory.
+fn is_staged_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+}
+
+/// Refuse an extracted backup holding a symbolic link `cage backup`
+/// would not have written.
+///
+/// `cage backup` writes links in one place, the build context under
+/// `config/`, and only ones that stay inside the cage's config dir
+/// ([`collect_backup_entry`]). `archive::extract_into` is looser: it
+/// judges a link against the whole staging directory, so
+/// `secrets/KEY -> ../config/cage.yaml` and `config/x -> ../secrets`
+/// both pass it. The first would be read as a secret; the second would
+/// be copied into the restored cage's state dir by
+/// [`restore_build_context`], where the same text points somewhere
+/// else. So, after extraction and before anything reads the tree:
+///
+/// * a link anywhere but under `config/` is refused, `backup_dir`
+///   itself included, and
+/// * a link under `config/` must satisfy
+///   [`archive::link_stays_inside`] against `config/`, the question
+///   `cage backup` asked when it carried it.
+///
+/// Nothing is followed: the walk descends real directories only.
+///
+/// # Errors
+///
+/// The refusal, naming the link, phrased to follow `invalid backup — `.
+fn check_staged_links(backup_dir: &Path) -> Result<(), String> {
+    fn walk(path: &Path, relative: &Path) -> Result<(), String> {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return Ok(());
+        };
+        if meta.is_symlink() {
+            let target = std::fs::read_link(path)
+                .map_or_default(|target| target.to_string_lossy().into_owned());
+            let inside_config = relative
+                .strip_prefix("config")
+                .ok()
+                .filter(|rest| !rest.as_os_str().is_empty())
+                .is_some_and(|rest| archive::link_stays_inside(rest, &target));
+            if inside_config {
+                return Ok(());
+            }
+            return Err(format!(
+                "{} is a symbolic link to {target:?}. `cage backup` writes \
+                 links only under config/, pointing inside it, so this archive \
+                 was altered; refusing to restore it",
+                Path::new(ROOT).join(relative).display()
+            ));
+        }
+        if meta.is_dir() {
+            for (name, child) in read_sorted(path) {
+                walk(&child, &relative.join(&name))?;
+            }
+        }
+        Ok(())
+    }
+    walk(backup_dir, Path::new(""))
+}
+
 /// Put the archived secret values back into the podman store, or tell
 /// the operator which ones they have to set by hand.
 ///
@@ -1361,6 +1446,11 @@ fn report_backend_error(error: &BackendError) -> ExitCode {
 /// warning, because the config has already been extracted and the
 /// operator can set the secrets afterwards. A `return Err` here would
 /// leave the cage half-restored with nothing said about it.
+///
+/// Only a regular file in a real `secrets/` directory is a secret
+/// ([`is_staged_file`]). A `secrets/KEY` that is a link would be read
+/// through, and whatever host file it reached would be stored as the
+/// cage's secret and handed to the agent; it is skipped with a warning.
 fn restore_secrets(
     podman: &agentcage_exec::tools::podman::Podman<'_>,
     manifest: &Manifest,
@@ -1368,18 +1458,30 @@ fn restore_secrets(
     backup_dir: &Path,
 ) {
     let secrets_dir = backup_dir.join("secrets");
-    if secrets_dir.is_dir() && manifest.secrets_included {
+    if is_staged_dir(&secrets_dir) && manifest.secrets_included {
         let mut files: Vec<PathBuf> = std::fs::read_dir(&secrets_dir)
             .into_iter()
             .flatten()
             .flatten()
-            .filter(|entry| entry.path().is_file())
             .map(|entry| entry.path())
             .collect();
         files.sort();
         let mut restored = 0usize;
         for file in files {
             let key = file.file_name().map(|n| n.to_string_lossy().into_owned());
+            if !is_staged_file(&file) {
+                // A directory was always skipped, silently. A link or
+                // a device is said out loud: `cage backup` writes
+                // neither.
+                if !is_staged_dir(&file) {
+                    eprintln!(
+                        "warning: not restoring secret '{}': the backup's entry \
+                         for it is not a regular file",
+                        key.unwrap_or_default()
+                    );
+                }
+                continue;
+            }
             let (Some(key), Ok(value)) = (key, std::fs::read_to_string(&file)) else {
                 continue;
             };
@@ -1434,7 +1536,7 @@ fn restore_config(
 ) -> Result<(), ExitCode> {
     let config_src = backup_dir.join("config");
     let cage_yaml = config_src.join("cage.yaml");
-    if !cage_yaml.is_file() {
+    if !is_staged_file(&cage_yaml) {
         eprintln!("error: invalid backup — missing config/cage.yaml");
         return Err(ExitCode::from(EXIT_FAILURE));
     }
@@ -1477,7 +1579,7 @@ fn restore_config(
         })?;
 
     let metadata_src = config_src.join("metadata.json");
-    if metadata_src.is_file() {
+    if is_staged_file(&metadata_src) {
         let dest = ctx.paths.metadata_path(target);
         if let Err(error) = std::fs::copy(&metadata_src, &dest) {
             eprintln!("warning: could not restore metadata.json: {error}");
@@ -1694,6 +1796,9 @@ fn volumes_to_import(
         .flatten()
         .map(|entry| entry.path())
         .filter(|path| path.extension().is_some_and(|ext| ext == "tar"))
+        // A `<name>.tar` that is a link would have podman import
+        // whatever host file it reaches into the volume.
+        .filter(|path| is_staged_file(path))
         .map(|path| {
             let volume = path
                 .file_stem()
@@ -1993,7 +2098,7 @@ fn import_volumes(
 /// restore into a failed one.
 fn restore_capture(ctx: &Ctx, target: &str, backup_dir: &Path) {
     let source = backup_dir.join("capture/capture.jsonl");
-    if !source.is_file() {
+    if !is_staged_file(&source) {
         return;
     }
     let dest = ctx.paths.capture_file(target);
@@ -2114,10 +2219,10 @@ fn file_timestamp() -> String {
 mod tests {
     use super::{
         Manifest, ROOT, backup_inner, build_context_included, carried_containerfile,
-        check_restore_build_context, clone_volume_collisions, file_timestamp, host_volumes,
-        importable_volumes, is_valid_cage_name, is_valid_volume_name, merge_at_rest_keys,
-        restore_build_context, restore_capture, restore_config, restore_inner, restore_secrets,
-        stage_backup_config, volumes_to_import,
+        check_restore_build_context, check_staged_links, clone_volume_collisions, file_timestamp,
+        host_volumes, importable_volumes, is_valid_cage_name, is_valid_volume_name,
+        merge_at_rest_keys, restore_build_context, restore_capture, restore_config, restore_inner,
+        restore_secrets, stage_backup_config, volumes_to_import,
     };
     use crate::cli::context::Ctx;
     use agentcage_cli::archive::{self, Member};
@@ -4730,6 +4835,197 @@ secret_injection:
                 .iter()
                 .all(|argv| argv.first().map(String::as_str) == Some("podman")),
             "a restore reached the guest store: {calls:?}"
+        );
+    }
+
+    /// A `secrets/KEY` that is a link is not a secret. Read through, it
+    /// would store whatever host file it reaches as the cage's secret,
+    /// which the agent can then read. The regular file beside it is
+    /// still restored.
+    #[test]
+    fn a_secret_that_is_a_link_is_not_read() {
+        let dir = TestDir::new("restore-secret-link");
+        let fake = FakeRunner::new();
+        fake.assume_installed();
+        fake.on(["podman", "secret"], Reply::success());
+        let ctx = ctx(&dir, fake.clone());
+
+        fs::write(dir.join("host-file"), "HOST CONTENT").unwrap();
+        let backup_dir = dir.join("agentcage-backup");
+        fs::create_dir_all(backup_dir.join("secrets")).unwrap();
+        fs::write(backup_dir.join("secrets/API_KEY"), "v").unwrap();
+        std::os::unix::fs::symlink(dir.join("host-file"), backup_dir.join("secrets/STOLEN"))
+            .unwrap();
+        let manifest = Manifest::parse(
+            "{\"format_version\": 1, \"cage_name\": \"x\", \
+             \"isolation\": \"container\", \"secret_keys\": [\"API_KEY\"], \
+             \"secrets_included\": true}",
+        )
+        .unwrap();
+
+        let podman = agentcage_exec::tools::podman::Podman::new(ctx.runner.as_ref());
+        restore_secrets(&podman, &manifest, "x", &backup_dir);
+
+        let calls = fake.argv_sequence();
+        assert!(
+            calls.iter().flatten().any(|arg| arg == "x.API_KEY"),
+            "the regular secret was not restored: {calls:?}"
+        );
+        assert!(
+            !calls.iter().flatten().any(|arg| arg.contains("STOLEN")),
+            "a link was read as a secret: {calls:?}"
+        );
+    }
+
+    /// The same for a `secrets/` that is itself a link to a directory:
+    /// every file in that directory would have become a secret.
+    #[test]
+    fn a_secrets_dir_that_is_a_link_is_not_read() {
+        let dir = TestDir::new("restore-secrets-dir-link");
+        let fake = FakeRunner::new();
+        fake.assume_installed();
+        let ctx = ctx(&dir, fake.clone());
+
+        fs::create_dir_all(dir.join("host-dir")).unwrap();
+        fs::write(dir.join("host-dir/id_rsa"), "PRIVATE KEY").unwrap();
+        let backup_dir = dir.join("agentcage-backup");
+        fs::create_dir_all(&backup_dir).unwrap();
+        std::os::unix::fs::symlink(dir.join("host-dir"), backup_dir.join("secrets")).unwrap();
+        let manifest = Manifest::parse(
+            "{\"format_version\": 1, \"cage_name\": \"x\", \
+             \"isolation\": \"container\", \"secrets_included\": true}",
+        )
+        .unwrap();
+
+        let podman = agentcage_exec::tools::podman::Podman::new(ctx.runner.as_ref());
+        restore_secrets(&podman, &manifest, "x", &backup_dir);
+        assert!(
+            fake.argv_sequence().is_empty(),
+            "{:?}",
+            fake.argv_sequence()
+        );
+    }
+
+    /// And for the capture log, which is copied into the cage's data
+    /// dir: a link there would copy a host file to where the operator
+    /// reads it as the cage's traffic.
+    #[test]
+    fn a_capture_log_that_is_a_link_is_not_copied() {
+        let dir = TestDir::new("restore-capture-link");
+        let ctx = ctx(&dir, FakeRunner::new());
+
+        fs::write(dir.join("host-file"), "HOST CONTENT").unwrap();
+        let backup_dir = dir.join("agentcage-backup");
+        fs::create_dir_all(backup_dir.join("capture")).unwrap();
+        std::os::unix::fs::symlink(
+            dir.join("host-file"),
+            backup_dir.join("capture/capture.jsonl"),
+        )
+        .unwrap();
+
+        restore_capture(&ctx, "x", &backup_dir);
+        assert!(!ctx.paths.capture_file("x").exists());
+    }
+
+    /// What an extracted backup's links may be: the ones `cage backup`
+    /// writes, under `config/` and pointing inside it. Everything else
+    /// passes `extract_into`'s looser rule (inside the staging dir) and
+    /// is refused here.
+    #[test]
+    fn staged_links_are_accepted_only_inside_the_config_dir() {
+        let plant = |label: &str, link: &str, target: &str| {
+            let dir = TestDir::new(&format!("restore-staged-links-{label}"));
+            let backup_dir = dir.join("agentcage-backup");
+            for sub in ["config/skills", "secrets", "capture", "volumes"] {
+                fs::create_dir_all(backup_dir.join(sub)).unwrap();
+            }
+            fs::write(backup_dir.join("config/cage.yaml"), "name: x\n").unwrap();
+            fs::write(backup_dir.join("config/skills/tool.py"), "").unwrap();
+            std::os::unix::fs::symlink(target, backup_dir.join(link)).unwrap();
+            let verdict = check_staged_links(&backup_dir);
+            (dir, verdict)
+        };
+
+        for (label, link, target) in [
+            ("sibling", "config/skills/alias.py", "tool.py"),
+            ("up", "config/skills/up", "../cage.yaml"),
+            ("dangling", "config/dangling", "nowhere.txt"),
+        ] {
+            let (_dir, verdict) = plant(label, link, target);
+            assert_eq!(verdict, Ok(()), "{label}");
+        }
+
+        for (label, link, target) in [
+            // Read as a secret, a capture log, a volume to import.
+            ("secret", "secrets/KEY", "../config/cage.yaml"),
+            ("capture", "capture/capture.jsonl", "../config/cage.yaml"),
+            ("volume", "volumes/data.tar", "../config/cage.yaml"),
+            // Inside the staging dir, outside the config dir: copied
+            // into the cage's state dir, it points out of that.
+            ("config-out", "config/skills/out", "../../secrets"),
+            ("config-dir", "config/out", ".."),
+            ("top", "extra", "config"),
+        ] {
+            let (_dir, verdict) = plant(label, link, target);
+            let message = verdict.expect_err(label);
+            assert!(
+                message.contains(&format!("agentcage-backup/{link}")),
+                "{label}: {message}"
+            );
+        }
+
+        // `agentcage-backup` itself, and `config` itself.
+        let dir = TestDir::new("restore-staged-links-root");
+        fs::create_dir_all(dir.join("elsewhere/config")).unwrap();
+        std::os::unix::fs::symlink("elsewhere", dir.join("agentcage-backup")).unwrap();
+        assert!(check_staged_links(&dir.join("agentcage-backup")).is_err());
+        let dir = TestDir::new("restore-staged-links-config");
+        fs::create_dir_all(dir.join("agentcage-backup/other")).unwrap();
+        std::os::unix::fs::symlink("other", dir.join("agentcage-backup/config")).unwrap();
+        assert!(check_staged_links(&dir.join("agentcage-backup")).is_err());
+    }
+
+    /// End to end: an archive whose `secrets/KEY` is a link is refused
+    /// in the preflight, before a cage or a secret exists.
+    #[test]
+    fn a_restore_refuses_an_archive_with_a_link_outside_its_config_dir() {
+        let dir = TestDir::new("restore-link-preflight");
+        let fake = FakeRunner::new();
+        fake.assume_installed();
+        let ctx = ctx(&dir, fake.clone());
+        let tarball = dir.join("backup.tar.gz");
+        archive::write_targz(
+            &tarball,
+            &[
+                Member::Dir(format!("{ROOT}/config")),
+                Member::File(
+                    format!("{ROOT}/config/cage.yaml"),
+                    cage_yaml_mounting(RICH, RICH).into_bytes(),
+                ),
+                Member::File(
+                    format!("{ROOT}/manifest.json"),
+                    format!(
+                        "{{\"format_version\": 1, \"cage_name\": \"{RICH}\", \
+                         \"isolation\": \"container\", \"secrets_included\": true}}\n"
+                    )
+                    .into_bytes(),
+                ),
+                Member::Dir(format!("{ROOT}/secrets")),
+                Member::Symlink(
+                    format!("{ROOT}/secrets/KEY"),
+                    "../config/cage.yaml".to_owned(),
+                ),
+            ],
+        )
+        .unwrap();
+
+        let matches = restore_matches(&tarball, &["--no-start"]);
+        assert!(restore_inner(&ctx, &matches).is_err());
+        assert!(!ctx.paths.deployment_exists(RICH));
+        assert!(
+            fake.argv_sequence().is_empty(),
+            "{:?}",
+            fake.argv_sequence()
         );
     }
 
