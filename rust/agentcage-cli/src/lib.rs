@@ -39,6 +39,9 @@ pub mod legacy_watcher;
 pub mod output;
 /// The checks a cage-addressing command runs before it does anything.
 pub mod preflight;
+/// Writing an operator-named file 0600 whatever the umask, without
+/// following a link at the destination (`cage backup`, `cage har -o`).
+pub mod private_file;
 /// Point-in-time image-tag resolution for build args (PR D6).
 pub mod registry;
 /// The ephemeral `agentcage run` flow (PR D14).

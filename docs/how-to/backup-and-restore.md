@@ -34,6 +34,8 @@ agentcage cage backup my-agent
 ```
 By default, this writes `./my-agent-backup-YYYYMMDD-HHMMSS.tar.gz`.
 
+The archive is created with mode `0600` (readable and writable by you only), whatever your umask, because it holds the capture log and volume contents even without `--include-secrets`. An existing file at the output path is replaced, and also ends up `0600`. A symbolic link at the output path is refused: remove it, or name the file it points at. Copying the archive elsewhere (`cp`, `scp`, a cloud upload) doesn't necessarily keep that mode, so check it where the copy lands.
+
 ### Specifying an Output Path
 ```bash
 agentcage cage backup my-agent -o ~/backups/my-agent.tar.gz

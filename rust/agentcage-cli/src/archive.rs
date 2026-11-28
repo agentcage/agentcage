@@ -204,9 +204,17 @@ const EXTRACT_DIR_MODE: u32 = 0o700;
 /// the order it collected them in — and so a directory always precedes
 /// its children, since a name is a prefix of everything under it.
 ///
+/// The archive itself is created 0600 regardless of the umask, an
+/// existing file at `dest` is replaced (by rename, so it too ends up
+/// 0600 and is never left truncated), and a symbolic link at `dest` is
+/// refused: see [`crate::private_file`]. That is the mode of the
+/// tarball on disk and has nothing to do with `FILE_MODE`, which is
+/// what the members inside it claim.
+///
 /// # Errors
 ///
-/// [`io::Error`] if `dest` cannot be created or written.
+/// [`io::Error`] if `dest` cannot be created or written, or is a
+/// symbolic link.
 pub fn write_targz(dest: &Path, members: &[Member]) -> io::Result<()> {
     let mut sorted: Vec<&Member> = members.iter().collect();
     sorted.sort_by(|left, right| left.name().cmp(right.name()));
@@ -262,16 +270,20 @@ pub fn write_targz(dest: &Path, members: &[Member]) -> io::Result<()> {
     {
         fs::create_dir_all(parent)?;
     }
-    let file = fs::File::create(dest)?;
-    // `mtime(0)` and no filename: the two fields a gzip header carries
-    // that have nothing to do with the data. Without both, the same
-    // archive written twice differs in its first ten bytes.
-    let mut gz = flate2::GzBuilder::new()
-        .mtime(0)
-        .write(file, flate2::Compression::default());
-    gz.write_all(&raw)?;
-    gz.finish()?.flush()?;
-    Ok(())
+    // 0600 whatever the umask, never through a link at `dest`, and
+    // renamed into place only once complete: a backup holds the capture
+    // log, volume contents and possibly plaintext secrets, and it is
+    // written wherever the operator happens to be standing.
+    crate::private_file::write_with(dest, |file| {
+        // `mtime(0)` and no filename: the two fields a gzip header
+        // carries that have nothing to do with the data. Without both,
+        // the same archive written twice differs in its first ten bytes.
+        let mut gz = flate2::GzBuilder::new()
+            .mtime(0)
+            .write(file, flate2::Compression::default());
+        gz.write_all(&raw)?;
+        gz.finish()?.flush()
+    })
 }
 
 /// Read one member's bytes out of a gzipped tar, by exact name.
@@ -548,6 +560,48 @@ mod tests {
         shuffled.reverse();
         write_targz(&second, &shuffled).unwrap();
         assert_eq!(fs::read(&first).unwrap(), fs::read(&second).unwrap());
+    }
+
+    /// The tarball on disk is the operator's alone. `File::create` left
+    /// it 0644 under the usual umask, with the capture log and possibly
+    /// plaintext secrets inside. (That the mode holds under *any* umask
+    /// is `private_file`'s own test, in a child process.)
+    #[test]
+    fn the_archive_is_written_0600() {
+        let dir = TestDir::new("archive-mode");
+        let path = dir.join("x.tar.gz");
+        write_targz(&path, &members()).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o600);
+    }
+
+    /// Overwriting is what the command has always done; what changes is
+    /// that a world-readable file there does not stay world-readable.
+    #[test]
+    fn an_existing_world_readable_archive_is_replaced_by_a_0600_one() {
+        let dir = TestDir::new("archive-mode-existing");
+        let path = dir.join("x.tar.gz");
+        fs::write(&path, b"an older backup").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        write_targz(&path, &members()).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(member_names(&path).unwrap().len(), members().len());
+    }
+
+    /// A link planted where the backup is about to land is not written
+    /// through: the file it points at keeps its contents, and the write
+    /// fails rather than putting the archive somewhere else.
+    #[test]
+    fn a_symlink_at_the_destination_is_not_written_through() {
+        let dir = TestDir::new("archive-dest-symlink");
+        let victim = dir.join("victim");
+        fs::write(&victim, b"untouched").unwrap();
+        let path = dir.join("x.tar.gz");
+        std::os::unix::fs::symlink(&victim, &path).unwrap();
+        let error = write_targz(&path, &members()).unwrap_err();
+        assert!(error.to_string().contains("symbolic link"), "{error}");
+        assert_eq!(fs::read(&victim).unwrap(), b"untouched");
     }
 
     /// The gzip header's mtime is the field that would otherwise make

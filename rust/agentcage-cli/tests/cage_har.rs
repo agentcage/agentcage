@@ -260,6 +260,12 @@ fn every_recorded_run_is_reproduced_byte_for_byte() {
             let written = fs::read_to_string(home.join(path))
                 .unwrap_or_else(|e| panic!("{label}: the -o file was not written: {e}"));
             assert_eq!(written, expand(text, &home, version), "{label}: -o file");
+            // The export is the capture log, bodies and cookies
+            // included: the operator's alone, whatever the umask.
+            let mode =
+                std::os::unix::fs::MetadataExt::mode(&fs::metadata(home.join(path)).unwrap())
+                    & 0o7777;
+            assert_eq!(mode, 0o600, "{label}: -o file mode");
         }
     }
 }
@@ -458,4 +464,46 @@ fn an_unwritable_output_path_reports_cleanly() {
     assert_eq!(code, 1, "{stderr}");
     assert!(stderr.starts_with("error: cannot write "), "{stderr}");
     assert!(stdout.is_empty(), "the export did not fall back to stdout");
+}
+
+/// `-o` used to be `fs::write`, which follows a link at the destination:
+/// a link another user planted in a shared directory sent the capture
+/// log wherever they chose. It is an error now, and nothing is written.
+#[test]
+fn a_symlinked_output_path_is_refused() {
+    let dir = TestDir::new("cage-har-symlink");
+    let home = build_home(&dir);
+    let paths = Paths::under(&home);
+    let victim = home.join("victim");
+    fs::write(&victim, "untouched").unwrap();
+    let output = home.join("export.har");
+    std::os::unix::fs::symlink(&victim, &output).unwrap();
+
+    let args = HarArgs {
+        name: "acme-agent".to_owned(),
+        view: "inbound".to_owned(),
+        decisions: Vec::new(),
+        hosts: Vec::new(),
+        methods: Vec::new(),
+        directions: Vec::new(),
+        since: None,
+        max_entries: 0,
+        output_file: Some(output),
+        json_lines: false,
+    };
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = har::run(
+        &paths,
+        &host_probe_runner(),
+        &args,
+        &mut stdout,
+        &mut stderr,
+    );
+    let stderr = String::from_utf8(stderr).expect("utf-8");
+
+    assert_eq!(code, 1, "{stderr}");
+    assert!(stderr.starts_with("error: cannot write "), "{stderr}");
+    assert!(stderr.contains("symbolic link"), "{stderr}");
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
 }

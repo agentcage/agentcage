@@ -470,7 +470,7 @@ agentcage cage har my-agent --view inbound -o traffic.har
 
   Both views hold every secret agentcage manages as its rule's placeholder: real values, tokens a secret `transform` minted, a server's echo of either, and a literal secret the cage sent itself (including in a blocked request). The injected credentials never appear in either view, so the two views now record the same content. Anything else is recorded as is in both: bodies, cookies, and any credential the agent holds itself, so review a capture before sharing it. Captures recorded by agentcage 0.50.0 or earlier can still hold real secrets: in the `outbound` view (a server's echo of an injected secret, a token a transform minted) and in the `inbound` view of a request blocked for carrying a literal secret.
 - `-d, --decision [blocked|flagged|allowed]`: Filter by decision.
-- `-o, --output PATH`: Target file (default: stdout).
+- `-o, --output PATH`: Target file (default: stdout). Created with mode `0600` whatever the umask; an existing file is replaced and a symbolic link at the path is refused.
 - `--json-lines`: Output raw JSONL capture format instead of HAR.
 
 ---
@@ -554,6 +554,8 @@ Creates a portable tarball backup of a cage's configuration, volume data, and me
 ```bash
 agentcage cage backup my-agent -o ./backup.tar.gz --include-secrets
 ```
+
+The archive is created with mode `0600` whatever the umask. An existing file at the output path is replaced; a symbolic link there is refused.
 
 ---
 

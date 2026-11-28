@@ -238,7 +238,9 @@ pub fn run(
         let _ = stdout.write_all(text.as_bytes());
         return 0;
     };
-    if let Err(error) = fs::write(output_file, &text) {
+    // 0600 and never through a link at the destination: the export is
+    // the capture log, bodies and cookies included.
+    if let Err(error) = crate::private_file::write(output_file, text.as_bytes()) {
         let _ = writeln!(
             stderr,
             "error: cannot write {}: {error}",
