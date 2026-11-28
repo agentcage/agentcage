@@ -231,7 +231,7 @@ async fn serve_upstream(stream: TcpStream, up: Json, rec: Arc<Mutex<Recorder>>) 
                 if boolean(up.get("echo_auth")) {
                     [
                         b"535-5.7.8 rejected: ",
-                        trim_crlf(&l),
+                        without_line_ending(&l),
                         b"\r\n535 5.7.8 password ",
                         pwd.as_bytes(),
                         b" is wrong\r\n",
@@ -633,4 +633,309 @@ async fn a_message_cut_off_mid_data_is_not_delivered() {
             r#"{"kind": "smtp_data_aborted", "relay": "test-smtp", "decision": "blocked", "reason": "cage disconnected before end of data", "sender": "agent@example.com", "recipients": ["friend@example.com"], "size": 34}"#
         ]
     );
+}
+
+// ── Envelope address syntax ─────────────────────────────
+
+/// A session for [`run_session`]: `policy` over the test defaults, and
+/// one step (one reply) per line in `sends`.
+fn scripted(policy: &str, sends: &[&[u8]]) -> Json {
+    json::object([
+        (
+            "steps",
+            Json::Array(
+                sends
+                    .iter()
+                    .map(|send| json::object([("send", enc(send))]))
+                    .collect(),
+            ),
+        ),
+        ("policy", json::parse(policy).unwrap()),
+        ("upstream", Json::Object(Vec::new())),
+        ("inspectors", Json::Array(Vec::new())),
+    ])
+}
+
+/// The first line of the reply to each step.
+fn replies(got: &Json) -> Vec<String> {
+    arr(got.get("steps").unwrap())
+        .iter()
+        .map(|step| text(&arr(&arr(step)[0])[0]).to_owned())
+        .collect()
+}
+
+/// What the mock upstream was sent, as lossy text.
+fn upstream_commands(got: &Json) -> Vec<String> {
+    arr(got.get("upstream").unwrap().get("commands").unwrap())
+        .iter()
+        .map(|command| String::from_utf8_lossy(&dec(command)).into_owned())
+        .collect()
+}
+
+/// The envelope the mock upstream was sent.
+fn upstream_envelope(got: &Json) -> Vec<String> {
+    upstream_commands(got)
+        .into_iter()
+        .filter(|command| command.starts_with("MAIL") || command.starts_with("RCPT"))
+        .collect()
+}
+
+const DOMAIN_ALLOWLIST: &str = r#"{"recipient_allowlist": {"domains": ["example.com"]}}"#;
+const BODY: &[u8] = b"Subject: hi\r\n\r\nHello.\r\n.\r\n";
+const NOTHING: [&str; 0] = [];
+
+/// Every recipient that used to pass a `domains: [example.com]` allowlist
+/// while naming another domain to the upstream, or smuggling a second
+/// command to it. Each is refused, and the transaction has no recipient.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recipient_that_is_not_one_address_never_passes_the_domain_allowlist() {
+    let bypasses: [&[u8]; 9] = [
+        // An unterminated RFC 822 comment: a tolerant server drops it and
+        // delivers to evil@evil.test.
+        b"RCPT TO:<evil@evil.test (.example.com>\r\n",
+        b"RCPT TO:<evil@evil.test\t.example.com>\r\n",
+        b"RCPT TO:<evil@evil.test .example.com>\r\n",
+        // Bare CRs: a server that ends lines there reads two more commands.
+        b"RCPT TO:x@example.com>\rRCPT TO:<evil@evil.test\r.example.com\r\n",
+        b"RCPT TO:<x@example.com>\rRCPT TO:<evil@evil.test>\r\n",
+        b"RCPT TO:<evil@evil.test\0.example.com>\r\n",
+        b"RCPT TO:<evil@evil.test>@example.com\r\n",
+        b"RCPT TO:<@example.com:evil@evil.test>\r\n",
+        b"RCPT TO:<evil@evil.test@example.com>\r\n",
+    ];
+    for bypass in bypasses {
+        let shown = String::from_utf8_lossy(bypass).into_owned();
+        let got = run_session(&scripted(
+            DOMAIN_ALLOWLIST,
+            &[
+                b"EHLO cage.local\r\n",
+                b"MAIL FROM:<agent@example.com>\r\n",
+                bypass,
+                b"DATA\r\n",
+            ],
+        ))
+        .await;
+        let replies = replies(&got);
+        assert!(replies[2].starts_with('5'), "{shown:?}: {replies:?}");
+        assert_eq!(
+            replies[3], "503 need MAIL FROM and at least one RCPT TO\r\n",
+            "{shown:?}"
+        );
+        assert_eq!(upstream_commands(&got), NOTHING, "{shown:?}");
+        let audit = json::to_string(got.get("audit").unwrap());
+        assert!(
+            audit.contains(r#""decision": "blocked""#),
+            "{shown:?}: {audit}"
+        );
+    }
+}
+
+/// A refused recipient leaves nothing behind: the message that follows
+/// goes to the recipients that parsed, written out by the relay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_parsed_addresses_are_forwarded_and_in_canonical_form() {
+    let got = run_session(&scripted(
+        DOMAIN_ALLOWLIST,
+        &[
+            b"EHLO cage.local\r\n",
+            b"MAIL FROM:<agent@example.com> SIZE=100 BODY=8BITMIME\r\n",
+            b"RCPT TO:<evil@evil.test (.example.com>\r\n",
+            b"RCPT TO:<x@example.com>\rRCPT TO:<evil@evil.test>\r\n",
+            b"RCPT TO:<Friend@Sub.EXAMPLE.com> NOTIFY=NEVER\r\n",
+            b"DATA\r\n",
+            BODY,
+        ],
+    ))
+    .await;
+    let replies = replies(&got);
+    assert_eq!(
+        replies[2],
+        "501 5.1.3 malformed recipient address: domain is not dot-separated labels of letters, \
+         digits and hyphens\r\n"
+    );
+    assert_eq!(replies[3], "500 5.5.2 bare CR in command line\r\n");
+    assert_eq!(replies[4], "250 2.1.5 recipient ok\r\n");
+    assert!(replies[6].starts_with("250 2.0.0 ok"), "{replies:?}");
+    assert_eq!(
+        upstream_envelope(&got),
+        [
+            "MAIL FROM:<agent@example.com>\r\n",
+            "RCPT TO:<Friend@Sub.EXAMPLE.com>\r\n"
+        ]
+    );
+    let audit: Vec<String> = arr(got.get("audit").unwrap())
+        .iter()
+        .map(json::to_string)
+        .collect();
+    assert_eq!(
+        audit,
+        [
+            r#"{"kind": "smtp_command", "relay": "test-smtp", "command": "RCPT", "decision": "blocked", "argument": "<evil@evil.test (.example.com>", "reason": "malformed address: domain is not dot-separated labels of letters, digits and hyphens"}"#,
+            r#"{"kind": "smtp_command", "relay": "test-smtp", "decision": "blocked", "argument": "RCPT TO:<x@example.com>\rRCPT TO:<evil@evil.test>", "reason": "bare CR in command line"}"#,
+        ]
+    );
+}
+
+/// The same junk in `MAIL FROM`, which no allowlist looked at when
+/// `sender_allowlist` was empty.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sender_that_is_not_one_address_is_refused() {
+    let senders: [&[u8]; 6] = [
+        b"MAIL FROM:<agent@example.com (x>\r\n",
+        b"MAIL FROM:<agent@example.com>\rRCPT TO:<evil@evil.test>\r\n",
+        b"MAIL FROM:<agent@example.com\r>\r\n",
+        b"MAIL FROM:<agent@example.com> SIZE=1\0\r\n",
+        b"MAIL FROM:<agent@example.com> <evil@evil.test>\r\n",
+        b"MAIL FROM:<agent@\xff.example.com>\r\n",
+    ];
+    for sender in senders {
+        let shown = String::from_utf8_lossy(sender).into_owned();
+        let got = run_session(&scripted(
+            "{}",
+            &[
+                b"EHLO cage.local\r\n",
+                sender,
+                b"RCPT TO:<friend@example.com>\r\n",
+            ],
+        ))
+        .await;
+        let replies = replies(&got);
+        assert!(replies[1].starts_with('5'), "{shown:?}: {replies:?}");
+        assert_eq!(replies[2], "503 MAIL FROM first\r\n", "{shown:?}");
+        assert_eq!(upstream_commands(&got), NOTHING, "{shown:?}");
+    }
+}
+
+/// The forms real clients send still work, and each reaches the upstream
+/// as one canonical path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legitimate_address_forms_are_accepted() {
+    let got = run_session(&scripted(
+        r#"{"recipient_allowlist": {"addresses": ["\"odd name\"@other.test",
+                                                  "list%partner.test@example.com"],
+                                    "domains": ["Example.COM"]}}"#,
+        &[
+            b"EHLO cage.local\r\n",
+            // The null sender is refused, as it was before.
+            b"MAIL FROM:<>\r\n",
+            b"mail from: <agent+tag@example.com> SIZE=100 SMTPUTF8\r\n",
+            b"RCPT TO:<\"ops\"@example.com>\r\n",
+            b"RCPT TO:<\"Odd Name\"@OTHER.test>\r\n",
+            b"RCPT TO:<a+b@EXAMPLE.COM>\r\n",
+            b"RCPT TO:bare@ops.example.com\r\n",
+            b"RCPT TO:<jos\xc3\xa9@example.com>\r\n",
+            // A routing character in the local part is covered by an
+            // exact address, never by a domain.
+            b"RCPT TO:<List%Partner.test@example.com>\r\n",
+            b"RCPT TO:<\"evil@evil.test\"@example.com>\r\n",
+            b"RCPT TO:<evil%evil.test@example.com>\r\n",
+            b"RCPT TO:<evil.test!evil@ops.example.com>\r\n",
+            // Decisions: no trailing dot, and an address literal is in no
+            // domain.
+            b"RCPT TO:<x@example.com.>\r\n",
+            b"RCPT TO:<x@[192.0.2.1]>\r\n",
+            b"RCPT TO:<x@badexample.com>\r\n",
+            b"DATA\r\n",
+            BODY,
+        ],
+    ))
+    .await;
+    assert_eq!(
+        replies(&got)[1..],
+        [
+            "550 missing or malformed sender\r\n",
+            "250 2.1.0 sender ok\r\n",
+            "250 2.1.5 recipient ok\r\n",
+            "250 2.1.5 recipient ok\r\n",
+            "250 2.1.5 recipient ok\r\n",
+            "250 2.1.5 recipient ok\r\n",
+            "250 2.1.5 recipient ok\r\n",
+            "250 2.1.5 recipient ok\r\n",
+            "550 5.7.1 recipient \"evil@evil.test\"@example.com not permitted\r\n",
+            "550 5.7.1 recipient evil%evil.test@example.com not permitted\r\n",
+            "550 5.7.1 recipient evil.test!evil@ops.example.com not permitted\r\n",
+            "501 5.1.3 malformed recipient address: domain ends with a dot\r\n",
+            "550 5.7.1 recipient x@[192.0.2.1] not permitted\r\n",
+            "550 5.7.1 recipient x@badexample.com not permitted\r\n",
+            "354 end data with <CR><LF>.<CR><LF>\r\n",
+            "250 2.0.0 ok (upstream 250 2.0.0 queued as ABC123)\r\n",
+        ]
+    );
+    assert_eq!(
+        upstream_envelope(&got),
+        [
+            "MAIL FROM:<agent+tag@example.com>\r\n",
+            "RCPT TO:<ops@example.com>\r\n",
+            "RCPT TO:<\"Odd Name\"@OTHER.test>\r\n",
+            "RCPT TO:<a+b@EXAMPLE.COM>\r\n",
+            "RCPT TO:<bare@ops.example.com>\r\n",
+            "RCPT TO:<jos\u{e9}@example.com>\r\n",
+            "RCPT TO:<List%Partner.test@example.com>\r\n",
+        ]
+    );
+    let audit = json::to_string(got.get("audit").unwrap());
+    assert_eq!(
+        audit
+            .matches("recipient local part has %, ! or @, which a domain entry does not cover")
+            .count(),
+        3,
+        "{audit}"
+    );
+}
+
+/// A misspelt allowlist key used to load as an empty allowlist, which
+/// means "anyone". The loader refuses it, and anything else that is not
+/// a list of addresses or domains.
+#[test]
+fn the_loader_refuses_an_allowlist_it_cannot_read() {
+    let refused = |policy: &str| {
+        SmtpConfig::parse(&entry(&json::parse(policy).unwrap(), 1)).expect_err("should refuse")
+    };
+    assert_eq!(
+        refused(r#"{"recipient_allowlist": {"domain": ["example.com"]}}"#),
+        "protocol_relays[test-smtp].policy.recipient_allowlist has an unknown key 'domain'. \
+         Valid: addresses, domains"
+    );
+    assert!(
+        refused(r#"{"recipient_allowlists": {"domains": ["example.com"]}}"#).starts_with(
+            "protocol_relays[test-smtp].policy has an unknown key 'recipient_allowlists'. Valid: "
+        )
+    );
+    assert_eq!(
+        refused(r#"{"sender_allowlist": "agent@example.com"}"#),
+        "protocol_relays[test-smtp].policy.sender_allowlist must be a list (got str)"
+    );
+    assert_eq!(
+        refused(r#"{"recipient_allowlist": {"domains": ["*.example.com"]}}"#),
+        "protocol_relays[test-smtp].policy.recipient_allowlist.domains: '*.example.com' is not \
+         a domain like example.com, which also covers its subdomains (domain is not \
+         dot-separated labels of letters, digits and hyphens)"
+    );
+    assert_eq!(
+        refused(r#"{"recipient_allowlist": ["Ops <ops@example.com>"]}"#),
+        "protocol_relays[test-smtp].policy.recipient_allowlist: 'Ops <ops@example.com>' is not \
+         an address like user@example.com (local part has a character that needs a quoted \
+         string, or a misplaced dot)"
+    );
+
+    let cfg = SmtpConfig::parse(&entry(
+        &json::parse(
+            r#"{"sender_allowlist": ["Agent@Example.com"],
+                "recipient_allowlist": {"addresses": ["\"Ops\"@Example.com"],
+                                        "domains": ["Example.COM"]}}"#,
+        )
+        .unwrap(),
+        1,
+    ))
+    .unwrap();
+    assert_eq!(cfg.sender_allowlist, ["agent@example.com"]);
+    assert_eq!(cfg.recipient_addresses, ["ops@example.com"]);
+    assert_eq!(cfg.recipient_domains, ["example.com"]);
+    let shorthand = SmtpConfig::parse(&entry(
+        &json::parse(r#"{"recipient_allowlist": ["Ops@Example.com"]}"#).unwrap(),
+        1,
+    ))
+    .unwrap();
+    assert_eq!(shorthand.recipient_addresses, ["ops@example.com"]);
+    assert!(shorthand.recipient_domains.is_empty());
 }

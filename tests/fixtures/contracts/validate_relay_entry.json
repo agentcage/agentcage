@@ -2443,6 +2443,568 @@
       "ok": false,
       "error": "protocol_relays[mail].policy.conn_rate_limit must be a rate like '30/min': a count, '/', then a unit of sec, s, min, m, hour or h (got 'x')",
       "source_validator_calls": []
+    },
+    {
+      "id": "ok-smtp-allowlists",
+      "why": "a sender list and both recipient lists, addresses and domains in any case",
+      "entry": {
+        "name": "mail",
+        "type": "smtp",
+        "listen": "127.0.0.1:11587",
+        "upstream": {
+          "host": "smtp.example.com",
+          "port": 465
+        },
+        "policy": {
+          "sender_allowlist": [
+            "agent@example.com",
+            "Agent+Tag@Example.COM"
+          ],
+          "recipient_allowlist": {
+            "addresses": [
+              "ops@example.com",
+              "\"odd name\"@example.org"
+            ],
+            "domains": [
+              "example.com",
+              "Ops.Example.ORG",
+              "xn--bcher-kva.example"
+            ]
+          }
+        }
+      },
+      "ok": true,
+      "error": null,
+      "source_validator_calls": []
+    },
+    {
+      "id": "ok-recipient-allowlist-shorthand",
+      "why": "a plain list is shorthand for addresses",
+      "entry": {
+        "name": "mail",
+        "type": "smtp",
+        "listen": "127.0.0.1:11587",
+        "upstream": {
+          "host": "smtp.example.com",
+          "port": 465
+        },
+        "policy": {
+          "recipient_allowlist": [
+            "ops@example.com"
+          ]
+        }
+      },
+      "ok": true,
+      "error": null,
+      "source_validator_calls": []
+    },
+    {
+      "id": "ok-allowlists-null-or-empty",
+      "why": "null and empty lists are the documented \"anyone\"; only written that way on purpose",
+      "entry": {
+        "name": "mail",
+        "type": "smtp",
+        "listen": "127.0.0.1:11587",
+        "upstream": {
+          "host": "smtp.example.com",
+          "port": 465
+        },
+        "policy": {
+          "sender_allowlist": null,
+          "recipient_allowlist": {
+            "addresses": [],
+            "domains": null
+          }
+        }
+      },
+      "ok": true,
+      "error": null,
+      "source_validator_calls": []
+    },
+    {
+      "id": "ok-every-policy-key",
+      "why": "every key either relay reads is accepted on either type",
+      "entry": {
+        "name": "mail",
+        "type": "smtp",
+        "listen": "127.0.0.1:11587",
+        "upstream": {
+          "host": "smtp.example.com",
+          "port": 465
+        },
+        "policy": {
+          "bypass_inspectors_for_allowlisted": [],
+          "conn_rate_limit": "30/min",
+          "folder_allowlist": [
+            "INBOX"
+          ],
+          "folder_denylist": [
+            "Trash"
+          ],
+          "idle_timeout_seconds": 300,
+          "max_message_bytes": 1048576,
+          "max_recipients": 3,
+          "readonly": false,
+          "recipient_allowlist": null,
+          "send_rate_limit": "5/hour",
+          "sender_allowlist": [],
+          "write_mode": "full"
+        }
+      },
+      "ok": true,
+      "error": null,
+      "source_validator_calls": []
+    },
+    {
+      "id": "err-policy-unknown-key",
+      "why": "a misspelt recipient_allowlist used to read as no allowlist: any recipient",
+      "entry": {
+        "name": "mail",
+        "type": "smtp",
+        "listen": "127.0.0.1:11587",
+        "upstream": {
+          "host": "smtp.example.com",
+          "port": 465
+        },
+        "policy": {
+          "recipient_allowlists": {
+            "domains": [
+              "example.com"
+            ]
+          }
+        }
+      },
+      "ok": false,
+      "error": "protocol_relays[mail].policy has an unknown key 'recipient_allowlists'. Valid: bypass_inspectors_for_allowlisted, conn_rate_limit, folder_allowlist, folder_denylist, idle_timeout_seconds, max_message_bytes, max_recipients, readonly, recipient_allowlist, send_rate_limit, sender_allowlist, write_mode",
+      "source_validator_calls": []
+    },
+    {
+      "id": "err-policy-unknown-key-sender",
+      "why": "the same for the sender list",
+      "entry": {
+        "name": "mail",
+        "type": "smtp",
+        "listen": "127.0.0.1:11587",
+        "upstream": {
+          "host": "smtp.example.com",
+          "port": 465
+        },
+        "policy": {
+          "sender_allowlst": [
+            "agent@example.com"
+          ]
+        }
+      },
+      "ok": false,
+      "error": "protocol_relays[mail].policy has an unknown key 'sender_allowlst'. Valid: bypass_inspectors_for_allowlisted, conn_rate_limit, folder_allowlist, folder_denylist, idle_timeout_seconds, max_message_bytes, max_recipients, readonly, recipient_allowlist, send_rate_limit, sender_allowlist, write_mode",
+      "source_validator_calls": []
+    },
+    {
+      "id": "err-recipient-allowlist-unknown-key",
+      "why": "domain for domains used to leave both lists empty: any recipient",
+      "entry": {
+        "name": "mail",
+        "type": "smtp",
+        "listen": "127.0.0.1:11587",
+        "upstream": {
+          "host": "smtp.example.com",
+          "port": 465
+        },
+        "policy": {
+          "recipient_allowlist": {
+            "domain": [
+              "example.com"
+            ]
+          }
+        }
+      },
+      "ok": false,
+      "error": "protocol_relays[mail].policy.recipient_allowlist has an unknown key 'domain'. Valid: addresses, domains",
+      "source_validator_calls": []
+    },
+    {
+      "id": "err-recipient-allowlist-not-mapping-or-list",
+      "why": "a bare string is neither form",
+      "entry": {
+        "name": "mail",
+        "type": "smtp",
+        "listen": "127.0.0.1:11587",
+        "upstream": {
+          "host": "smtp.example.com",
+          "port": 465
+        },
+        "policy": {
+          "recipient_allowlist": "example.com"
+        }
+      },
+      "ok": false,
+      "error": "protocol_relays[mail].policy.recipient_allowlist must be a mapping with addresses and domains, or a list of addresses (got str)",
+      "source_validator_calls": []
+    },
+    {
+      "id": "err-recipient-allowlist-falsy-scalar",
+      "why": "a falsy scalar used to read as absent; it is not a list",
+      "entry": {
+        "name": "mail",
+        "type": "smtp",
+        "listen": "127.0.0.1:11587",
+        "upstream": {
+          "host": "smtp.example.com",
+          "port": 465
+        },
+        "policy": {
+          "recipient_allowlist": 0
+        }
+      },
+      "ok": false,
+      "error": "protocol_relays[mail].policy.recipient_allowlist must be a mapping with addresses and domains, or a list of addresses (got int)",
+      "source_validator_calls": []
+    },
+    {
+      "id": "err-sender-allowlist-not-list",
+      "why": "a string was iterated character by character",
+      "entry": {
+        "name": "mail",
+        "type": "smtp",
+        "listen": "127.0.0.1:11587",
+        "upstream": {
+          "host": "smtp.example.com",
+          "port": 465
+        },
+        "policy": {
+          "sender_allowlist": "agent@example.com"
+        }
+      },
+      "ok": false,
+      "error": "protocol_relays[mail].policy.sender_allowlist must be a list (got str)",
+      "source_validator_calls": []
+    },
+    {
+      "id": "err-sender-allowlist-entry-not-string",
+      "why": "entries are strings",
+      "entry": {
+        "name": "mail",
+        "type": "smtp",
+        "listen": "127.0.0.1:11587",
+        "upstream": {
+          "host": "smtp.example.com",
+          "port": 465
+        },
+        "policy": {
+          "sender_allowlist": [
+            123
+          ]
+        }
+      },
+      "ok": false,
+      "error": "protocol_relays[mail].policy.sender_allowlist entries must be strings (got int)",
+      "source_validator_calls": []
+    },
+    {
+      "id": "err-sender-allowlist-display-name",
+      "why": "a display name never matched an envelope address",
+      "entry": {
+        "name": "mail",
+        "type": "smtp",
+        "listen": "127.0.0.1:11587",
+        "upstream": {
+          "host": "smtp.example.com",
+          "port": 465
+        },
+        "policy": {
+          "sender_allowlist": [
+            "Agent <agent@example.com>"
+          ]
+        }
+      },
+      "ok": false,
+      "error": "protocol_relays[mail].policy.sender_allowlist: 'Agent <agent@example.com>' is not an address like user@example.com (local part has a character that needs a quoted string, or a misplaced dot)",
+      "source_validator_calls": []
+    },
+    {
+      "id": "err-recipient-addresses-not-list",
+      "why": "addresses is a list",
+      "entry": {
+        "name": "mail",
+        "type": "smtp",
+        "listen": "127.0.0.1:11587",
+        "upstream": {
+          "host": "smtp.example.com",
+          "port": 465
+        },
+        "policy": {
+          "recipient_allowlist": {
+            "addresses": "ops@example.com"
+          }
+        }
+      },
+      "ok": false,
+      "error": "protocol_relays[mail].policy.recipient_allowlist.addresses must be a list (got str)",
+      "source_validator_calls": []
+    },
+    {
+      "id": "err-recipient-addresses-domain",
+      "why": "a domain under addresses matched nothing",
+      "entry": {
+        "name": "mail",
+        "type": "smtp",
+        "listen": "127.0.0.1:11587",
+        "upstream": {
+          "host": "smtp.example.com",
+          "port": 465
+        },
+        "policy": {
+          "recipient_allowlist": {
+            "addresses": [
+              "example.com"
+            ]
+          }
+        }
+      },
+      "ok": false,
+      "error": "protocol_relays[mail].policy.recipient_allowlist.addresses: 'example.com' is not an address like user@example.com (no @domain)",
+      "source_validator_calls": []
+    },
+    {
+      "id": "err-recipient-shorthand-bad-address",
+      "why": "the shorthand list holds addresses",
+      "entry": {
+        "name": "mail",
+        "type": "smtp",
+        "listen": "127.0.0.1:11587",
+        "upstream": {
+          "host": "smtp.example.com",
+          "port": 465
+        },
+        "policy": {
+          "recipient_allowlist": [
+            "ops@example.com",
+            "ops@exa mple.com"
+          ]
+        }
+      },
+      "ok": false,
+      "error": "protocol_relays[mail].policy.recipient_allowlist: 'ops@exa mple.com' is not an address like user@example.com (domain is not dot-separated labels of letters, digits and hyphens)",
+      "source_validator_calls": []
+    },
+    {
+      "id": "err-recipient-domains-not-list",
+      "why": "domains is a list",
+      "entry": {
+        "name": "mail",
+        "type": "smtp",
+        "listen": "127.0.0.1:11587",
+        "upstream": {
+          "host": "smtp.example.com",
+          "port": 465
+        },
+        "policy": {
+          "recipient_allowlist": {
+            "domains": "example.com"
+          }
+        }
+      },
+      "ok": false,
+      "error": "protocol_relays[mail].policy.recipient_allowlist.domains must be a list (got str)",
+      "source_validator_calls": []
+    },
+    {
+      "id": "err-recipient-domains-entry-not-string",
+      "why": "entries are strings",
+      "entry": {
+        "name": "mail",
+        "type": "smtp",
+        "listen": "127.0.0.1:11587",
+        "upstream": {
+          "host": "smtp.example.com",
+          "port": 465
+        },
+        "policy": {
+          "recipient_allowlist": {
+            "domains": [
+              null
+            ]
+          }
+        }
+      },
+      "ok": false,
+      "error": "protocol_relays[mail].policy.recipient_allowlist.domains entries must be strings (got NoneType)",
+      "source_validator_calls": []
+    },
+    {
+      "id": "err-recipient-domains-wildcard",
+      "why": "a wildcard matched nothing; the bare domain already covers subdomains",
+      "entry": {
+        "name": "mail",
+        "type": "smtp",
+        "listen": "127.0.0.1:11587",
+        "upstream": {
+          "host": "smtp.example.com",
+          "port": 465
+        },
+        "policy": {
+          "recipient_allowlist": {
+            "domains": [
+              "*.example.com"
+            ]
+          }
+        }
+      },
+      "ok": false,
+      "error": "protocol_relays[mail].policy.recipient_allowlist.domains: '*.example.com' is not a domain like example.com, which also covers its subdomains (domain is not dot-separated labels of letters, digits and hyphens)",
+      "source_validator_calls": []
+    },
+    {
+      "id": "err-recipient-domains-leading-dot",
+      "why": "a leading dot matched nothing",
+      "entry": {
+        "name": "mail",
+        "type": "smtp",
+        "listen": "127.0.0.1:11587",
+        "upstream": {
+          "host": "smtp.example.com",
+          "port": 465
+        },
+        "policy": {
+          "recipient_allowlist": {
+            "domains": [
+              ".example.com"
+            ]
+          }
+        }
+      },
+      "ok": false,
+      "error": "protocol_relays[mail].policy.recipient_allowlist.domains: '.example.com' is not a domain like example.com, which also covers its subdomains (domain is not dot-separated labels of letters, digits and hyphens)",
+      "source_validator_calls": []
+    },
+    {
+      "id": "err-recipient-domains-trailing-dot",
+      "why": "no envelope domain ends with a dot",
+      "entry": {
+        "name": "mail",
+        "type": "smtp",
+        "listen": "127.0.0.1:11587",
+        "upstream": {
+          "host": "smtp.example.com",
+          "port": 465
+        },
+        "policy": {
+          "recipient_allowlist": {
+            "domains": [
+              "example.com."
+            ]
+          }
+        }
+      },
+      "ok": false,
+      "error": "protocol_relays[mail].policy.recipient_allowlist.domains: 'example.com.' is not a domain like example.com, which also covers its subdomains (domain ends with a dot)",
+      "source_validator_calls": []
+    },
+    {
+      "id": "err-recipient-domains-address",
+      "why": "an address under domains matched nothing",
+      "entry": {
+        "name": "mail",
+        "type": "smtp",
+        "listen": "127.0.0.1:11587",
+        "upstream": {
+          "host": "smtp.example.com",
+          "port": 465
+        },
+        "policy": {
+          "recipient_allowlist": {
+            "domains": [
+              "ops@example.com"
+            ]
+          }
+        }
+      },
+      "ok": false,
+      "error": "protocol_relays[mail].policy.recipient_allowlist.domains: 'ops@example.com' is not a domain like example.com, which also covers its subdomains (domain is not dot-separated labels of letters, digits and hyphens)",
+      "source_validator_calls": []
+    },
+    {
+      "id": "err-recipient-domains-unicode",
+      "why": "an internationalised domain is written in its xn-- form",
+      "entry": {
+        "name": "mail",
+        "type": "smtp",
+        "listen": "127.0.0.1:11587",
+        "upstream": {
+          "host": "smtp.example.com",
+          "port": 465
+        },
+        "policy": {
+          "recipient_allowlist": {
+            "domains": [
+              "b\u00fccher.example"
+            ]
+          }
+        }
+      },
+      "ok": false,
+      "error": "protocol_relays[mail].policy.recipient_allowlist.domains: 'b\u00fccher.example' is not a domain like example.com, which also covers its subdomains (domain is not ASCII (write an internationalised domain in its xn-- form))",
+      "source_validator_calls": []
+    },
+    {
+      "id": "order-unknown-key-before-write-mode",
+      "why": "an unknown policy key is reported before any other policy problem",
+      "entry": {
+        "name": "mail",
+        "type": "smtp",
+        "listen": "127.0.0.1:11587",
+        "upstream": {
+          "host": "smtp.example.com",
+          "port": 465
+        },
+        "policy": {
+          "write_mode": "bogus",
+          "recipient_allowlists": []
+        }
+      },
+      "ok": false,
+      "error": "protocol_relays[mail].policy has an unknown key 'recipient_allowlists'. Valid: bypass_inspectors_for_allowlisted, conn_rate_limit, folder_allowlist, folder_denylist, idle_timeout_seconds, max_message_bytes, max_recipients, readonly, recipient_allowlist, send_rate_limit, sender_allowlist, write_mode",
+      "source_validator_calls": []
+    },
+    {
+      "id": "order-rate-before-allowlists",
+      "why": "a rate error is reported before an allowlist error",
+      "entry": {
+        "name": "mail",
+        "type": "smtp",
+        "listen": "127.0.0.1:11587",
+        "upstream": {
+          "host": "smtp.example.com",
+          "port": 465
+        },
+        "policy": {
+          "conn_rate_limit": "x",
+          "sender_allowlist": "agent@example.com"
+        }
+      },
+      "ok": false,
+      "error": "protocol_relays[mail].policy.conn_rate_limit must be a rate like '30/min': a count, '/', then a unit of sec, s, min, m, hour or h (got 'x')",
+      "source_validator_calls": []
+    },
+    {
+      "id": "order-senders-before-recipients",
+      "why": "the sender list is checked before the recipient lists",
+      "entry": {
+        "name": "mail",
+        "type": "smtp",
+        "listen": "127.0.0.1:11587",
+        "upstream": {
+          "host": "smtp.example.com",
+          "port": 465
+        },
+        "policy": {
+          "sender_allowlist": "agent@example.com",
+          "recipient_allowlist": "example.com"
+        }
+      },
+      "ok": false,
+      "error": "protocol_relays[mail].policy.sender_allowlist must be a list (got str)",
+      "source_validator_calls": []
     }
   ]
 }

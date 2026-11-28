@@ -15,7 +15,7 @@
 //!
 //! | File | Rust side |
 //! | :-- | :-- |
-//! | `validate_relay_entry.json` | [`agentcage_core::relays`] — 139 cases |
+//! | `validate_relay_entry.json` | [`agentcage_core::relays`] — 164 cases |
 //! | `shared_constants.json` | the constants both sides duplicate |
 //! | `scaffold_inspectors.json` | the host half of the inspector handshake |
 //!
@@ -64,8 +64,8 @@ fn as_yaml(entry: &serde_json::Value) -> Value {
 
 /// Every `validate_relay_entry` case, byte for byte.
 ///
-/// The headline acceptance check for relays. 139 cases reach every
-/// refusal branch of the relay validator; nine `order-*` cases
+/// The headline acceptance check for relays. 164 cases reach every
+/// refusal branch of the relay validator; twelve `order-*` cases
 /// pin *which* of two problems an entry with both is told about, which
 /// is the part a second implementation gets wrong silently.
 #[test]
@@ -145,18 +145,18 @@ fn every_validate_relay_entry_case_matches() {
     );
     assert_eq!(
         cases.len(),
-        139,
+        164,
         "the fixture grew or shrank; if that is intended, update this number and read \
          the new cases"
     );
     assert_eq!(
         messages.len(),
-        66,
+        84,
         "the number of DISTINCT error messages changed -- a branch was added, removed \
          or reworded"
     );
     assert_eq!(
-        ordering, 9,
+        ordering, 12,
         "the check-order cases are the contract's sharpest half"
     );
     println!(
