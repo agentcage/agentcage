@@ -1949,6 +1949,99 @@ async fn forward_get(eg: &Egress, port: u16, path: &str, keep: usize) -> Streame
         .expect("response in time")
 }
 
+/// A forward-proxy GET of `path` on `host` (the mock's address under
+/// another name): the status line and the body.
+async fn forward_get_as(eg: &Egress, host: &str, port: u16, path: &str) -> (String, String) {
+    let mut s = TcpStream::connect(eg.regular).await.unwrap();
+    s.write_all(
+        format!("GET http://{host}:{port}{path} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n")
+            .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(120), read_streamed(&mut s, 1 << 16))
+        .await
+        .expect("response in time");
+    let status = got.head.lines().next().unwrap_or_default().to_owned();
+    (status, String::from_utf8(got.kept).unwrap())
+}
+
+#[tokio::test]
+async fn literal_secret_blocks_stay_anonymous_and_trip_a_lockout() {
+    use agentcage_egress::engine::{PROBE_LOCKOUT_BASE, PROBE_THRESHOLD};
+    use agentcage_egress::flow::SECRET_POLICY_REASON;
+    let root = test_root();
+    let up = mock(Kind::Plain, &root).await;
+    let p = up.addr.port();
+    let (handler, audit, _) = pipeline(true, false);
+    let eg = egress(handler, &root, vec![p], 1 << 20, None).await;
+    let generic = |host: &str| {
+        format!(
+            r#"{{"blocked": true, "reason": "{SECRET_POLICY_REASON}", "host": "{host}", "by": "agentcage"}}"#
+        )
+    };
+    let probe = format!("/guess?candidates=aaaa,{SECRET},zzzz");
+
+    // `localhost` is the rule's `inject_to`; 127.0.0.1 is not. The 403
+    // says neither which rule matched nor that a value did; the audit
+    // record does.
+    let (status, body) = forward_get_as(&eg, "127.0.0.1", p, &probe).await;
+    assert!(status.contains(" 403"), "{status}");
+    assert_eq!(body, generic("127.0.0.1"));
+    assert!(!body.contains("TEST_TOKEN") && !body.contains("literal"));
+    let log = audit.text();
+    assert!(
+        log.contains("literal secret value TEST_TOKEN found in outbound request to 127.0.0.1"),
+        "{log}"
+    );
+    assert!(!log.contains(SECRET), "{log}");
+    assert!(!log.contains("secret_probe_suspected"), "{log}");
+    // Until the threshold other traffic is untouched.
+    let (status, _) = forward_get_as(&eg, "localhost", p, "/plain").await;
+    assert!(status.contains(" 200"), "{status}");
+
+    // The threshold block is answered the same way, and recorded as a
+    // suspected probe that starts the lockout.
+    for _ in 1..PROBE_THRESHOLD {
+        let (status, body) = forward_get_as(&eg, "127.0.0.1", p, &probe).await;
+        assert!(status.contains(" 403"), "{status}");
+        assert_eq!(body, generic("127.0.0.1"));
+    }
+    let log = audit.text();
+    assert_eq!(
+        log.matches(r#""kind": "secret_probe_suspected""#).count(),
+        1,
+        "{log}"
+    );
+    assert!(
+        log.contains(&format!(
+            r#""hits": {PROBE_THRESHOLD}, "lockout_seconds": {}}}"#,
+            PROBE_LOCKOUT_BASE.as_secs()
+        )),
+        "{log}"
+    );
+    assert!(!log.contains(SECRET), "{log}");
+
+    // During the lockout a wrong guess, a right one and an ordinary
+    // request to an allowed host all get the same answer, unseen: nothing
+    // is counted and nothing can be learned.
+    let wrong = forward_get_as(&eg, "127.0.0.1", p, "/guess?candidates=aaaa,zzzz").await;
+    let right = forward_get_as(&eg, "127.0.0.1", p, &probe).await;
+    assert_eq!(wrong, right);
+    assert_eq!(right.1, generic("127.0.0.1"));
+    let (status, body) = forward_get_as(&eg, "localhost", p, "/plain").await;
+    assert!(status.contains(" 403"), "{status}");
+    assert_eq!(body, generic("localhost"));
+    let log = audit.text();
+    assert!(log.matches("secret probe lockout: ").count() >= 3, "{log}");
+    assert_eq!(
+        log.matches(r#""kind": "secret_probe_suspected""#).count(),
+        1,
+        "{log}"
+    );
+    assert!(!log.contains(SECRET), "{log}");
+}
+
 #[tokio::test]
 async fn large_responses_stream_past_the_buffer_cap_in_bounded_memory() {
     let root = test_root();

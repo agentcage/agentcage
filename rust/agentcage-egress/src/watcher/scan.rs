@@ -523,6 +523,25 @@ impl Watcher {
                 None,
             ));
         }
+        let probes = match ind.get("secret_probe_suspected_records") {
+            Some(Json::Int(n)) => *n,
+            _ => 0,
+        };
+        if probes > 0 {
+            self.record_finding(&finding(
+                "critical",
+                "the cage repeatedly sent real secret values (possible secret guessing)",
+                &format!(
+                    "{probes} secret_probe_suspected record(s) in this window: the egress blocked \
+                     several requests carrying a real secret value and locked outbound traffic \
+                     out. A cage only holds placeholders, so it either obtained a secret some \
+                     other way or is guessing one against the block"
+                ),
+                "read the records with `agentcage cage audit`, stop the cage if the traffic is \
+                 not expected, and rotate the secret they name if it is short or guessable",
+                None,
+            ));
+        }
         if ind.get("audit_ring_saturated").is_some_and(Json::is_truthy) {
             self.record_finding(&finding(
                 "low",

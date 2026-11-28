@@ -882,6 +882,28 @@ fn a_saturated_ring_is_a_finding() {
 }
 
 #[test]
+fn a_secret_probe_record_is_a_critical_finding_without_the_model() {
+    let mut probe = flow("evil.example");
+    probe.set("kind", Json::string(super::digest::SECRET_PROBE_KIND));
+    probe.set("decision", Json::string("blocked"));
+    let mut h = harness("", vec![flow("a.example"), probe], domains(&[], &[]), true);
+    h.llm.ok(NO_FINDINGS);
+    h.tick();
+    let found = h.findings();
+    let finding = found
+        .iter()
+        .find(|f| {
+            f.get("title").and_then(Json::as_str)
+                == Some("the cage repeatedly sent real secret values (possible secret guessing)")
+        })
+        .unwrap_or_else(|| panic!("{found:?}"));
+    assert_eq!(
+        finding.get("severity").and_then(Json::as_str),
+        Some("critical")
+    );
+}
+
+#[test]
 fn a_full_fidelity_scan_raises_the_budget() {
     let flood: Vec<Json> = (0..80)
         .map(|i| {

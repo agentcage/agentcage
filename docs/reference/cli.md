@@ -396,6 +396,8 @@ agentcage secret set my-agent ANTHROPIC_API_KEY
 - `--placeholder TEXT`: Provide an explicit placeholder string (implies `--declare`).
 - `--inject-to TEXT`: Restrict substitution to specific domains (repeatable).
 
+A value shorter than 16 bytes is stored, with a warning on stderr: a compromised cage can recover a short secret by guessing it against the egress's own leak protection (see [Security Model](../explain/security-model.md), residual risk 6). `cage create -s` warns the same way.
+
 ---
 
 ### `agentcage secret list NAME` (Alias: `ls`)
@@ -446,7 +448,7 @@ agentcage cage audit my-agent --summary --since 24h
 agentcage cage audit my-agent -f -d blocked
 ```
 
-Every record the egress audits is listed, not only HTTP and DNS decisions: protocol-relay commands and failures (`imap_command`, `smtp_data`, `relay_start_failed`, ...), Policy API requests (`policy_*`), watcher findings and revocations (`watcher_*`), blocked TCP bypasses and private-address peers, upstream failures (`upstream_error`, `decision: error`), flows the egress refused after an internal error (`internal_error`), and config edits it refused to apply (`config_reload_failed`). In the table, a record without an HTTP method shows its kind's family (`IMAP`, `SMTP`, `POLICY`, ...) in the METHOD column, the relay name in HOST when it has no host, the relay command in PATH, and its full `kind` at the start of REASON. `--summary` counts `policy_*` and `watcher_*` records separately from traffic and lists every kind it saw.
+Every record the egress audits is listed, not only HTTP and DNS decisions: protocol-relay commands and failures (`imap_command`, `smtp_data`, `relay_start_failed`, ...), Policy API requests (`policy_*`), watcher findings and revocations (`watcher_*`), blocked TCP bypasses and private-address peers, suspected secret guessing (`secret_probe_suspected`), upstream failures (`upstream_error`, `decision: error`), flows the egress refused after an internal error (`internal_error`), and config edits it refused to apply (`config_reload_failed`). In the table, a record without an HTTP method shows its kind's family (`IMAP`, `SMTP`, `POLICY`, ...) in the METHOD column, the relay name in HOST when it has no host, the relay command in PATH, and its full `kind` at the start of REASON. `--summary` counts `policy_*` and `watcher_*` records separately from traffic and lists every kind it saw.
 
 **Options**:
 - `-d, --decision [blocked|flagged|allowed]`: Filter by proxy decision (repeatable). Records with no decision (for example a Policy API introspection read) never match.

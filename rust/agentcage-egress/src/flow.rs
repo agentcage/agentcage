@@ -43,7 +43,8 @@ use crate::audit::{self, AuditSink as _, Decision, Direction as AuditDirection, 
 use crate::capture::{FlowInfo, capture_inspectors};
 use crate::engine::{Engine, Live};
 use crate::inspect::{
-    Action, Context, Direction as InspectDirection, Phase, Verdict, run_chain, shannon_entropy,
+    Action, Context, Direction as InspectDirection, Phase, Severity, Verdict, run_chain,
+    shannon_entropy,
 };
 use crate::json::{self, Json, object};
 use crate::message::{Request, Response};
@@ -67,6 +68,14 @@ const FORWARDING_HEADERS: [&str; 5] = [
     "x-real-ip",
     "forwarded",
 ];
+
+/// What the client is told when the secret-injection policy blocked its
+/// request, whichever rule matched and whether the request was looked at
+/// at all (it is not during a probe lockout). The audit record carries
+/// the real reason: telling the cage which secret its bytes matched
+/// would let it test guesses against one secret at a time.
+pub const SECRET_POLICY_REASON: &str =
+    "request blocked by egress policy; the reason is in the operator's audit log";
 
 /// One forwarded flow's state, from the request hook to its end.
 #[derive(Debug)]
@@ -527,11 +536,16 @@ impl Pipeline {
         source: &str,
         results: &[Verdict],
     ) -> Response {
-        let reason = results
-            .iter()
-            .find(|r| r.action == Action::Block)
-            .map_or_default(|r| r.reason.clone());
-        let resp = json_response(403, block_body(true, &reason, &req.host));
+        let block = results.iter().find(|r| r.action == Action::Block);
+        let reason = block.map_or_default(|r| r.reason.clone());
+        // The secret-injection policy's reason names the rule: it goes to
+        // the audit record and the capture entry, not to the client.
+        let shown = if block.is_some_and(|r| r.inspector == crate::inject::INSPECTOR_NAME) {
+            SECRET_POLICY_REASON
+        } else {
+            &reason
+        };
+        let resp = json_response(403, block_body(true, shown, &req.host));
         let mut rec = record(req, direction, Decision::Blocked, &reason, results);
         source.clone_into(&mut rec.source);
         rec.emit(&*self.engine.audit, live.log_allowed);
@@ -621,6 +635,63 @@ impl Pipeline {
         self.sni_blocklisted(conn, req, live)
     }
 
+    /// The verdict for a cage → world request or WebSocket message sent
+    /// during a probe lockout ([`Engine::probe_lockout`]): refused without
+    /// being looked at, so it tells the cage nothing about its content.
+    fn probe_lockout(&self) -> Option<Verdict> {
+        let left = self.engine.probe_lockout()?;
+        Some(Verdict::new(
+            crate::inject::INSPECTOR_NAME,
+            Action::Block,
+            format!(
+                "secret probe lockout: outbound requests are refused for another {} seconds \
+                 after repeated blocks of real secret values (see the secret_probe_suspected \
+                 record)",
+                left.as_secs().max(1)
+            ),
+            Severity::Critical,
+        ))
+    }
+
+    /// Count a literal-value block of something the cage sent, and write
+    /// the `secret_probe_suspected` record when it starts a lockout.
+    fn probe_hit(&self, req: &Request, verdict: &Verdict) {
+        if verdict.action != Action::Block {
+            return;
+        }
+        if let Some(alarm) = self.engine.probe_hit() {
+            self.engine.audit.emit(audit::secret_probe_suspected(
+                DateTime::now_utc(),
+                req,
+                &verdict.reason,
+                alarm.hits,
+                alarm.lockout.as_secs(),
+            ));
+        }
+    }
+
+    /// Step 8: the injection policy's verdict on `req`, or the 403 for a
+    /// request sent during a probe lockout, when nothing the cage sends
+    /// is looked at. A request from the world (inbound) is not the
+    /// cage's: it neither counts as a probe nor is locked out.
+    fn injection_policy(
+        &self,
+        live: &Live,
+        req: &mut Request,
+        direction: AuditDirection,
+    ) -> Result<Result<Option<Verdict>, Box<Response>>, Failure> {
+        let outbound = direction == AuditDirection::Outbound;
+        if outbound && let Some(verdict) = self.probe_lockout() {
+            let resp = self.blocked(live, req, direction, "", &[verdict]);
+            return Ok(Err(Box::new(resp)));
+        }
+        let verdict = self.engine.injector.check_injection_policy(req)?;
+        if outbound && let Some(verdict) = &verdict {
+            self.probe_hit(req, verdict);
+        }
+        Ok(Ok(verdict))
+    }
+
     /// Steps 6 and 7: the per-host rate limit and the rebind backstop.
     fn host_gates(&self, req: &Request, live: &Live) -> Option<Response> {
         let engine = &self.engine;
@@ -690,7 +761,10 @@ impl Pipeline {
         }
         // Step 8: injection policy (no mutation), then step 9: the
         // context, before injection.
-        let inject_result = engine.injector.check_injection_policy(req)?;
+        let inject_result = match self.injection_policy(&live, req, direction)? {
+            Ok(verdict) => verdict,
+            Err(resp) => return Ok(RequestAction::Respond(*resp)),
+        };
         let (mut ctx, moved, _copy) = self.held_context(req, direction).await?;
         let mut results = Vec::new();
         if let Some(verdict) = inject_result {
@@ -1009,7 +1083,20 @@ impl Pipeline {
         let engine = &self.engine;
         let body = msg.content.clone();
         let mut results = Vec::new();
+        if let Some(v) = self.probe_lockout() {
+            let reason = format!("websocket: {}", v.reason);
+            record(
+                req,
+                AuditDirection::Outbound,
+                Decision::Blocked,
+                &reason,
+                &[v],
+            )
+            .emit(&*engine.audit, live.log_allowed);
+            return Ok((WsVerdict::Drop, Decision::Blocked));
+        }
         if let Some(v) = engine.injector.check_ws_injection_policy(&body, &req.host) {
+            self.probe_hit(req, &v);
             results.push(v.clone());
             ctx.prior_results.push(v);
         }

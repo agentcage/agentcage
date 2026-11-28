@@ -2032,6 +2032,13 @@ fn build_rule(
         );
         return None;
     }
+    // The value is first seen here for the sources the host never reads
+    // (`env:`, `cmd:`, a store written by hand).
+    if let Some(warning) =
+        agentcage_core::config::secret::weak_secret_warning(&env_name, &real_value)
+    {
+        eprintln!("secret_injection: warning: {warning}");
+    }
     let inject_body = entry.get("inject_body").is_some_and(config::truthy);
     let inject_headers: Vec<String> = match entry.get("inject_headers") {
         Some(Value::Sequence(items)) => items
