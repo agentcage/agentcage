@@ -1212,7 +1212,8 @@
               {
                 "kind": "policy_request",
                 "ts": "2026-03-14T15:09:26.535897+00:00",
-                "domain": "x.com\n",
+                "domain": "x.com\\n",
+                "domain_length": 6,
                 "decision": "rejected",
                 "reason": "invalid domain syntax"
               }
@@ -1355,7 +1356,8 @@
               {
                 "kind": "policy_request",
                 "ts": "2026-03-14T15:09:26.535897+00:00",
-                "domain": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.com",
+                "domain": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa...[truncated]",
+                "domain_length": 254,
                 "decision": "rejected",
                 "reason": "invalid domain syntax"
               }

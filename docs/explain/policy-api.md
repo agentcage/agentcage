@@ -169,6 +169,8 @@ These run in code and the model cannot influence them:
 - **Never-grant floor**: `internal`, `local`, `localhost`, `metadata.goog`, the control host itself, every subdomain of these, and any name that encodes a private address for a wildcard DNS service (`10-0-0-1.nip.io`, `192.168.1.1.sslip.io`) are refused without calling the model (`403`, `retryable: false`).
 - **Capacity**: at most 32 live grants, counting decisions still in flight (`409`).
 - **Rate limit**: one shared token bucket, 1 request per second with a burst of 5 by default (`agents.decider.rate_limit`), for requests and removals together (`429`). Reloading the config does not refill it.
+- **Control-path limits**: every route that writes an audit record is also behind a limiter that has no config key. `GET /v1/allowlist` gets 2 requests per second with a burst of 20; every `POST` (and any request with an oversized body) shares 1 request per second with a burst of 20, checked before the body is parsed, so a rejection that never reaches the decider (missing reason, bad syntax, already allowed, never-grant) costs a token too. Raising `agents.decider.rate_limit` above these numbers raises the `POST` limit with it; `requests_per_second: 0` lifts the decider's limit but not this one. Over a limit the answer is `429` and nothing is audited per call: the limiter writes one `policy_rate_limited` record when the refusals start and at most one a minute after that, each with a `suppressed` count of the requests refused since the last. A cage therefore cannot use the control host to fill the audit log or to push records out of the [traffic watcher](traffic-watcher.md)'s ring.
+- **Bounded audit records**: a `domain` that is longer than 253 bytes or holds control characters is audited as an escaped 64-character preview plus `domain_length`, never whole. A valid hostname is always recorded as sent.
 - **Fail closed**: an unconfigured provider is a `503`; any error, timeout, missing tool call or malformed answer from the model is a denial. A `ttl_seconds` above 86400 is clamped to a day, and a negative one is a denial.
 
 ---
@@ -184,7 +186,7 @@ When the decider grants a domain:
 
 On a grant, the domain is still subject to everything else: SNI/Host matching, the inspectors, secret injection rules, the rate limit, and the peer guard, which refuses a grant-only host that resolves to a private address.
 
-Every request, decision and removal is audited (`policy_request`, `policy_introspect`, `policy_removal`, `policy_grant_expired`) and shown by `agentcage cage audit`.
+Every request, decision and removal is audited (`policy_request`, `policy_introspect`, `policy_removal`, `policy_grant_expired`) and shown by `agentcage cage audit`. Requests refused by a control-path limit are audited in aggregate (`policy_rate_limited`).
 
 ---
 

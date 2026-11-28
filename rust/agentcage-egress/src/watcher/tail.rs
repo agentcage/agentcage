@@ -68,7 +68,9 @@ pub type FileId = (u64, u64);
 /// One read's result, staged until [`CaptureTail::commit`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct TailRead {
-    /// Samples from the complete lines read, newest `max_flows` kept.
+    /// One sample per complete line read, oldest first. Not cut here: a
+    /// read is bounded by the chunk size, and which samples reach the
+    /// model is decided after dedup, by [`super::digest::cap_samples`].
     pub samples: Vec<Json>,
     /// The offset just past the last complete line consumed.
     pub offset: u64,
@@ -135,13 +137,12 @@ impl CaptureTail {
 
     /// Read new complete lines into samples, staging the new offset.
     ///
-    /// `window_seconds` filters a reset scan; `max_flows` caps the
-    /// samples; `warn` receives the operator-facing warnings.
+    /// `window_seconds` filters a reset scan; `warn` receives the
+    /// operator-facing warnings.
     pub fn read(
         &mut self,
         now: DateTime,
         window_seconds: f64,
-        max_flows: usize,
         mut rng: Option<&mut ScanRng>,
         warn: &mut dyn FnMut(&str),
     ) -> TailRead {
@@ -226,9 +227,8 @@ impl CaptureTail {
             }
             samples.push(sample_capture(&entry, "", rng.as_deref_mut()));
         }
-        if samples.len() > max_flows {
-            samples.drain(..samples.len() - max_flows);
-        }
+        // No newest-N cut: it would let a burst of harmless requests
+        // evict the lines before it, deterministically and before dedup.
         staged(samples, new_offset, self.skipped)
     }
 

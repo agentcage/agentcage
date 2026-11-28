@@ -96,6 +96,8 @@ impl HttpTransport for Scripted {
 #[derive(Debug)]
 struct TestEnv {
     now: DateTime,
+    /// Seconds added to the frozen monotonic clock ([`TestEnv::advance`]).
+    elapsed: AtomicU64,
     ids: AtomicU64,
     secrets: HashMap<String, String>,
     version: String,
@@ -106,6 +108,7 @@ impl TestEnv {
     fn new(secrets: HashMap<String, String>, version: &str, replies: Vec<Json>) -> Arc<Self> {
         Arc::new(Self {
             now: DateTime::from_isoformat("2026-03-14T15:09:26.535897+00:00").unwrap(),
+            elapsed: AtomicU64::new(0),
             ids: AtomicU64::new(0),
             secrets,
             version: version.to_owned(),
@@ -115,6 +118,11 @@ impl TestEnv {
             }),
         })
     }
+
+    /// Move the monotonic clock forward.
+    fn advance(&self, seconds: u32) {
+        self.elapsed.fetch_add(u64::from(seconds), Ordering::SeqCst);
+    }
 }
 
 impl PolicyEnv for TestEnv {
@@ -122,8 +130,10 @@ impl PolicyEnv for TestEnv {
         self.now
     }
     fn monotonic(&self) -> f64 {
-        // Frozen: a bucket never refills within a case.
-        1000.0
+        // Frozen unless a test advances it: a bucket never refills
+        // within a corpus case.
+        let elapsed = u32::try_from(self.elapsed.load(Ordering::SeqCst)).unwrap();
+        1000.0 + f64::from(elapsed)
     }
     fn request_id(&self) -> String {
         format!("req_{:024x}", self.ids.fetch_add(1, Ordering::SeqCst) + 1)
@@ -469,6 +479,241 @@ fn grant_reply() -> Json {
             ),
         ),
     ])
+}
+
+// ── audited routes are bounded ───────────────────────────────
+
+fn call(api: &PolicyApi, method: &str, path: &str, body: &[u8]) -> ControlResponse {
+    api.handle(&ControlRequest {
+        method,
+        path,
+        body,
+        headers: &[],
+    })
+}
+
+fn kinds(audit: &[Json]) -> Vec<&str> {
+    audit
+        .iter()
+        .map(|e| e.get("kind").and_then(Json::as_str).unwrap())
+        .collect()
+}
+
+fn audit_bytes(audit: &[Json]) -> usize {
+    audit.iter().map(|e| json::to_string(e).len()).sum()
+}
+
+#[test]
+fn six_thousand_introspections_write_a_bounded_audit_trail() {
+    let (_tmp, api, env) = simple_api("introspect-flood", vec![], "{}");
+    let mut audit = Vec::new();
+    let mut statuses = Vec::new();
+    for _ in 0..6000 {
+        let r = call(&api, "GET", "/v1/allowlist", b"");
+        statuses.push(r.status);
+        audit.extend(r.audit);
+    }
+    let burst = 20;
+    assert!(statuses[..burst].iter().all(|s| *s == 200));
+    assert!(statuses[burst..].iter().all(|s| *s == 429));
+    // The burst, and one record for the whole run of refusals.
+    assert_eq!(audit.len(), burst + 1, "{:?}", kinds(&audit));
+    assert_eq!(kinds(&audit)[burst], "policy_rate_limited");
+    assert_eq!(audit[burst].get("limit"), Some(&Json::string("introspect")));
+    assert_eq!(audit[burst].get("suppressed"), Some(&Json::Int(1)));
+
+    // A minute on, the next call is served and carries the count of what
+    // was refused in between: delayed, never lost, never one per call.
+    env.advance(60);
+    let r = call(&api, "GET", "/v1/allowlist", b"");
+    assert_eq!(r.status, 200);
+    assert_eq!(
+        kinds(&r.audit),
+        ["policy_rate_limited", "policy_introspect"]
+    );
+    assert_eq!(r.audit[0].get("suppressed"), Some(&Json::Int(5979)));
+
+    // The health probe is neither limited nor audited.
+    let r = call(&api, "GET", "/v1/health", b"");
+    assert_eq!((r.status, r.audit.len()), (200, 0));
+}
+
+#[test]
+fn the_rejections_that_never_reach_the_decider_are_rate_limited() {
+    // Each of these wrote one audit record per call and returned before
+    // the decider's bucket — which `requests_per_second: 0` turns off.
+    let oversized = vec![b'x'; MAX_BODY + 1];
+    let cases: [(&str, &str, &[u8], u16); 6] = [
+        (
+            "missing-reason",
+            "/v1/allowlist/requests",
+            br#"{"domain": "x.com"}"#,
+            400,
+        ),
+        (
+            "invalid-syntax",
+            "/v1/allowlist/requests",
+            br#"{"domain": "not a domain", "reason": "x"}"#,
+            400,
+        ),
+        (
+            "already-allowed",
+            "/v1/allowlist/requests",
+            br#"{"domain": "a.com", "reason": "x"}"#,
+            200,
+        ),
+        (
+            "never-grant",
+            "/v1/allowlist/requests",
+            br#"{"domain": "metadata.goog", "reason": "x"}"#,
+            403,
+        ),
+        (
+            "removal-not-found",
+            "/v1/allowlist/removals",
+            br#"{"domain": "x.com"}"#,
+            404,
+        ),
+        ("body-too-large", "/v1/anything", &oversized, 413),
+    ];
+    for (tag, path, body, status) in cases {
+        let (_tmp, api, _env) = simple_api(tag, vec![], "{requests_per_second: 0}");
+        let mut audit = Vec::new();
+        let mut statuses = Vec::new();
+        for _ in 0..500 {
+            let r = call(&api, "POST", path, body);
+            statuses.push(r.status);
+            audit.extend(r.audit);
+        }
+        assert!(statuses[..20].iter().all(|s| *s == status), "{tag}");
+        assert!(statuses[20..].iter().all(|s| *s == 429), "{tag}");
+        assert_eq!(audit.len(), 21, "{tag}: {:?}", kinds(&audit));
+        assert_eq!(audit[20].get("limit"), Some(&Json::string("control")));
+    }
+}
+
+#[test]
+fn the_429_tells_the_agent_to_wait_and_names_no_domain() {
+    let (_tmp, api, _env) = simple_api("429-body", vec![], "{}");
+    let mut last = call(&api, "GET", "/v1/allowlist", b"");
+    for _ in 0..20 {
+        last = call(&api, "GET", "/v1/allowlist", b"");
+    }
+    assert_eq!(last.status, 429);
+    let body = json::parse(std::str::from_utf8(&last.body).unwrap()).unwrap();
+    assert_eq!(body.get("status"), Some(&Json::string("denied")));
+    assert_eq!(body.get("retryable"), Some(&Json::Bool(true)));
+    assert_eq!(
+        body.get("reason"),
+        Some(&Json::string("request rate limit exceeded"))
+    );
+    assert!(body.get("id").is_some());
+}
+
+#[test]
+fn the_limiters_are_separate_and_a_reload_does_not_refill_them() {
+    let (_tmp, api, _env) = simple_api("separate", vec![], "{requests_per_second: 0}");
+    for _ in 0..25 {
+        call(&api, "GET", "/v1/allowlist", b"");
+    }
+    // Polling the allowlist dry does not lock the agent out of asking.
+    let r = call(
+        &api,
+        "POST",
+        "/v1/allowlist/requests",
+        br#"{"domain": "a.com", "reason": "x"}"#,
+    );
+    assert_eq!(r.status, 200);
+    let config = Config::parse(
+        "t",
+        "domains: {allow: [a.com]}\nagents:\n  decider: {enable: true, provider: openrouter, \
+         model: m, api_key: 'env:K'}\n",
+    )
+    .unwrap();
+    api.reconfigure(&config, api.domain()).unwrap();
+    assert_eq!(call(&api, "GET", "/v1/allowlist", b"").status, 429);
+}
+
+#[test]
+fn a_raised_decider_limit_raises_the_control_limit_with_it() {
+    let (_tmp, api, _env) = simple_api("raised", vec![], "{requests_per_second: 5, burst: 50}");
+    let body = br#"{"domain": "a.com", "reason": "x"}"#;
+    let ok = (0..60)
+        .filter(|_| call(&api, "POST", "/v1/allowlist/requests", body).status == 200)
+        .count();
+    assert_eq!(ok, 50);
+}
+
+#[test]
+fn an_oversized_domain_is_audited_as_a_short_escaped_preview() {
+    // The poison pill: `{"domain": "<4000 two-byte chars>", "reason": "x"}`
+    // is a 400 whose audit record carried all 8000 bytes, 200 times over.
+    let domain = "é".repeat(4000);
+    let body = format!(r#"{{"domain": "{domain}", "reason": "x"}}"#);
+    assert!(body.len() <= MAX_BODY);
+    let (_tmp, api, _env) = simple_api("pill", vec![], "{}");
+    let mut audit = Vec::new();
+    for _ in 0..200 {
+        audit.extend(call(&api, "POST", "/v1/allowlist/requests", body.as_bytes()).audit);
+    }
+    assert_eq!(audit.len(), 21);
+    assert!(audit_bytes(&audit) < 16 * 1024, "{}", audit_bytes(&audit));
+    let first = &audit[0];
+    assert_eq!(
+        first.get("reason"),
+        Some(&Json::string("invalid domain syntax"))
+    );
+    assert_eq!(first.get("domain_length"), Some(&Json::Int(8000)));
+    let shown = first.get("domain").and_then(Json::as_str).unwrap();
+    assert!(shown.is_ascii(), "{shown}");
+    assert!(shown.ends_with("...[truncated]"), "{shown}");
+    assert!(shown.len() < 700, "{}", shown.len());
+
+    // The same value with no reason takes the earlier gate, and is cut too.
+    let (_tmp, api, _env) = simple_api("pill-noreason", vec![], "{}");
+    let body = format!(r#"{{"domain": "{domain}"}}"#);
+    let r = call(&api, "POST", "/v1/allowlist/requests", body.as_bytes());
+    assert_eq!(r.status, 400);
+    assert_eq!(r.audit[0].get("domain_length"), Some(&Json::Int(8000)));
+    assert!(audit_bytes(&r.audit) < 1024);
+
+    // A removal's domain is the cage's text as well.
+    let r = call(&api, "POST", "/v1/allowlist/removals", body.as_bytes());
+    assert_eq!(r.status, 400);
+    assert!(audit_bytes(&r.audit) < 1024);
+}
+
+#[test]
+fn a_valid_or_merely_wrong_domain_is_audited_verbatim() {
+    assert_eq!(
+        domain_fields("docs.rs"),
+        vec![("domain", Json::string("docs.rs"))]
+    );
+    assert_eq!(
+        domain_fields("not a domain"),
+        vec![("domain", Json::string("not a domain"))]
+    );
+    let longest = format!("{}.com", "a".repeat(249));
+    assert_eq!(longest.len(), AUDIT_DOMAIN_BYTES);
+    assert_eq!(domain_fields(&longest).len(), 1);
+    // A control character is escaped rather than written into the log.
+    assert_eq!(
+        domain_fields("x.com\u{1b}[2J"),
+        vec![
+            ("domain", Json::string("x.com\\u{1b}[2J")),
+            ("domain_length", Json::Int(9)),
+        ]
+    );
+}
+
+#[test]
+fn the_413_record_previews_the_path_and_method() {
+    let (_tmp, api, _env) = simple_api("413", vec![], "{}");
+    let path = format!("/{}", "p".repeat(6000));
+    let method = "m".repeat(3000);
+    let r = call(&api, &method, &path, &vec![b'x'; MAX_BODY + 1]);
+    assert_eq!(r.status, 413);
+    assert!(audit_bytes(&r.audit) < 1024, "{}", audit_bytes(&r.audit));
 }
 
 #[test]

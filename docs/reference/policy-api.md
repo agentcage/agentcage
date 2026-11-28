@@ -16,6 +16,7 @@ The **Policy API** is a control plane the egress proxy serves to the caged agent
 | **Responses** | `Content-Type: application/json` |
 | **Paths** | Compared exactly, query string included: `/v1/health?x=1` is a `404` |
 | **Rate limit** | One token bucket shared by requests and removals: 1 request/second, burst 5 (`agents.decider.rate_limit`) |
+| **Control-path limits** | Fixed, in front of every audited route: `GET /v1/allowlist` 2 requests/second, burst 20; every `POST` 1 request/second, burst 20 (see [Rate limits](#rate-limits)) |
 
 ---
 
@@ -38,7 +39,7 @@ Not rate limited, not audited.
 
 ### 2. Effective allowlist (`GET /v1/allowlist`)
 
-Audited as `policy_introspect`.
+Audited as `policy_introspect`. Limited to 2 requests per second with a burst of 20; over that, `429` (see [Rate limits](#rate-limits)).
 
 ```json
 {
@@ -91,6 +92,7 @@ The checks run in this order, and the first that applies decides the response:
 
 | # | Check | Status | Body |
 | :-- | :-- | :-- | :-- |
+| 0 | Control-path limit (before the body is parsed) | `429` | `status: "denied"`, `retryable: true`, no `domain` |
 | 1 | Body is not a JSON object, or nests deeper than 128 levels | `400` | `{"error": "invalid JSON body"}` |
 | 2 | `reason` empty | `400` | `{"error": "a non-empty 'reason' justification is required"}` |
 | 3 | `domains` not in allowlist mode | `400` | `{"error": "request endpoint requires allowlist mode"}` |
@@ -98,7 +100,7 @@ The checks run in this order, and the first that applies decides the response:
 | 5 | Already allowed (baseline or live grant, unexpired) | `200` | `status: "already_allowed"`, no decider call |
 | 6 | Never-grant floor | `403` | `status: "denied"`, `retryable: false` |
 | 7 | 32 live grants (decisions in flight count) | `409` | `status: "denied"`, `retryable: true` |
-| 8 | Rate limit | `429` | `status: "denied"`, `retryable: true` |
+| 8 | Decider rate limit (`agents.decider.rate_limit`) | `429` | `status: "denied"`, `retryable: true` |
 | 9 | Decider not configured (no provider, model or key) | `503` | `{"error": "llm provider not configured"}` |
 | 10 | Decider denies, errors, times out or answers malformed | `403` | `status: "denied"`, `retryable: true` |
 | 11 | Decider grants | `200` | `status: "granted"` |
@@ -189,7 +191,7 @@ Content-Type: application/json
 {"domain": "docs.rs", "reason": "task finished"}
 ```
 
-`reason` is optional. Removals share the request rate limit and are audited as `policy_removal`.
+`reason` is optional. Removals share the request rate limit and the control-path limit, and are audited as `policy_removal`.
 
 | Case | Status | Body |
 | :-- | :-- | :-- |
@@ -207,8 +209,45 @@ A removal takes effect at once: the domain inspector stops allowing the name, th
 
 | Case | Status | Body |
 | :-- | :-- | :-- |
-| Any request with a body over 8 KiB | `413` | `{"error": "request body too large"}` |
+| Any request with a body over 8 KiB | `413` | `{"error": "request body too large"}` (counts against the `POST` control-path limit) |
 | Unknown path, or a known path with the wrong method | `404` | `{"error": "not found"}` |
+
+---
+
+## Rate limits
+
+Two layers, both token buckets, both answered with `429`:
+
+| Limit | Applies to | Rate | Configurable |
+| :-- | :-- | :-- | :-- |
+| Decider | Requests that reach the decider, and removals | 1 request/second, burst 5 | `agents.decider.rate_limit` (`requests_per_second: 0` disables it) |
+| Control path, read | `GET /v1/allowlist` | 2 requests/second, burst 20 | No |
+| Control path, write | Every `POST`, and any request with a body over 8 KiB | 1 request/second, burst 20 | Only upwards: it is never lower than the decider limit |
+
+The control-path limits exist so that no route which writes an audit record can be called without bound. They are checked first, before the body is parsed, so a request that would be rejected without reaching the decider (missing `reason`, invalid domain, already allowed, never-grant, no room) uses a token as well. `GET /v1/health` and `404`s are not audited and not limited. Reloading the config refills none of the buckets.
+
+#### `429` — control-path limit
+```json
+{
+  "id": "req_…",
+  "status": "denied",
+  "reason": "request rate limit exceeded",
+  "suggestion": "wait a few seconds before calling the policy API again",
+  "retryable": true
+}
+```
+
+A request refused by a control-path limit is not audited on its own. The limiter writes one `policy_rate_limited` record when a run of refusals starts and at most one per minute after that:
+
+```json
+{"kind": "policy_rate_limited", "ts": "…", "limit": "introspect", "decision": "rejected", "reason": "rate limit", "suppressed": 5979}
+```
+
+`limit` is `introspect` or `control`; `suppressed` is the number of requests refused since the previous such record.
+
+## Audit record bounds
+
+A `policy_request` or `policy_removal` record carries the `domain` the agent sent. A valid hostname is recorded as sent. A value longer than 253 bytes, or one holding control characters, is recorded as its first 64 characters escaped to printable ASCII (`...[truncated]` appended when cut) with the original byte length in `domain_length`. The `path` and `method` of a `413` record are cut the same way.
 
 ---
 
@@ -232,7 +271,7 @@ A granted host is also checked when the egress connects to it: if it resolves to
 | `404` | Unknown endpoint, or a removal of something that is not a live grant. |
 | `409` | 32 live grants already. |
 | `413` | Body over 8 KiB. |
-| `429` | Rate limit (1 rps, burst 5 by default). |
+| `429` | A rate limit: the decider's (1 rps, burst 5 by default) or a fixed control-path limit. |
 | `503` | The decider has no provider, model or key configured. |
 
 ---

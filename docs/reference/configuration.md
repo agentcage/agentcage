@@ -286,7 +286,7 @@ Keys both agents take:
 | Key | Default | Accepted values |
 | :-- | :-- | :-- |
 | `host` | `agentcage.local` | A dotted hostname. Not an IP literal or a single label, and not listed in `domains.allow`, `block` or `passthrough`. This is the synthetic control host the cage calls. |
-| `rate_limit.requests_per_second` | `1.0` | `>= 0`. `0` disables the limit. |
+| `rate_limit.requests_per_second` | `1.0` | `>= 0`. `0` disables this limit. The Policy API's fixed [control-path limits](policy-api.md#rate-limits) apply whatever is set here. |
 | `rate_limit.burst` | `5` | `>= 0`. |
 
 The decider requires `domains` allowlist mode. In blocklist mode everything not blocked is already reachable, so a grant means nothing. Some decider limits are fixed and have no config key:
@@ -299,8 +299,8 @@ The decider requires `domains` allowlist mode. In blocklist mode everything not 
 | :-- | :-- | :-- |
 | `interval_seconds` | `900` | `>= 60`. One scan per interval at most, and none when the window had no traffic. |
 | `window_seconds` | `3600` | Greater than 0 and at most `86400`. How far back into the capture the first scan after an egress (re)start reads. |
-| `max_flows` | `200` | `10` to `2000`. |
-| `max_digest_tokens` | `8000` | `0` (unbounded, with a warning) or `2000` to `500000`. This is the only setting that caps spend whatever the traffic volume. |
+| `max_flows` | `200` | `10` to `2000`. Capture samples per digest, counted after identical requests are collapsed; every distinct request shape keeps one while they fit. |
+| `max_digest_tokens` | `8000` | `0` (unbounded, with a warning) or `2000` to `500000`. This is the only setting that caps spend whatever the traffic volume; it bounds the whole digest. |
 | `auto_revoke` | `true` | A real boolean. With `false`, revocations become findings for you to apply. |
 | `dedup_samples` | `true` | A real boolean. |
 

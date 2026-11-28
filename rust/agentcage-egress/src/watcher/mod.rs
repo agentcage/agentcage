@@ -43,7 +43,9 @@ mod corpus;
 mod scenario;
 
 pub use config::WatcherConfig;
-pub use digest::{DigestInput, build_digest, dedup_samples, est_tokens, fit_to_budget};
+pub use digest::{
+    DigestInput, build_digest, cap_samples, dedup_samples, est_tokens, fit_to_budget,
+};
 pub use prompt::{is_never_revoke, normalise_finding, review_tool, system_prompt};
 pub use runner::{LoopHandle, WatcherManager};
 pub use sample::{excerpt_body, redact_headers, sample_capture};

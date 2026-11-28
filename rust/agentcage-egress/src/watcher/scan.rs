@@ -6,6 +6,13 @@
 //! a failed scan: the drained ring batch is pushed back to the front of
 //! the ring and the capture offset stays uncommitted, so the next tick
 //! re-analyses the same window plus anything newer.
+//!
+//! That retry is bounded. A window whose review fails
+//! [`MAX_BATCH_FAILURES`] times in a row is dropped — loudly, with a
+//! `high` finding and a summary carried into the next digest — because a
+//! batch that can never be reviewed would otherwise ride every later scan
+//! and fail it too, and a cage that can craft one would have switched the
+//! watcher off.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -24,7 +31,7 @@ use crate::llm::{ToolCall, ToolCaller};
 use super::ScanRng;
 use super::coerce;
 use super::config::WatcherConfig;
-use super::digest::{DigestInput, build_digest, est_tokens};
+use super::digest::{Counter, DigestInput, build_digest, est_tokens};
 use super::prompt::{self, COMPLIANCE_RETRY};
 use super::tail::{CaptureTail, TailLimits, TailRead};
 
@@ -44,6 +51,13 @@ pub const FULL_SCAN_PROB: f64 = 0.05;
 
 /// The full-fidelity budget multiple.
 pub const FULL_SCAN_BUDGET_MULT: usize = 4;
+
+/// Consecutive failed scans after which the window they kept retrying is
+/// dropped unreviewed (and reported), so later traffic is analysed again.
+pub const MAX_BATCH_FAILURES: u64 = 3;
+
+/// Hosts named in a dropped window's summary.
+pub const DROPPED_SUMMARY_HOSTS: usize = 10;
 
 /// `findings.jsonl` is rotated to `findings.jsonl.1` past this size, like
 /// the capture file, so a chatty model or a long outage cannot fill the
@@ -291,6 +305,12 @@ pub struct Watcher {
     refs: RefsHandle,
     tail: CaptureTail,
     consec_failures: u64,
+    /// Consecutive failures of the window now being retried; reset by a
+    /// successful review and when that window is dropped.
+    batch_failures: u64,
+    /// The summary of the last window dropped unreviewed, shown to the
+    /// model until a review succeeds.
+    dropped: Option<Json>,
     scans: u64,
     findings_total: u64,
     last_digest_tokens: usize,
@@ -324,6 +344,8 @@ impl Watcher {
             deps,
             tail,
             consec_failures: 0,
+            batch_failures: 0,
+            dropped: None,
             scans: 0,
             findings_total: 0,
             last_digest_tokens: 0,
@@ -434,13 +456,11 @@ impl Watcher {
         }
         let (entries, saturated) = self.deps.ring.drain(MAX_DRAIN);
         let warn = Arc::clone(&self.warn);
-        let read = self.tail.read(
-            now,
-            self.cfg.window_seconds,
-            self.cfg.max_flows,
-            Some(&mut rng),
-            &mut |m| warn(m),
-        );
+        let read = self
+            .tail
+            .read(now, self.cfg.window_seconds, Some(&mut rng), &mut |m| {
+                warn(m);
+            });
 
         // Quiet window: no model call, so a quiet cage costs nothing. The
         // staged offset still commits; nothing was consumed a retry needs.
@@ -481,6 +501,7 @@ impl Watcher {
                 dedup: self.cfg.dedup_samples,
                 max_digest_tokens: i64::try_from(budget).unwrap_or(i64::MAX),
                 ring_saturated: saturated,
+                dropped_evidence: self.dropped.as_ref(),
             },
             Some(&mut rng),
         );
@@ -493,10 +514,13 @@ impl Watcher {
             return TickOutcome::Abandoned;
         }
         let Some(verdict) = verdict else {
-            self.fail(now, entries);
+            self.fail(now, entries, &read);
             return TickOutcome::Failed;
         };
         self.consec_failures = 0;
+        self.batch_failures = 0;
+        // The model has now seen the summary of what was dropped.
+        self.dropped = None;
         self.tail.commit(&read);
         self.record_skip(&read);
         self.apply(now, &verdict, &refs, entries.len());
@@ -542,6 +566,23 @@ impl Watcher {
                 None,
             ));
         }
+        let cut = match ind.get("shape_groups_cut_by_max_flows") {
+            Some(Json::Int(n)) => *n,
+            _ => 0,
+        };
+        if cut > 0 {
+            self.record_finding(&finding(
+                "medium",
+                &format!("{cut} distinct request shape(s) left out of the capture sample"),
+                "the window held more distinct (host, method, path shape) groups than \
+                 agents.watcher.max_flows, so some were not shown to the model at all — a busy \
+                 cage, or many one-off request shapes sent to crowd real traffic out of the \
+                 sample. Which groups are kept is drawn at random each scan",
+                "raise agents.watcher.max_flows or shorten agents.watcher.interval_seconds, and \
+                 treat the variety itself as suspicious if the cage has no reason for it",
+                None,
+            ));
+        }
         if ind.get("audit_ring_saturated").is_some_and(Json::is_truthy) {
             self.record_finding(&finding(
                 "low",
@@ -559,10 +600,18 @@ impl Watcher {
     /// A failed review: queue the batch for retry, leave the capture
     /// offset uncommitted, and record a finding on the first failure and
     /// every tenth consecutive one, so a dead provider cannot flood the
-    /// findings file.
-    fn fail(&mut self, now: DateTime, entries: Vec<Json>) {
+    /// findings file. The [`MAX_BATCH_FAILURES`]th failure in a row drops
+    /// the window instead ([`Self::quarantine`]).
+    fn fail(&mut self, now: DateTime, entries: Vec<Json>, read: &TailRead) {
         self.consec_failures += 1;
+        self.batch_failures += 1;
         let flows = entries.len();
+        if self.batch_failures >= MAX_BATCH_FAILURES {
+            self.quarantine(&entries, read);
+            self.scans += 1;
+            self.write_state(now, flows, 0, 0, true);
+            return;
+        }
         self.deps.ring.push_back(entries);
         if self.consec_failures == 1 || self.consec_failures.is_multiple_of(10) {
             let detail = format!(
@@ -582,6 +631,54 @@ impl Watcher {
         }
         self.scans += 1;
         self.write_state(now, flows, 0, 0, true);
+    }
+
+    /// Drop a window whose review keeps failing, on the record.
+    ///
+    /// The batch is not pushed back and the capture offset is committed
+    /// past its lines, so the next scan starts on fresh traffic. What is
+    /// kept is a summary (counts and the busiest hosts, every string cut)
+    /// that rides the following digests until a review succeeds, and a
+    /// `high` finding: evidence nobody reviewed is the outcome a cage
+    /// would aim for, so it must never be a quiet one.
+    fn quarantine(&mut self, entries: &[Json], read: &TailRead) {
+        let failures = self.batch_failures;
+        self.batch_failures = 0;
+        self.tail.commit(read);
+        self.record_skip(read);
+        let summary = dropped_summary(entries, &read.samples, failures);
+        let hosts = match summary.get("top_hosts") {
+            Some(Json::Object(pairs)) if !pairs.is_empty() => pairs
+                .iter()
+                .map(|(host, n)| {
+                    format!(
+                        "{} ({})",
+                        agentcage_core::value_fmt::quote_text(&coerce::prefix(host, 80)),
+                        coerce::coerce_to_string(n)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
+            _ => "none recorded".to_owned(),
+        };
+        let detail = format!(
+            "the review of this window failed {failures} times in a row, so its {} audit \
+             record(s) and {} capture line(s) were DROPPED WITHOUT REVIEW to let later traffic \
+             be analysed. Nothing was revoked. A window that reliably breaks the review may \
+             have been built to; a provider outage or a misconfigured agent looks the same from \
+             here. Busiest hosts in the dropped window: {hosts}.",
+            entries.len(),
+            read.samples.len(),
+        );
+        self.record_finding(&finding(
+            "high",
+            &format!("watcher dropped unreviewed evidence after {failures} failed scans"),
+            &detail,
+            "review the window by hand with `agentcage cage audit <name>` and `agentcage cage \
+             har <name>`, and check the egress log for why the watcher's LLM call failed",
+            None,
+        ));
+        self.dropped = Some(summary);
     }
 
     /// A catch-up skip is evidence the watcher chose not to read:
@@ -1020,6 +1117,55 @@ pub fn grant_provenance(domain: &str, entry: &Mapping) -> Json {
         ("expires_at", field("expires_at")),
         ("source", field("source")),
         ("reason", reason),
+    ])
+}
+
+/// What is remembered of a window dropped unreviewed: counts, the time
+/// span and the busiest hosts across its audit records and capture
+/// samples. Every string is cut, so the summary cannot itself grow into
+/// the kind of digest that got the window dropped.
+fn dropped_summary(entries: &[Json], samples: &[Json], failures: u64) -> Json {
+    let count = |n: usize| Json::Int(i64::try_from(n).unwrap_or(i64::MAX));
+    let mut hosts = Counter::default();
+    let mut decisions = Counter::default();
+    let mut policy_events = 0usize;
+    for e in entries.iter().chain(samples) {
+        if coerce::str_get(e, "kind", "").starts_with("policy_") {
+            policy_events += 1;
+            continue;
+        }
+        if let Some(h) = coerce::truthy(e.get("host")) {
+            hosts.add(coerce::coerce_to_string(h));
+        }
+        let decision = coerce::str_or(e.get("decision"), "");
+        if !decision.is_empty() {
+            decisions.add(coerce::prefix(&decision, 32));
+        }
+    }
+    let ts = |e: Option<&Json>| {
+        Json::Str(coerce::prefix(
+            &coerce::str_or(e.and_then(|e| e.get("ts")), ""),
+            40,
+        ))
+    };
+    json::object([
+        (
+            "note",
+            Json::string(
+                "this earlier window was dropped WITHOUT review after repeated failed scans",
+            ),
+        ),
+        (
+            "failed_scans",
+            Json::Int(i64::try_from(failures).unwrap_or(i64::MAX)),
+        ),
+        ("audit_records", count(entries.len())),
+        ("capture_lines", count(samples.len())),
+        ("policy_events", count(policy_events)),
+        ("first_ts", ts(entries.first())),
+        ("last_ts", ts(entries.last())),
+        ("decisions", decisions.most_common(DROPPED_SUMMARY_HOSTS)),
+        ("top_hosts", hosts.most_common(DROPPED_SUMMARY_HOSTS)),
     ])
 }
 

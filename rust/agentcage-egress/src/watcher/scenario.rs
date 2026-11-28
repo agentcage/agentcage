@@ -355,11 +355,20 @@ fn a_failed_scan_pushes_back_and_the_retry_is_analysed() {
 
 #[test]
 fn the_failure_finding_is_throttled_to_the_first_and_every_tenth() {
-    let mut h = harness("", vec![flow("a.example")], domains(&[], &[]), true);
+    let mut h = harness("", Vec::new(), domains(&[], &[]), true);
     for _ in 0..20 {
+        // Fresh traffic every interval: a window that keeps failing is
+        // dropped after `MAX_BATCH_FAILURES`, and a quiet tick is no scan.
+        h.ring.push(flow("a.example"));
         h.llm.err("down");
-        h.tick();
+        assert_eq!(h.tick(), TickOutcome::Failed);
     }
+    let dropped = h
+        .titles()
+        .iter()
+        .filter(|t| t.starts_with("watcher dropped unreviewed evidence"))
+        .count();
+    assert_eq!(dropped, 6, "one per three consecutive failures");
     let failures: Vec<String> = h
         .findings()
         .iter()
@@ -862,6 +871,273 @@ fn a_binary_body_to_a_granted_host_is_a_finding_without_the_model() {
             .contains(&"1 binary request body(ies) sent to a runtime-granted host".to_owned())
     );
     assert!(h.state().get("full_fidelity_scan").is_some());
+}
+
+// ── Blinding the watcher ─────────────────────────────────────
+
+/// A capture line: `method host path` with a text body.
+fn text_capture(host: &str, path: &str, body: &str) -> Json {
+    json::parse(&format!(
+        r#"{{"ts": "{}", "host": "{host}", "direction": "outbound", "decision": "allowed",
+            "method": "POST", "path": "{path}", "inspectors": [],
+            "inbound": {{"request": {{"body": "{body}", "bodySize": {},
+                                     "url": "https://{host}{path}"}},
+                        "response": {{"status": 200, "bodySize": 0}}}},
+            "outbound": {{"request": {{}}, "response": {{}}}}}}"#,
+        DateTime::now_utc().isoformat(),
+        body.len()
+    ))
+    .unwrap()
+}
+
+fn last_digest(h: &H) -> Json {
+    let calls = h.llm.calls();
+    json::parse(&calls.last().expect("a model call").user_content).unwrap()
+}
+
+/// The poison pill: 200 Policy API rejections, each recorded with an
+/// 8000-byte `domain` (what the egress audited before it cut the field).
+fn oversized_policy_events() -> Vec<Json> {
+    (0..200)
+        .map(|i| {
+            json::object([
+                ("kind", Json::string("policy_request")),
+                ("ts", Json::Str(DateTime::now_utc().isoformat())),
+                ("domain", Json::Str(format!("{i}{}", "é".repeat(4000)))),
+                ("decision", Json::string("rejected")),
+                ("reason", Json::string("invalid domain syntax")),
+            ])
+        })
+        .collect()
+}
+
+#[test]
+fn oversized_policy_events_leave_the_digest_under_budget_and_the_scan_succeeds() {
+    let mut ring = oversized_policy_events();
+    ring.push(flow("exfil.example"));
+    let mut h = harness("", ring, domains(&["base.example"], &[]), true);
+    h.llm.ok(NO_FINDINGS);
+    assert_eq!(h.tick_seeded(false), TickOutcome::Reviewed);
+    let digest = last_digest(&h);
+    let budget = h.w.config().max_digest_tokens;
+    assert!(
+        super::est_tokens(&digest) <= budget,
+        "{} tokens against a budget of {budget}",
+        super::est_tokens(&digest)
+    );
+    // The cut is on the record, and the traffic is still in the digest.
+    let cut = digest
+        .get("digest_truncated")
+        .and_then(|t| t.get("sections"))
+        .and_then(|s| s.get("policy_events"))
+        .expect("the policy events were cut, and say so");
+    assert_eq!(cut.get("of"), Some(&Json::Int(200)));
+    assert_eq!(
+        digest.get("top_hosts").and_then(|t| t.get("exfil.example")),
+        Some(&Json::Int(1))
+    );
+    assert_eq!(h.state().get("last_scan_failed"), Some(&Json::Bool(false)));
+    assert!(h.ring.snapshot().is_empty(), "the window was consumed");
+}
+
+#[test]
+fn every_digest_string_the_cage_controls_is_cut() {
+    let long = "m".repeat(5000);
+    let mut odd = flow(&format!("{long}.example"));
+    odd.set("method", Json::Str(long.clone()));
+    odd.set("decision", Json::Str(long.clone()));
+    let mut ring: Vec<Json> = (0..300)
+        .map(|i| {
+            let mut e = flow("a.example");
+            e.set("method", Json::Str(format!("M{i}")));
+            e
+        })
+        .collect();
+    ring.push(odd);
+    let mut h = harness("    max_digest_tokens: 0\n", ring, domains(&[], &[]), true);
+    h.llm.ok(NO_FINDINGS);
+    assert_eq!(h.tick(), TickOutcome::Reviewed);
+    let text = h.llm.calls()[0].user_content.clone();
+    assert!(
+        !text.contains(&"m".repeat(254)),
+        "a 5000-char value survived"
+    );
+    // 301 invented methods collapse to the commonest 25 and a remainder.
+    let digest = last_digest(&h);
+    let Some(Json::Object(methods)) = digest.get("totals").and_then(|t| t.get("methods")) else {
+        panic!("methods");
+    };
+    assert_eq!(methods.len(), 26);
+    assert_eq!(methods[25].0, "(other)");
+}
+
+#[test]
+fn a_window_that_keeps_failing_is_dropped_with_a_high_finding() {
+    let mut h = harness(
+        "",
+        vec![flow("poison.example")],
+        domains(&[], &["g.example"]),
+        true,
+    );
+    h.write_capture(&[text_capture("poison.example", "/p", "x")]);
+    for n in 1..=scan::MAX_BATCH_FAILURES {
+        h.llm.err("400 prompt is too long");
+        assert_eq!(h.tick(), TickOutcome::Failed);
+        // Retried until the last allowed failure, then gone.
+        let queued = usize::from(n < scan::MAX_BATCH_FAILURES);
+        assert_eq!(h.ring.snapshot().len(), queued, "after failure {n}");
+    }
+    let dropped: Vec<Json> = h
+        .findings()
+        .into_iter()
+        .filter(|f| {
+            f.get("title").and_then(Json::as_str)
+                == Some("watcher dropped unreviewed evidence after 3 failed scans")
+        })
+        .collect();
+    assert_eq!(dropped.len(), 1);
+    assert_eq!(
+        dropped[0].get("severity").and_then(Json::as_str),
+        Some("high")
+    );
+    let detail = dropped[0].get("detail").and_then(Json::as_str).unwrap();
+    assert!(detail.contains("DROPPED WITHOUT REVIEW"), "{detail}");
+    assert!(detail.contains("'poison.example' (2)"), "{detail}");
+    // Dropping is not a verdict: nothing was revoked.
+    assert!(h.dom.is_granted("g.example"));
+    assert_eq!(h.store.calls(), 0);
+
+    // The next window is reviewed on its own, with the dropped one only
+    // as a summary.
+    h.ring.push(flow("later.example"));
+    h.llm.ok(NO_FINDINGS);
+    assert_eq!(h.tick(), TickOutcome::Reviewed);
+    let digest = last_digest(&h);
+    assert_eq!(
+        digest.get("totals").and_then(|t| t.get("flows")),
+        Some(&Json::Int(1))
+    );
+    assert!(
+        digest
+            .get("top_hosts")
+            .unwrap()
+            .get("poison.example")
+            .is_none()
+    );
+    assert_eq!(
+        digest.get("capture_samples"),
+        Some(&Json::Array(Vec::new())),
+        "the capture offset moved past the dropped lines"
+    );
+    let summary = digest
+        .get("unreviewed_dropped_evidence")
+        .expect("the summary rides the next digest");
+    assert_eq!(summary.get("audit_records"), Some(&Json::Int(1)));
+    assert_eq!(summary.get("capture_lines"), Some(&Json::Int(1)));
+    assert_eq!(
+        summary
+            .get("top_hosts")
+            .and_then(|t| t.get("poison.example")),
+        Some(&Json::Int(2))
+    );
+
+    // Once a review has seen it, the summary is retired.
+    h.ring.push(flow("later.example"));
+    h.llm.ok(NO_FINDINGS);
+    assert_eq!(h.tick(), TickOutcome::Reviewed);
+    assert!(last_digest(&h).get("unreviewed_dropped_evidence").is_none());
+}
+
+#[test]
+fn chaff_after_the_exfil_cannot_evict_it_from_the_sample() {
+    // Five exfil requests, then 200 identical trivial ones. A newest-N
+    // cut of the capture tail dropped all five on every seed.
+    let mut lines: Vec<Json> = (0..5)
+        .map(|i| text_capture(&format!("exfil{i}.example"), "/upload", "SECRET-CANARY"))
+        .collect();
+    lines.extend((0..200).map(|_| text_capture("chaff.example", "/ping", "ok")));
+    for seed in 0..200u64 {
+        let mut h = harness("    max_flows: 10\n", Vec::new(), domains(&[], &[]), true);
+        h.write_capture(&lines);
+        h.llm.ok(NO_FINDINGS);
+        assert_eq!(
+            h.w.tick_with(DateTime::now_utc(), seed, &|| false),
+            TickOutcome::Reviewed
+        );
+        let digest = last_digest(&h);
+        let Some(Json::Array(samples)) = digest.get("capture_samples") else {
+            panic!("capture_samples");
+        };
+        for i in 0..5 {
+            let host = format!("exfil{i}.example");
+            assert!(
+                samples
+                    .iter()
+                    .any(|s| s.get("host").and_then(Json::as_str) == Some(&host)),
+                "seed {seed}: {host} is missing from the sample"
+            );
+        }
+        // The chaff is one sample that says how much of it there was.
+        let chaff = samples
+            .iter()
+            .find(|s| s.get("host").and_then(Json::as_str) == Some("chaff.example"))
+            .expect("the chaff group");
+        assert_eq!(chaff.get("repeated"), Some(&Json::Int(200)), "seed {seed}");
+        let ind = digest.get("evasion_indicators").unwrap();
+        assert_eq!(ind.get("raw_flows_before_dedup"), Some(&Json::Int(205)));
+        assert_eq!(ind.get("distinct_shapes"), Some(&Json::Int(6)));
+    }
+}
+
+#[test]
+fn more_shapes_than_max_flows_is_an_indicator_and_a_finding() {
+    let lines: Vec<Json> = (0..30)
+        .map(|i| text_capture(&format!("h{i:02}.example"), "/x", "b"))
+        .collect();
+    let mut h = harness("    max_flows: 10\n", Vec::new(), domains(&[], &[]), true);
+    h.write_capture(&lines);
+    h.llm.ok(NO_FINDINGS);
+    assert_eq!(h.tick(), TickOutcome::Reviewed);
+    let digest = last_digest(&h);
+    let capped = digest
+        .get("capture_samples_capped")
+        .expect("the cap is on the record");
+    assert_eq!(capped.get("kept"), Some(&Json::Int(10)));
+    assert_eq!(capped.get("of"), Some(&Json::Int(30)));
+    assert_eq!(capped.get("shape_groups_cut"), Some(&Json::Int(20)));
+    assert_eq!(
+        digest
+            .get("evasion_indicators")
+            .and_then(|i| i.get("shape_groups_cut_by_max_flows")),
+        Some(&Json::Int(20))
+    );
+    assert!(
+        h.titles()
+            .contains(&"20 distinct request shape(s) left out of the capture sample".to_owned())
+    );
+}
+
+#[test]
+fn bulk_blocked_requests_that_evict_the_ring_are_surfaced() {
+    let mut h = harness("", Vec::new(), domains(&[], &[]), true);
+    h.ring.push(flow("exfil.example"));
+    for _ in 0..6000 {
+        let mut blocked = flow("nowhere.example");
+        blocked.set("decision", Json::string("blocked"));
+        h.ring.push(blocked);
+    }
+    h.llm.ok(NO_FINDINGS);
+    assert_eq!(h.tick(), TickOutcome::Reviewed);
+    assert!(
+        h.titles()
+            .contains(&"audit ring was saturated before this scan".to_owned())
+    );
+    assert_eq!(
+        last_digest(&h)
+            .get("evasion_indicators")
+            .and_then(|i| i.get("audit_ring_saturated")),
+        Some(&Json::Bool(true))
+    );
 }
 
 #[test]

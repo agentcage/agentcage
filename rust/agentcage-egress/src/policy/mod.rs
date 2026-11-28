@@ -15,9 +15,18 @@
 //! | `GET /v1/allowlist` | 200 + `policy_introspect` |
 //! | `POST /v1/allowlist/requests` | the decision flow ([`PolicyApi::handle`]) |
 //! | `POST /v1/allowlist/removals` | give back a live runtime grant |
-//! | anything else | 404 |
+//! | anything else | 404, no audit |
 //!
 //! Paths are compared exactly, query string included.
+//!
+//! Every route that writes an audit record sits behind a token bucket the
+//! cage cannot configure away ([`INTROSPECT_RPS`] for the read,
+//! [`CONTROL_RPS`] for everything else). Over it the answer is a 429 and
+//! the audit trail gets at most one `policy_rate_limited` record a minute
+//! carrying the count of requests it stands for, so the cage cannot use
+//! the control host to flood the audit log or the traffic watcher's ring.
+//! What the cage sent is never audited verbatim past a short, escaped
+//! preview ([`AUDIT_DOMAIN_BYTES`]).
 //!
 //! Trust model: the egress never grants without a positive decision from
 //! the operator's LLM decider, and a decider error is always a deny.
@@ -71,6 +80,35 @@ pub const MAX_TTL_SECONDS: i64 = 86_400;
 
 /// How often the pipeline should call [`PolicyApi::sweeper_tick`].
 pub const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Sustained rate of audited control-host requests other than the
+/// allowlist read: one a second, like the decider's default. A larger
+/// `agents.decider.rate_limit` raises it; nothing lowers or disables it.
+pub const CONTROL_RPS: f64 = 1.0;
+
+/// Burst of audited control-host requests other than the allowlist read.
+pub const CONTROL_BURST: f64 = 20.0;
+
+/// Sustained rate of `GET /v1/allowlist`. More generous than
+/// [`CONTROL_RPS`] so an agent can poll its allowlist; fixed.
+pub const INTROSPECT_RPS: f64 = 2.0;
+
+/// Burst of `GET /v1/allowlist`.
+pub const INTROSPECT_BURST: f64 = 20.0;
+
+/// A limiter writes at most one `policy_rate_limited` record per this
+/// many seconds; the record carries how many requests were refused since
+/// the one before it.
+pub const SUPPRESSED_REPORT_SECONDS: f64 = 60.0;
+
+/// The longest `domain` an audit record carries verbatim, in bytes: the
+/// longest valid hostname. Anything longer (or holding control
+/// characters) is recorded as an escaped preview of
+/// [`AUDIT_PREVIEW_CHARS`] characters plus its original length.
+pub const AUDIT_DOMAIN_BYTES: usize = 253;
+
+/// Characters of a request-derived value kept in an audit preview.
+pub const AUDIT_PREVIEW_CHARS: usize = 64;
 
 /// The `Content-Type` of every control-host response.
 pub const CONTENT_TYPE: &str = "application/json";
@@ -190,6 +228,63 @@ struct Bucket {
     last: f64,
 }
 
+impl Bucket {
+    /// Refill for the time since the last call, then take one token.
+    fn take(&mut self, now: f64, rps: f64, burst: f64) -> bool {
+        let elapsed = now - self.last;
+        self.last = now;
+        self.tokens = burst.min(self.tokens + elapsed * rps);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// A limiter in front of audited routes: a bucket plus the bookkeeping
+/// that coalesces its refusals into one audit record a minute.
+#[derive(Debug)]
+struct Gate {
+    bucket: Bucket,
+    /// Refusals not yet reported in a `policy_rate_limited` record.
+    suppressed: u64,
+    /// When the last such record was written.
+    last_report: Option<f64>,
+}
+
+impl Gate {
+    fn new(burst: f64, now: f64) -> Self {
+        Self {
+            bucket: Bucket {
+                tokens: burst,
+                last: now,
+            },
+            suppressed: 0,
+            last_report: None,
+        }
+    }
+}
+
+/// Which limiter a route answers to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Limit {
+    /// `GET /v1/allowlist`.
+    Introspect,
+    /// Every other audited route.
+    Control,
+}
+
+impl Limit {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Introspect => "introspect",
+            Self::Control => "control",
+        }
+    }
+}
+
 /// What the overlay lock guards. Every read-modify-write of the grants
 /// (reconcile, grant, revoke, sweep, persist, publish) holds it, so the
 /// sweeper and concurrent requests never interleave half-updates. It is
@@ -211,6 +306,8 @@ pub struct PolicyApi {
     dom: RwLock<Arc<DomainInspector>>,
     live: RwLock<Arc<Live>>,
     bucket: Mutex<Bucket>,
+    introspect_gate: Mutex<Gate>,
+    control_gate: Mutex<Gate>,
     overlay: Mutex<OverlayState>,
 }
 
@@ -267,6 +364,42 @@ fn error_body(message: impl Into<String>) -> Json {
     object([("error", Json::string(message))])
 }
 
+/// A request-derived string as an audit record may carry it: verbatim
+/// when it is at most `max_bytes` long and free of control characters,
+/// otherwise the first [`AUDIT_PREVIEW_CHARS`] characters, escaped to
+/// printable ASCII. The second value is the original byte length when the
+/// text was not kept verbatim.
+fn audit_preview(text: &str, max_bytes: usize) -> (String, Option<usize>) {
+    if text.len() <= max_bytes && !text.chars().any(char::is_control) {
+        return (text.to_owned(), None);
+    }
+    let mut chars = text.chars();
+    let mut preview: String = chars
+        .by_ref()
+        .take(AUDIT_PREVIEW_CHARS)
+        .flat_map(char::escape_default)
+        .collect();
+    if chars.next().is_some() {
+        preview.push_str("...[truncated]");
+    }
+    (preview, Some(text.len()))
+}
+
+/// The `domain` field of a `policy_*` record for a domain the cage sent
+/// and nothing has validated yet, plus `domain_length` when it had to be
+/// cut. A valid hostname always passes through unchanged.
+fn domain_fields(domain: &str) -> Vec<(&'static str, Json)> {
+    let (shown, original) = audit_preview(domain, AUDIT_DOMAIN_BYTES);
+    let mut fields = vec![("domain", Json::Str(shown))];
+    if let Some(len) = original {
+        fields.push((
+            "domain_length",
+            Json::Int(i64::try_from(len).unwrap_or(i64::MAX)),
+        ));
+    }
+    fields
+}
+
 impl PolicyApi {
     /// Build from the proxy config, then replay the overlay into `dom`
     /// and publish the granted names (an egress restart starts with an
@@ -284,11 +417,11 @@ impl PolicyApi {
         let settings = Settings::parse(config)?;
         let api_key = env.read_secret(&settings.api_key_name);
         let tokens = settings.rate_burst;
+        let now = env.monotonic();
         let api = Self {
-            bucket: Mutex::new(Bucket {
-                tokens,
-                last: env.monotonic(),
-            }),
+            bucket: Mutex::new(Bucket { tokens, last: now }),
+            introspect_gate: Mutex::new(Gate::new(INTROSPECT_BURST, now)),
+            control_gate: Mutex::new(Gate::new(CONTROL_BURST.max(tokens), now)),
             env,
             paths,
             dom: RwLock::new(dom),
@@ -305,7 +438,8 @@ impl PolicyApi {
     /// parameters, the enable flag) are re-read, the API key included.
     /// Runtime state is kept: the bucket's tokens survive (clamped to a
     /// smaller burst, never refilled — a reload must not hand the cage a
-    /// fresh burst of decider calls), and so does the overlay mtime. A
+    /// fresh burst of decider calls), the audited-route limiters are not
+    /// touched at all, and the overlay mtime survives too. A
     /// replaced domain inspector gets the overlay replayed into it.
     ///
     /// # Errors
@@ -423,12 +557,17 @@ impl PolicyApi {
         // The general body-size inspector does not run on the control
         // host, so the cap is enforced here, before any parsing.
         if request.body.len() > MAX_BODY {
+            if !self.admit(&live, Limit::Control, &mut audit) {
+                return self.rate_limited(audit);
+            }
+            // The path and method are the cage's own bytes: previewed,
+            // never recorded whole.
             self.event(
                 &mut audit,
                 "policy_request",
                 vec![
-                    ("path", Json::string(path)),
-                    ("method", Json::string(&method)),
+                    ("path", Json::Str(audit_preview(path, 256).0)),
+                    ("method", Json::Str(audit_preview(&method, 16).0)),
                     ("decision", Json::string("rejected")),
                     ("reason", Json::string("body too large")),
                 ],
@@ -447,6 +586,9 @@ impl PolicyApi {
         }
         match (method.as_str(), path) {
             ("GET", "/v1/allowlist") => {
+                if !self.admit(&live, Limit::Introspect, &mut audit) {
+                    return self.rate_limited(audit);
+                }
                 let body = self.allowlist(&live);
                 self.event(
                     &mut audit,
@@ -455,10 +597,89 @@ impl PolicyApi {
                 );
                 respond(200, &body, audit)
             }
-            ("POST", "/v1/allowlist/requests") => self.handle_request(&live, request.body, audit),
-            ("POST", "/v1/allowlist/removals") => self.handle_removal(&live, request.body, audit),
+            ("POST", "/v1/allowlist/requests" | "/v1/allowlist/removals") => {
+                // Before the body is even parsed: every gate below this
+                // point may write an audit record.
+                if !self.admit(&live, Limit::Control, &mut audit) {
+                    return self.rate_limited(audit);
+                }
+                if path == "/v1/allowlist/requests" {
+                    self.handle_request(&live, request.body, audit)
+                } else {
+                    self.handle_removal(&live, request.body, audit)
+                }
+            }
             _ => respond(404, &error_body("not found"), audit),
         }
+    }
+
+    /// Take a token from `limit`'s bucket; false when it is empty.
+    ///
+    /// A refusal is counted, not audited per call: the limiter writes one
+    /// `policy_rate_limited` record when a run of refusals starts and then
+    /// at most one per [`SUPPRESSED_REPORT_SECONDS`], each carrying how
+    /// many requests were refused since the record before it. An admitted
+    /// request reports a pending count on the same schedule, so a count is
+    /// delayed but never lost while the cage keeps calling.
+    fn admit(&self, live: &Live, limit: Limit, audit: &mut Vec<Json>) -> bool {
+        let (gate, rps, burst) = match limit {
+            Limit::Introspect => (&self.introspect_gate, INTROSPECT_RPS, INTROSPECT_BURST),
+            // Never tighter than the decider's own bucket, so a raised
+            // `rate_limit` is not capped here; `requests_per_second: 0`
+            // lifts the decider's limit, not this one.
+            Limit::Control => (
+                &self.control_gate,
+                CONTROL_RPS.max(live.settings.rate_rps),
+                CONTROL_BURST.max(live.settings.rate_burst),
+            ),
+        };
+        let now = self.env.monotonic();
+        let (admitted, report) = {
+            let mut gate = lock(gate);
+            let admitted = gate.bucket.take(now, rps, burst);
+            if !admitted {
+                gate.suppressed += 1;
+            }
+            let due = gate
+                .last_report
+                .is_none_or(|at| now - at >= SUPPRESSED_REPORT_SECONDS);
+            let report = (gate.suppressed > 0 && due).then(|| {
+                gate.last_report = Some(now);
+                std::mem::take(&mut gate.suppressed)
+            });
+            (admitted, report)
+        };
+        if let Some(suppressed) = report {
+            self.event(
+                audit,
+                "policy_rate_limited",
+                vec![
+                    ("limit", Json::string(limit.name())),
+                    ("decision", Json::string("rejected")),
+                    ("reason", Json::string("rate limit")),
+                    (
+                        "suppressed",
+                        Json::Int(i64::try_from(suppressed).unwrap_or(i64::MAX)),
+                    ),
+                ],
+            );
+        }
+        admitted
+    }
+
+    /// The 429 of a refused [`Self::admit`].
+    fn rate_limited(&self, audit: Vec<Json>) -> ControlResponse {
+        let body = object([
+            ("id", Json::string(self.env.request_id())),
+            ("status", Json::string("denied")),
+            ("reason", Json::string("request rate limit exceeded")),
+            (
+                "suggestion",
+                Json::string("wait a few seconds before calling the policy API again"),
+            ),
+            ("retryable", Json::Bool(true)),
+        ]);
+        respond(429, &body, audit)
     }
 
     fn health(&self, live: &Live) -> Json {
@@ -531,15 +752,12 @@ impl PolicyApi {
         // A justification is required: the decider's whole job is to
         // judge the agent's explanation, so an empty one never reaches it.
         if strip(&reason).is_empty() {
-            self.event(
-                &mut audit,
-                "policy_request",
-                vec![
-                    ("domain", Json::string(&domain)),
-                    ("decision", Json::string("rejected")),
-                    ("reason", Json::string("missing justification")),
-                ],
-            );
+            let mut fields = domain_fields(&domain);
+            fields.extend([
+                ("decision", Json::string("rejected")),
+                ("reason", Json::string("missing justification")),
+            ]);
+            self.event(&mut audit, "policy_request", fields);
             return respond(
                 400,
                 &error_body("a non-empty 'reason' justification is required"),
@@ -557,15 +775,12 @@ impl PolicyApi {
         }
 
         if !valid_domain(&domain, LabelPolicy::StrictDotted) {
-            self.event(
-                &mut audit,
-                "policy_request",
-                vec![
-                    ("domain", Json::string(&domain)),
-                    ("decision", Json::string("rejected")),
-                    ("reason", Json::string("invalid domain syntax")),
-                ],
-            );
+            let mut fields = domain_fields(&domain);
+            fields.extend([
+                ("decision", Json::string("rejected")),
+                ("reason", Json::string("invalid domain syntax")),
+            ]);
+            self.event(&mut audit, "policy_request", fields);
             return respond(
                 400,
                 &error_body(format!("invalid domain: {}", quote_text(&domain))),
@@ -713,17 +928,8 @@ impl PolicyApi {
         if rps == 0.0 {
             return true;
         }
-        let mut bucket = lock(&self.bucket);
         let now = self.env.monotonic();
-        let elapsed = now - bucket.last;
-        bucket.last = now;
-        bucket.tokens = live.settings.rate_burst.min(bucket.tokens + elapsed * rps);
-        if bucket.tokens >= 1.0 {
-            bucket.tokens -= 1.0;
-            true
-        } else {
-            false
-        }
+        lock(&self.bucket).take(now, rps, live.settings.rate_burst)
     }
 
     // ── The decider ─────────────────────────────────────────
@@ -991,8 +1197,8 @@ impl PolicyApi {
             );
         }
 
-        // The shared bucket, before the syntax gate, so a stream of
-        // invalid domains cannot emit unbounded audit lines.
+        // The decider's bucket, before the syntax gate: removals share
+        // the operator's `rate_limit` with requests.
         if !self.check_rate_limit(live) {
             let body = object([
                 ("id", Json::string(self.env.request_id())),
@@ -1005,28 +1211,22 @@ impl PolicyApi {
                 ),
                 ("retryable", Json::Bool(true)),
             ]);
-            self.event(
-                &mut audit,
-                "policy_removal",
-                vec![
-                    ("domain", Json::string(&domain)),
-                    ("decision", Json::string("rejected")),
-                    ("reason", Json::string("rate limit")),
-                ],
-            );
+            let mut fields = domain_fields(&domain);
+            fields.extend([
+                ("decision", Json::string("rejected")),
+                ("reason", Json::string("rate limit")),
+            ]);
+            self.event(&mut audit, "policy_removal", fields);
             return respond(429, &body, audit);
         }
 
         if !valid_domain(&domain, LabelPolicy::StrictDotted) {
-            self.event(
-                &mut audit,
-                "policy_removal",
-                vec![
-                    ("domain", Json::string(&domain)),
-                    ("decision", Json::string("rejected")),
-                    ("reason", Json::string("invalid domain syntax")),
-                ],
-            );
+            let mut fields = domain_fields(&domain);
+            fields.extend([
+                ("decision", Json::string("rejected")),
+                ("reason", Json::string("invalid domain syntax")),
+            ]);
+            self.event(&mut audit, "policy_removal", fields);
             return respond(
                 400,
                 &error_body(format!("invalid domain: {}", quote_text(&domain))),
