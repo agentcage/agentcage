@@ -181,8 +181,20 @@ impl<'a> SecretWriter<'a> {
             "keychain" => println!("Secret '{key}' stored in the macOS keychain."),
             other => println!("Secret '{full}' set ({other})."),
         }
+        if let Some(warning) = weak_value_warning(key, value) {
+            eprintln!("{warning}");
+        }
         Ok(())
     }
+}
+
+/// The stderr line for a value short enough to be guessed through the
+/// egress's own leak protection, or [`None`]. The value is stored all
+/// the same: operators have real short credentials. See
+/// [`agentcage_core::config::secret::weak_secret_warning`].
+fn weak_value_warning(key: &str, value: &str) -> Option<String> {
+    agentcage_core::config::secret::weak_secret_warning(key, value)
+        .map(|warning| format!("warning: {warning}"))
 }
 
 /// The body.
@@ -435,7 +447,7 @@ fn rules_for_append(raw: &mut Value) -> Option<&mut Vec<Value>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{SecretWriter, rules_for_append};
+    use super::{SecretWriter, rules_for_append, weak_value_warning};
     use agentcage_core::config::Config;
     use agentcage_core::config::types::SecretInjectionRule;
     use agentcage_core::yaml;
@@ -504,6 +516,19 @@ mod tests {
 
         let writer = SecretWriter::new(&fake, &env, &config, "acme", dir.path().to_path_buf());
         assert_eq!(writer.source_scheme("API_KEY"), "systemd-creds");
+    }
+
+    /// A short value is stored with a warning that names the key and
+    /// never the value; a long one is stored silently.
+    #[test]
+    fn a_short_value_is_warned_about_and_never_quoted() {
+        let warning = weak_value_warning("DB_PASSWORD", "hunter2-pw").expect("a warning");
+        assert!(
+            warning.starts_with("warning: secret 'DB_PASSWORD' is shorter than 16 bytes."),
+            "{warning}"
+        );
+        assert!(!warning.contains("hunter2"), "{warning}");
+        assert!(weak_value_warning("API_KEY", "sk-0123456789abcdef0123").is_none());
     }
 
     fn document(text: &str) -> yaml::Value {

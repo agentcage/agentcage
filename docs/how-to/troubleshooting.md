@@ -155,6 +155,10 @@ agentcage renders expected failures as a single `error: ...` line; set `AGENTCAG
 
 Every response the egress generates itself is JSON: `{"blocked": <bool>, "reason": "...", "host": "...", "by": "agentcage"}`. The `reason` says what happened; the matching audit record is in `agentcage cage audit <name>`.
 
+#### Symptom: `403` "request blocked by egress policy; the reason is in the operator's audit log"
+- **Cause**: The request carried a real secret value to a host that secret is not injected for, or the egress is in a secret probe lockout: after three such blocks it refuses every outbound request for 5 minutes, doubling with each further block up to 1 hour. The response deliberately does not say which.
+- **Solution**: Run `agentcage cage audit <name> --decision blocked`. The record's reason names the secret (`literal secret value NAME found …`) or the lockout (`secret probe lockout: …`), and a `secret_probe_suspected` record marks where a lockout started. A cage should never hold a real secret value: find out how it got one, and rotate the secret if it is short or guessable. Restarting the cage ends a lockout.
+
 #### Symptom: `502` with `"blocked": false`
 - **Cause**: The request was allowed, but the upstream failed: the name did not resolve, the connection was refused, the upstream's TLS certificate did not verify, the upstream broke the HTTP protocol, or its response body was larger than the egress's per-body limit. Each one writes an `upstream_error` audit record with the error text.
 - **Also**: `"reason": "internal error: ..."` is the egress refusing a flow it could not process (for example a body whose `Content-Encoding` is corrupt, or a compressed request body that is cut short or has bytes after the end of its stream), with an `internal_error` record. The egress never forwards such a flow unfiltered.

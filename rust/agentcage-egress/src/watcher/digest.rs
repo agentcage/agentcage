@@ -506,8 +506,14 @@ fn aggregates(entries: &[Json]) -> Vec<(&'static str, Json)> {
     ]
 }
 
-/// The evasion indicators over the (deduplicated, capped) samples.
+/// The audit `kind` the pipeline writes when repeated literal-value
+/// blocks start a lockout (the cage may be guessing a secret).
+pub const SECRET_PROBE_KIND: &str = "secret_probe_suspected";
+
+/// The evasion indicators over the (deduplicated, capped) samples, and
+/// the count of [`SECRET_PROBE_KIND`] records among the audit entries.
 fn evasion_indicators(
+    entries: &[Json],
     samples: &[Json],
     raw_flows: usize,
     granted: &[String],
@@ -546,6 +552,10 @@ fn evasion_indicators(
                 .is_some_and(Json::is_truthy)
         })
         .count();
+    let probes = entries
+        .iter()
+        .filter(|e| coerce::str_or(e.get("kind"), "") == SECRET_PROBE_KIND)
+        .count();
     json::object([
         ("distinct_shapes", count(samples.len())),
         ("raw_flows_before_dedup", count(raw_flows)),
@@ -556,6 +566,7 @@ fn evasion_indicators(
         ),
         ("request_bodies_longer_than_excerpt", count(longer)),
         ("audit_ring_saturated", Json::Bool(ring_saturated)),
+        ("secret_probe_suspected_records", count(probes)),
         (
             "note",
             Json::string("evasion fingerprints — see system prompt"),
@@ -621,6 +632,7 @@ pub fn build_digest(input: &DigestInput<'_>, mut rng: Option<&mut ScanRng>) -> J
     digest.set(
         "evasion_indicators",
         evasion_indicators(
+            input.audit_entries,
             &samples,
             input.capture_samples.len(),
             input.granted,

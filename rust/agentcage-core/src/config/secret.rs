@@ -140,10 +140,60 @@ pub fn validate_enum(field: &str, value: &str, valid: &[&str]) -> Checked {
     )))
 }
 
+/// A secret value shorter than this many bytes gets
+/// [`weak_secret_warning`].
+///
+/// Sixteen bytes is where a random token (hex, base64, an API key) is
+/// past anything a cage could enumerate; what falls below it is human
+/// passwords, PINs and short legacy tokens.
+pub const WEAK_SECRET_BYTES: usize = 16;
+
+/// The warning for a secret value short enough to be guessed, or
+/// [`None`].
+///
+/// The egress blocks a request that carries a real secret value to a
+/// host it must not reach. That block is also an answer: a compromised
+/// cage can send candidate values and learn from it whether the secret
+/// is among them. The egress slows this down and reports it
+/// (`secret_probe_suspected`), but it cannot make a value with few
+/// possibilities unguessable. It is a warning, never a refusal:
+/// operators have real short credentials they cannot change.
+///
+/// The message names the secret and never contains any of `value`.
+#[must_use]
+pub fn weak_secret_warning(name: &str, value: &str) -> Option<String> {
+    if value.is_empty() || value.len() >= WEAK_SECRET_BYTES {
+        return None;
+    }
+    Some(format!(
+        "secret '{name}' is shorter than {WEAK_SECRET_BYTES} bytes. The egress blocks requests \
+         that carry a real secret value, and a compromised cage can use that block to test \
+         guesses, so a value this short can be recovered by guessing. Use a long random \
+         credential if the service allows one, and watch `agentcage cage audit` for \
+         `secret_probe_suspected`."
+    ))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{validate_enum, validate_env_name, validate_source, validate_transform};
+    use super::{
+        WEAK_SECRET_BYTES, validate_enum, validate_env_name, validate_source, validate_transform,
+        weak_secret_warning,
+    };
     use crate::config::types::VALID_SECRET_SCOPES;
+
+    #[test]
+    fn a_short_secret_value_is_warned_about_without_quoting_it() {
+        let warning = weak_secret_warning("DB_PASSWORD", "hunter2-pw").expect("a warning");
+        assert!(warning.starts_with("secret 'DB_PASSWORD' is shorter than 16 bytes."));
+        assert!(warning.contains("secret_probe_suspected"), "{warning}");
+        assert!(!warning.contains("hunter2"), "{warning}");
+        // One byte under the threshold warns; the threshold does not, and
+        // an empty value is refused elsewhere.
+        assert!(weak_secret_warning("K", &"x".repeat(WEAK_SECRET_BYTES - 1)).is_some());
+        assert!(weak_secret_warning("K", &"x".repeat(WEAK_SECRET_BYTES)).is_none());
+        assert!(weak_secret_warning("K", "").is_none());
+    }
 
     fn message(result: Result<(), crate::config::ConfigError>) -> String {
         result.expect_err("expected a refusal").message().to_owned()

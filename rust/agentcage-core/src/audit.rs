@@ -1378,6 +1378,7 @@ mod tests {
             // the addon's own non-HTTP blocks
             r#"{"ts": "2024-01-01T00:00:00+00:00", "kind": "tcp_bypass_blocked", "direction": "outbound", "decision": "blocked", "reason": "r", "host": "192.0.2.7"}"#,
             r#"{"ts": "2024-01-01T00:00:00+00:00", "kind": "private_peer_blocked", "direction": "outbound", "decision": "blocked", "reason": "r", "host": "a.example.com", "peer_ip": "10.0.0.1", "phase": "connect"}"#,
+            r#"{"ts": "2024-01-01T00:00:00+00:00", "kind": "secret_probe_suspected", "direction": "outbound", "method": "GET", "host": "evil.example", "port": 443, "path": "/", "url": "https://evil.example/", "decision": "blocked", "reason": "r", "hits": 3, "lockout_seconds": 300}"#,
         ] {
             assert!(extract_audit_json(record).is_some(), "dropped {record}");
             assert!(

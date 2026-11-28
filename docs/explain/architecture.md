@@ -175,8 +175,10 @@ Request (forward, transparent or reverse listener)
    │  (else: lowercased, trailing dots stripped)
    ├─ per-host rate limit exceeded ──────▶ 429
    ├─ host poisoned by the peer guard ───▶ 403
+   ├─ secret probe lockout running ──────▶ 403 (request not read)
    ├─ injection policy: a real secret value
-   │  heading outside its inject_to ─────▶ block (403)
+   │  heading outside its inject_to ─────▶ block (403), counted;
+   │                                       the 3rd starts a lockout
    │
    ├─ inspector chain (on a worker thread, sees placeholders only)
    │    domain → secrets → body-size → entropy → content-type → custom (wasm)
@@ -208,6 +210,7 @@ Every response the egress generates is JSON in one shape:
 | Status | `blocked` | When | Audit record |
 | :-- | :-- | :-- | :-- |
 | `403` | `true` | An inspector blocked the request, SNI ≠ Host, a poisoned host, a forward-proxy port that is not inspected | `blocked` |
+| `403` | `true` | The request carried a real secret value where it must not go, or was sent during a secret probe lockout. The `reason` is always `request blocked by egress policy; the reason is in the operator's audit log` | `blocked`, plus `secret_probe_suspected` when a lockout starts |
 | `413` | `true` | The request body is larger than the egress's per-body limit, as sent or once its `Content-Encoding` is removed | `blocked` |
 | `429` | `true` | The host's token bucket is empty (`rate limit exceeded`) | `blocked` |
 | `502` | `false` | The upstream failed: refused, unresolvable, TLS failure, protocol error, a response body over the limit (as sent or, for a buffered one, once decoded) | `upstream_error` |
@@ -233,10 +236,10 @@ Every response the egress generates is JSON in one shape:
 ### F. Secret injection and redaction
 The cage only ever holds placeholders (`agentcage:secret:<NAME>:<32 hex>`). On a request to a host in a rule's `inject_to`, the egress swaps the placeholder for the real value: by default only in credential-bearing headers (a name containing `auth`, `key` or `token`, or listed in `inject_headers`), including inside `Authorization: Basic`; with `inject_body: true` also in the URL, every header and the body. A rewritten body is sent identity-encoded with a corrected `Content-Length`.
 
-In the other direction every real value, and every token a transform minted that may still be live, becomes its placeholder again: in responses, in WebSocket messages, in the capture file and in every audit record. Redaction also catches each value in its percent-encoded, JSON-escaped and base64 forms and writes the placeholder in the same encoding. Before anything is rewritten, a request that carries a real value to a host outside its rule's `inject_to` is blocked.
+In the other direction every real value, and every token a transform minted that may still be live, becomes its placeholder again: in responses, in WebSocket messages, in the capture file and in every audit record. Redaction also catches each value in its percent-encoded, JSON-escaped and base64 forms and writes the placeholder in the same encoding. Before anything is rewritten, a request that carries a real value to a host outside its rule's `inject_to` is blocked, with a `403` that names neither the secret nor the cause. The egress counts these blocks (HTTP requests and WebSocket messages the cage sent, on any host) for as long as it runs; from the third on, each one writes a `secret_probe_suspected` record and starts a lockout (5 minutes, doubling up to 1 hour) during which every outbound request and WebSocket message from the cage is refused without being read, so that guessing a secret against the block is visible and slow. The Policy API and inbound (reverse) requests are not locked out.
 
 ### G. Audit and capture
-Every decision is one JSON line, written to the egress's stderr (read by the host through journald or `podman logs`), to `/var/log/agentcage/audit.jsonl` until it reaches 16 MiB (the apple-container backend reads this file), and to the traffic watcher's in-memory ring. HTTP decisions carry `ts, direction, method, host, port, path, url, decision, reason` and the inspectors' verdicts; other records carry a `kind`: `tcp_bypass_blocked`, `private_peer_blocked`, `upstream_error`, `internal_error`, `config_reload_failed`, `policy_*`, `watcher_*`, `relay_*`, `imap_*`, `smtp_*`. Allowed requests are logged only with `logging.allowed_requests: true`, except that one that injected or redacted a secret is always logged. `agentcage cage audit` reads all of them.
+Every decision is one JSON line, written to the egress's stderr (read by the host through journald or `podman logs`), to `/var/log/agentcage/audit.jsonl` until it reaches 16 MiB (the apple-container backend reads this file), and to the traffic watcher's in-memory ring. HTTP decisions carry `ts, direction, method, host, port, path, url, decision, reason` and the inspectors' verdicts; other records carry a `kind`: `tcp_bypass_blocked`, `private_peer_blocked`, `secret_probe_suspected`, `upstream_error`, `internal_error`, `config_reload_failed`, `policy_*`, `watcher_*`, `relay_*`, `imap_*`, `smtp_*`. Allowed requests are logged only with `logging.allowed_requests: true`, except that one that injected or redacted a secret is always logged. `agentcage cage audit` reads all of them.
 
 With `capture.enable_har: true` the egress writes one line per flow to `capture.jsonl` (rotated to `capture.jsonl.1` at `capture.max_file_size`), which `agentcage cage har` turns into HAR. The request is recorded with placeholders and the response after redaction, so the file never holds a real secret value or a minted token.
 

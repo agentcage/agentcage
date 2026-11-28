@@ -178,6 +178,71 @@ impl RateLimiter {
     }
 }
 
+/// Literal-value blocks (a real secret heading where it must not go) the
+/// egress tolerates before it treats the cage as probing: the block
+/// that reaches this count, and every one after it, starts a lockout.
+pub const PROBE_THRESHOLD: u32 = 3;
+
+/// The first lockout; each further literal-value block doubles it.
+pub const PROBE_LOCKOUT_BASE: Duration = Duration::from_mins(5);
+
+/// The longest lockout.
+pub const PROBE_LOCKOUT_MAX: Duration = Duration::from_hours(1);
+
+/// The tripwire on literal-value blocks.
+///
+/// Blocking a request that carries a real secret tells the cage that the
+/// bytes it sent contain the secret, so a cage can test guesses against
+/// the block. A cage only ever holds placeholders, so each such block is
+/// evidence of compromise: they are counted for the life of the process
+/// (never per host, never decaying), and from the
+/// [`PROBE_THRESHOLD`]th on each one starts a lockout during which the
+/// pipeline refuses outbound requests without looking at them, so
+/// nothing more can be learned until it ends.
+#[derive(Debug, Default)]
+struct ProbeGuard {
+    hits: u32,
+    locked_until: Option<Instant>,
+}
+
+/// A literal-value block that reached the tripwire's threshold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProbeAlarm {
+    /// Literal-value blocks since the process started, this one included.
+    pub hits: u32,
+    /// How long outbound requests are refused from now.
+    pub lockout: Duration,
+}
+
+impl ProbeGuard {
+    /// Count one literal-value block; the alarm when it starts a lockout.
+    fn hit(&mut self, now: Instant) -> Option<ProbeAlarm> {
+        self.hits = self.hits.saturating_add(1);
+        if self.hits < PROBE_THRESHOLD {
+            return None;
+        }
+        let doublings = (self.hits - PROBE_THRESHOLD).min(16);
+        let lockout = PROBE_LOCKOUT_BASE
+            .saturating_mul(1 << doublings)
+            .min(PROBE_LOCKOUT_MAX);
+        let until = now + lockout;
+        // Never shorten a lockout that is already running.
+        if self.locked_until.is_none_or(|t| t < until) {
+            self.locked_until = Some(until);
+        }
+        Some(ProbeAlarm {
+            hits: self.hits,
+            lockout,
+        })
+    }
+
+    /// What is left of the lockout at `now`, when one is running.
+    fn locked(&self, now: Instant) -> Option<Duration> {
+        let left = self.locked_until?.saturating_duration_since(now);
+        (!left.is_zero()).then_some(left)
+    }
+}
+
 /// The process-wide egress state.
 pub struct Engine {
     config_path: Option<PathBuf>,
@@ -206,6 +271,7 @@ pub struct Engine {
     relay_worker: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<RelayJob>>>,
     rate: Mutex<RateLimiter>,
     poisoned: Mutex<IndexMap<String, ()>>,
+    probe: Mutex<ProbeGuard>,
     /// The bound proxy's settings and budget, once attached
     /// ([`Engine::attach_transport`]).
     transport: OnceLock<TransportLink>,
@@ -330,6 +396,7 @@ impl Engine {
             relay_worker: Mutex::new(Some(relay_rx)),
             rate: Mutex::new(RateLimiter::default()),
             poisoned: Mutex::new(IndexMap::new()),
+            probe: Mutex::new(ProbeGuard::default()),
             transport: OnceLock::new(),
         });
         match engine.config_path.clone() {
@@ -650,6 +717,20 @@ impl Engine {
         lock(&self.rate).check(host, live.rate, live.burst, Instant::now())
     }
 
+    /// Count one literal-value block (a request or WebSocket message the
+    /// cage sent with a real secret in it); the alarm when it starts a
+    /// lockout.
+    pub fn probe_hit(&self) -> Option<ProbeAlarm> {
+        lock(&self.probe).hit(Instant::now())
+    }
+
+    /// What is left of the lockout repeated literal-value blocks started,
+    /// when one is running: outbound requests are refused unseen.
+    #[must_use]
+    pub fn probe_lockout(&self) -> Option<Duration> {
+        lock(&self.probe).locked(Instant::now())
+    }
+
     /// Whether `host` (lowercased, trailing dot stripped) was caught
     /// resolving to a non-global address.
     #[must_use]
@@ -794,6 +875,57 @@ mod tests {
             rl.check(&format!("h{i}"), 1.0, 1.0, t);
         }
         assert!(rl.buckets.len() <= RATE_MAX_HOSTS);
+    }
+
+    #[test]
+    fn literal_value_blocks_trip_an_escalating_lockout() {
+        let day = Duration::from_hours(24);
+        let mut guard = ProbeGuard::default();
+        let mut t = Instant::now();
+        // Below the threshold nothing is locked, however far apart.
+        for _ in 1..PROBE_THRESHOLD {
+            t += day;
+            assert_eq!(guard.hit(t), None);
+            assert_eq!(guard.locked(t), None);
+        }
+        // The threshold hit starts the base lockout, however much later:
+        // the count never decays.
+        t += day * 30;
+        assert_eq!(
+            guard.hit(t),
+            Some(ProbeAlarm {
+                hits: PROBE_THRESHOLD,
+                lockout: PROBE_LOCKOUT_BASE
+            })
+        );
+        assert_eq!(guard.locked(t), Some(PROBE_LOCKOUT_BASE));
+        let almost = PROBE_LOCKOUT_BASE.saturating_sub(Duration::from_secs(1));
+        assert_eq!(guard.locked(t + almost), Some(Duration::from_secs(1)));
+        assert_eq!(guard.locked(t + PROBE_LOCKOUT_BASE), None);
+        // Each hit after it doubles the lockout, up to the cap.
+        t += day;
+        assert_eq!(
+            guard.hit(t).map(|a| a.lockout),
+            Some(PROBE_LOCKOUT_BASE * 2)
+        );
+        assert_eq!(
+            guard.locked(t + PROBE_LOCKOUT_BASE),
+            Some(PROBE_LOCKOUT_BASE)
+        );
+        let mut last = Duration::ZERO;
+        for _ in 0..40 {
+            t += day;
+            last = guard.hit(t).unwrap().lockout;
+        }
+        assert_eq!(last, PROBE_LOCKOUT_MAX);
+        assert_eq!(guard.locked(t + PROBE_LOCKOUT_MAX), None);
+        // A hit never cuts a running lockout short.
+        let mut guard = ProbeGuard {
+            hits: PROBE_THRESHOLD - 1,
+            locked_until: Some(t + PROBE_LOCKOUT_MAX),
+        };
+        guard.hit(t);
+        assert!(guard.locked(t + PROBE_LOCKOUT_BASE * 2).is_some());
     }
 
     #[test]

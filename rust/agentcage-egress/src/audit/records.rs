@@ -334,6 +334,46 @@ pub fn internal_error(ts: DateTime, req: &Request, direction: Direction, reason:
     entry
 }
 
+/// The cage keeps sending real secret values where they must not go:
+/// the egress blocked `hits` such requests or WebSocket messages since
+/// it started. A cage only holds placeholders, so it is leaking a secret
+/// it obtained some other way, or guessing one against the block.
+/// `{ts, kind: "secret_probe_suspected", direction: "outbound", method,
+/// host, port, path, url, decision: "blocked", reason, hits,
+/// lockout_seconds}`.
+///
+/// `latest` is the reason of the block that tripped it, which names the
+/// rule (the cage is never told it). `lockout_seconds` is how long the
+/// egress refuses outbound requests from `ts`. The request fields are
+/// those of the request (for a WebSocket message, the handshake) that
+/// tripped it.
+#[must_use]
+pub fn secret_probe_suspected(
+    ts: DateTime,
+    req: &Request,
+    latest: &str,
+    hits: u32,
+    lockout_seconds: u64,
+) -> Json {
+    let reason = format!(
+        "secret probe suspected: {hits} outbound requests or WebSocket messages carrying a \
+         real secret value were blocked since the egress started (latest: {latest}). The \
+         cage only ever holds placeholders, so it is leaking a secret it obtained some other \
+         way or guessing one against the block. Outbound requests are refused for \
+         {lockout_seconds} seconds; each further block doubles that. Inspect the cage, and \
+         rotate the secret if it is short or guessable."
+    );
+    let mut entry = upstream_error(ts, req, Direction::Outbound, &reason);
+    entry.set("kind", Json::string("secret_probe_suspected"));
+    entry.set("decision", Json::string("blocked"));
+    entry.set("hits", Json::Int(i64::from(hits)));
+    entry.set(
+        "lockout_seconds",
+        Json::Int(i64::try_from(lockout_seconds).unwrap_or(i64::MAX)),
+    );
+    entry
+}
+
 /// A config edit that could not be applied; the last good config stays
 /// live (plan D1): `{ts, kind: "config_reload_failed", path, reason}`,
 /// `reason` being `config reload failed, keeping the last good config:
@@ -430,6 +470,18 @@ mod tests {
                 "bad"
             )),
             r#"{"ts": "2026-10-10T00:00:00+00:00", "kind": "config_reload_failed", "path": "/etc/agentcage/config.yaml", "reason": "config reload failed, keeping the last good config: bad"}"#
+        );
+        let probe = secret_probe_suspected(ts(), &req(), "literal secret value K found", 3, 300);
+        let text = json::to_string(&probe);
+        assert!(
+            text.starts_with(
+                r#"{"ts": "2026-10-10T00:00:00+00:00", "kind": "secret_probe_suspected", "direction": "outbound", "method": "GET", "host": "api.example.com", "port": 443, "path": "/x", "url": "https://api.example.com/x", "decision": "blocked", "reason": "secret probe suspected: 3 outbound requests or WebSocket messages carrying a real secret value were blocked since the egress started (latest: literal secret value K found). "#
+            ),
+            "{text}"
+        );
+        assert!(
+            text.ends_with(r#"", "hits": 3, "lockout_seconds": 300}"#),
+            "{text}"
         );
         assert_eq!(
             json::to_string(&relay_failure("relay_init_failed", "mail", "boom")),
