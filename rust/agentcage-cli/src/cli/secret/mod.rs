@@ -77,6 +77,11 @@ fn set() -> Command {
             TEXT,
             "Domain(s) the declared rule injects to (implies --declare). Repeatable. Omitted = all domains.",
         ))
+        .arg(flag(
+            "allow_plain_http",
+            "allow-plain-http",
+            "Let the declared rule inject over plain http:// and ws:// too (writes allow_plain_http: true; implies --declare). The real value then leaves unencrypted: only for an upstream with no TLS endpoint.",
+        ))
 }
 
 /// `secret rotate-placeholders NAME [KEYS]...`.

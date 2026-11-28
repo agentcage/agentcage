@@ -221,14 +221,25 @@ fn run(ctx: &Ctx, matches: &ArgMatches) -> Result<(), ExitCode> {
     let inject_to: Vec<String> = matches
         .get_many::<String>("inject_to")
         .map_or_default(|values| values.cloned().collect());
-    // `--placeholder` and `--inject-to` are only meaningful on a rule
-    // that is about to be written, so either one implies `--declare`.
-    let declare =
-        matches.get_flag("declare") || !placeholder_opt.is_empty() || !inject_to.is_empty();
+    let allow_plain_http = matches.get_flag("allow_plain_http");
+    // `--placeholder`, `--inject-to` and `--allow-plain-http` are only
+    // meaningful on a rule that is about to be written, so any of them
+    // implies `--declare`.
+    let declare = matches.get_flag("declare")
+        || !placeholder_opt.is_empty()
+        || !inject_to.is_empty()
+        || allow_plain_http;
 
     check_cage(ctx, &name, true)?;
     if declare {
-        declare_injection_rule(ctx, &name, &key, &placeholder_opt, &inject_to)?;
+        declare_injection_rule(
+            ctx,
+            &name,
+            &key,
+            &placeholder_opt,
+            &inject_to,
+            allow_plain_http,
+        )?;
     }
     let config = load_config(ctx, &name)?;
     require_store_backend(&config, &name)?;
@@ -335,6 +346,7 @@ fn declare_injection_rule(
     key: &str,
     placeholder: &str,
     inject_to: &[String],
+    allow_plain_http: bool,
 ) -> Result<bool, ExitCode> {
     let mut raw = ctx
         .paths
@@ -372,27 +384,12 @@ fn declare_injection_rule(
     } else {
         placeholder.to_owned()
     };
-    let mut entry = Mapping::new();
-    entry.insert(
-        Value::String("env".to_owned()),
-        Value::String(key.to_owned()),
-    );
-    entry.insert(
-        Value::String("placeholder".to_owned()),
-        Value::String(token.clone()),
-    );
-    if !inject_to.is_empty() {
-        entry.insert(
-            Value::String("inject_to".to_owned()),
-            Value::Sequence(
-                inject_to
-                    .iter()
-                    .map(|domain| Value::String(domain.clone()))
-                    .collect(),
-            ),
-        );
-    }
-    rules.push(Value::Mapping(entry));
+    rules.push(Value::Mapping(declared_rule(
+        key,
+        &token,
+        inject_to,
+        allow_plain_http,
+    )));
 
     ctx.paths.save_raw_config(name, &raw).map_err(|error| {
         eprintln!("error: {error}");
@@ -405,7 +402,55 @@ fn declare_injection_rule(
              allowed domains. Add domains to scope it."
         );
     }
+    if allow_plain_http {
+        eprintln!(
+            "note: --allow-plain-http given — the real value will also be injected \
+             into requests that leave unencrypted (http://, ws://)."
+        );
+    }
     Ok(true)
+}
+
+/// The rule `--declare` writes: `env`, `placeholder`, then `inject_to`
+/// and `allow_plain_http` only when asked for.
+///
+/// `allow_plain_http` is written as a real YAML boolean and never as
+/// `false`: both readers refuse anything else, and a rule without the
+/// key is the TLS-only default, so a cage declared without the flag
+/// keeps the document (and the fingerprint) it always had.
+fn declared_rule(
+    key: &str,
+    placeholder: &str,
+    inject_to: &[String],
+    allow_plain_http: bool,
+) -> Mapping {
+    let mut entry = Mapping::new();
+    entry.insert(
+        Value::String("env".to_owned()),
+        Value::String(key.to_owned()),
+    );
+    entry.insert(
+        Value::String("placeholder".to_owned()),
+        Value::String(placeholder.to_owned()),
+    );
+    if !inject_to.is_empty() {
+        entry.insert(
+            Value::String("inject_to".to_owned()),
+            Value::Sequence(
+                inject_to
+                    .iter()
+                    .map(|domain| Value::String(domain.clone()))
+                    .collect(),
+            ),
+        );
+    }
+    if allow_plain_http {
+        entry.insert(
+            Value::String("allow_plain_http".to_owned()),
+            Value::Bool(true),
+        );
+    }
+    entry
 }
 
 /// The rule list to push onto, creating the section when there is none.
@@ -447,7 +492,7 @@ fn rules_for_append(raw: &mut Value) -> Option<&mut Vec<Value>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{SecretWriter, rules_for_append, weak_value_warning};
+    use super::{SecretWriter, declared_rule, rules_for_append, weak_value_warning};
     use agentcage_core::config::Config;
     use agentcage_core::config::types::SecretInjectionRule;
     use agentcage_core::yaml;
@@ -578,6 +623,79 @@ mod tests {
         // it is the one behavioural difference in this file.
         let mut scalar = document("secret_injection: nonsense\n");
         assert!(rules_for_append(&mut scalar).is_none());
+    }
+
+    /// `--allow-plain-http` parses as a flag of `secret set`, off unless
+    /// given, next to the other rule-shaping options.
+    #[test]
+    fn allow_plain_http_is_a_flag_of_secret_set() {
+        let parse = |argv: &[&str]| {
+            let matches = crate::cli::secret::command()
+                .try_get_matches_from(argv)
+                .expect("a valid command line");
+            let (_, set) = matches.subcommand().expect("the set subcommand");
+            (
+                set.get_flag("allow_plain_http"),
+                set.get_flag("declare"),
+                set.get_many::<String>("inject_to")
+                    .map_or_default(|values| values.cloned().collect::<Vec<_>>()),
+            )
+        };
+        assert_eq!(
+            parse(&[
+                "secret",
+                "set",
+                "acme",
+                "API_KEY",
+                "--declare",
+                "--inject-to",
+                "httpbin.org",
+                "--allow-plain-http",
+            ]),
+            (true, true, vec!["httpbin.org".to_owned()])
+        );
+        assert_eq!(
+            parse(&["secret", "set", "acme", "API_KEY", "--allow-plain-http"]),
+            (true, false, Vec::new())
+        );
+        assert_eq!(
+            parse(&["secret", "set", "acme", "API_KEY", "--declare"]),
+            (false, true, Vec::new())
+        );
+        // A flag, not an option: it takes no value.
+        assert!(
+            crate::cli::secret::command()
+                .try_get_matches_from(["secret", "set", "acme", "API_KEY", "--allow-plain-http=no"])
+                .is_err()
+        );
+    }
+
+    /// The declared rule carries `allow_plain_http: true` as a real
+    /// boolean when asked for, and no such key otherwise; what is written
+    /// is what the config parser reads back.
+    #[test]
+    fn a_declared_rule_opts_in_to_plain_http_only_when_asked() {
+        let to = vec!["httpbin.org".to_owned()];
+
+        let plain = yaml::Value::Mapping(declared_rule("API_KEY", "ph-1", &to, false));
+        let emitted = yaml::dump(&plain).expect("emittable");
+        assert!(!emitted.contains("allow_plain_http"), "{emitted}");
+
+        let opted = declared_rule("API_KEY", "ph-1", &to, true);
+        assert_eq!(
+            opted.get("allow_plain_http"),
+            Some(&yaml::Value::Bool(true))
+        );
+        let mut raw = document("name: acme\n");
+        rules_for_append(&mut raw)
+            .expect("a list")
+            .push(yaml::Value::Mapping(opted));
+        let emitted = yaml::dump(&raw).expect("emittable");
+        assert!(emitted.contains("allow_plain_http: true"), "{emitted}");
+        let host = agentcage_core::config::FixedHost::linux(&["192.0.2.53"]);
+        let config = agentcage_core::config::load("<test>", &emitted, &host).expect("it parses");
+        assert!(config.secret_injection[0].allow_plain_http);
+        assert_eq!(config.secret_injection[0].inject_to, to);
     }
 
     /// Appending is a real mutation of the document that gets saved.

@@ -113,6 +113,7 @@ fn rule_of(v: &Json) -> Rule {
     rule.inject_to = strs(v, "inject_to");
     rule.inject_body = matches!(v.get("inject_body"), Some(Json::Bool(true)));
     rule.inject_headers = strs(v, "inject_headers");
+    rule.allow_plain_http = matches!(v.get("allow_plain_http"), Some(Json::Bool(true)));
     if let Some(t @ Json::Object(_)) = v.get("transform") {
         let active = match t.get("active") {
             Some(Json::Array(_)) => Some(strs(t, "active")),
@@ -185,6 +186,11 @@ fn run(case: &Json) -> Json {
     let redact_to: Vec<&str> = redact_to.iter().map(String::as_str).collect();
     let inj = Injector::with_rules(rules, &redact_to);
     let content = || bytes_of(case.get("content"));
+    // A WebSocket case is on an encrypted connection unless it says so.
+    let ws_scheme = match s(case, "scheme") {
+        "" => "https",
+        scheme => scheme,
+    };
     match s(case, "op") {
         "policy" => match inj.check_injection_policy(&request_of(case.get("request").unwrap())) {
             Ok(v) => json::object([("verdict", verdict_json(v))]),
@@ -224,10 +230,10 @@ fn run(case: &Json) -> Json {
         }
         "ws_policy" => json::object([(
             "verdict",
-            verdict_json(inj.check_ws_injection_policy(&content(), s(case, "host"))),
+            verdict_json(inj.check_ws_injection_policy(&content(), s(case, "host"), ws_scheme)),
         )]),
         "ws_inject" => {
-            let (out, names) = inj.inject_ws_content(&content(), s(case, "host"));
+            let (out, names) = inj.inject_ws_content(&content(), s(case, "host"), ws_scheme);
             json::object([("content", body_json(&out)), ("names", names_json(names))])
         }
         "ws_redact" => {
@@ -444,7 +450,7 @@ fn a_transform_without_active_values_has_its_last_two_values_redacted() {
         .with_transform("t", Arc::new(Seq(Mutex::new(vec!["v1", "v1", "v2", "v3"]))));
     let inj = Injector::with_rules(vec![rule], &[]);
     for _ in 0..4 {
-        let _ = inj.inject_ws_content(b"{{T}}", "example.com");
+        let _ = inj.inject_ws_content(b"{{T}}", "example.com", "https");
     }
     assert_eq!(inj.redact_text("v1 v2 v3").0, "v1 {{T}} {{T}}");
 }
@@ -1632,4 +1638,322 @@ fn a_4_kb_value_compiles_with_room_to_spare() {
     assert!(min_limit(&source) <= 2 * 1024 * 1024);
     let forms = SecretForms::new(&value, "{{K}}", "K");
     assert_eq!(forms.redact(value.as_bytes()).unwrap(), b"{{K}}");
+}
+
+// ── Header scope and cleartext (injection must not leave the trust boundary) ──
+
+const PH: &str = "agentcage:secret:K:00112233445566778899aabbccddeeff";
+const REAL: &str = "sk-live-0123456789abcdef";
+
+/// A request to `api.example.com` carrying `PH` in each of `headers`.
+fn request_with(scheme: &str, headers: &[&str]) -> Request {
+    Request {
+        method: "PUT".into(),
+        scheme: scheme.into(),
+        host: "api.example.com".into(),
+        port: if scheme == "https" { 443 } else { 80 },
+        path: "/o".into(),
+        headers: Headers(
+            headers
+                .iter()
+                .map(|h| (h.as_bytes().to_vec(), format!("v {PH}").into_bytes()))
+                .collect(),
+        ),
+        ..Request::default()
+    }
+}
+
+fn rule() -> Rule {
+    Rule::new("K", PH, REAL, &["example.com"])
+}
+
+/// Headers the upstream stores, echoes or hashes: never a credential.
+const CONTENT_HEADERS: [&str; 16] = [
+    "x-goog-meta-token",
+    "X-Goog-Meta-Api-Key",
+    "x-amz-meta-apikey",
+    "x-amz-meta-auth",
+    "x-ms-meta-token",
+    "x-oss-meta-key",
+    "X-Object-Meta-Token",
+    "x-container-meta-temp-url-key",
+    "x-custom-meta-authorization",
+    "x_amz_meta_key",
+    "Sec-WebSocket-Key",
+    "sec-websocket-protocol",
+    "Idempotency-Key",
+    "x-idempotency-token",
+    "x-goog-custom-audit-token",
+    "X-Bz-Info-key",
+];
+
+/// The credential headers the shipped scaffolds, the docs and the recorded
+/// corpus rely on, plus the common provider ones: all still injected.
+const CREDENTIAL_HEADERS: [&str; 38] = [
+    "Authorization",
+    "AUTHORIZATION",
+    "Proxy-Authorization",
+    "X-Authorization",
+    "x-ms-copy-source-authorization",
+    "Authentication",
+    "X-Api-Key",
+    "x-api-key",
+    "Api-Key",
+    "apikey",
+    "X-Auth-Token",
+    "x-authtoken",
+    "X-Auth-Key",
+    "x-auth",
+    "X-Goog-Api-Key",
+    "Private-Token",
+    "JOB-TOKEN",
+    "X-Vault-Token",
+    "x-subscription-token",
+    "ocp-apim-subscription-key",
+    "dd-api-key",
+    "dd-application-key",
+    "circle-token",
+    "x-algolia-api-key",
+    "fastly-key",
+    "x-figma-token",
+    "x-postmark-server-token",
+    "x-shopify-access-token",
+    "x-amz-security-token",
+    "x-amz-server-side-encryption-customer-key",
+    "x-goog-encryption-key",
+    "x-ms-encryption-key",
+    "x-functions-key",
+    "x-csrf-token",
+    "X-XSRF-Token",
+    "x-access-token",
+    "x-session-token",
+    "x_api_key",
+];
+
+/// Names that only contain a keyword as a substring: content, not auth.
+const SUBSTRING_ONLY_HEADERS: [&str; 9] = [
+    "x-keyboard-layout",
+    "x-tokenizer",
+    "x-author",
+    "x-authority-hint",
+    "www-authenticate",
+    "x-goog-authenticated-user-email",
+    "x-keys-count",
+    "x-tokens-used",
+    "Cookie",
+];
+
+#[test]
+fn credential_headers_are_matched_by_word_not_substring() {
+    for name in CREDENTIAL_HEADERS {
+        assert!(is_credential_header(name), "{name} must stay injectable");
+        assert!(!is_content_header(name), "{name}");
+    }
+    for name in SUBSTRING_ONLY_HEADERS {
+        assert!(!is_credential_header(name), "{name} is not a credential");
+        // ...but not denied either: `inject_body` still reaches it.
+        assert!(!is_content_header(name), "{name}");
+    }
+    for name in CONTENT_HEADERS {
+        assert!(is_content_header(name), "{name} is content");
+        assert!(!is_credential_header(name), "{name} is content");
+    }
+}
+
+#[test]
+fn strict_injection_reaches_every_listed_credential_header() {
+    let inj = Injector::with_rules(vec![rule()], &[]);
+    for name in CREDENTIAL_HEADERS {
+        let mut req = request_with("https", &[name]);
+        assert_eq!(inj.inject_request(&mut req).unwrap(), ["K"], "{name}");
+        assert_eq!(req.headers.0[0].1, format!("v {REAL}").into_bytes());
+    }
+}
+
+#[test]
+fn strict_injection_never_writes_into_a_content_header() {
+    let inj = Injector::with_rules(vec![rule()], &[]);
+    for name in CONTENT_HEADERS.iter().chain(&SUBSTRING_ONLY_HEADERS) {
+        let mut req = request_with("https", &[name]);
+        let sent = req.clone();
+        assert!(inj.inject_request(&mut req).unwrap().is_empty(), "{name}");
+        // The placeholder goes out as the cage sent it.
+        assert_eq!(req.headers, sent.headers, "{name}");
+        // As for any header strict mode leaves alone on an `inject_to`
+        // host: no verdict.
+        assert!(inj.check_injection_policy(&sent).unwrap().is_none());
+    }
+}
+
+#[test]
+fn inject_body_skips_content_headers_and_nothing_else() {
+    let inj = Injector::with_rules(vec![rule().with_inject_body(true)], &[]);
+    for name in CONTENT_HEADERS {
+        let mut req = request_with("https", &[name, "X-Plain", "Authorization"]);
+        req.body = format!("k={PH}").into_bytes();
+        assert_eq!(inj.inject_request(&mut req).unwrap(), ["K"], "{name}");
+        let value = |i: usize| String::from_utf8(req.headers.0[i].1.clone()).unwrap();
+        assert_eq!(
+            value(0),
+            format!("v {PH}"),
+            "{name} must keep the placeholder"
+        );
+        assert_eq!(value(1), format!("v {REAL}"));
+        assert_eq!(value(2), format!("v {REAL}"));
+        assert_eq!(req.body, format!("k={REAL}").into_bytes());
+    }
+}
+
+#[test]
+fn inject_headers_is_an_explicit_allow_over_the_content_list() {
+    for body in [false, true] {
+        let rule = rule()
+            .with_inject_body(body)
+            .with_inject_headers(&["X-Goog-Meta-Token", "sec-websocket-protocol"]);
+        let inj = Injector::with_rules(vec![rule], &[]);
+        let mut req = request_with(
+            "https",
+            &[
+                "x-goog-meta-token",
+                "Sec-WebSocket-Protocol",
+                "x-goog-meta-other",
+            ],
+        );
+        assert_eq!(inj.inject_request(&mut req).unwrap(), ["K"]);
+        let value = |i: usize| String::from_utf8(req.headers.0[i].1.clone()).unwrap();
+        assert_eq!(value(0), format!("v {REAL}"));
+        assert_eq!(value(1), format!("v {REAL}"));
+        // Exact names only: another metadata header stays excluded.
+        assert_eq!(value(2), format!("v {PH}"));
+    }
+}
+
+#[test]
+fn a_basic_credential_in_a_content_header_is_not_rewritten() {
+    let inj = Injector::with_rules(vec![rule()], &[]);
+    let basic = format!("Basic {}", b64_encode_std(format!("u:{PH}").as_bytes()));
+    let mut req = request_with("https", &[]);
+    req.headers.add("x-amz-meta-auth", basic.as_str());
+    assert!(inj.inject_request(&mut req).unwrap().is_empty());
+    assert_eq!(req.headers.get("x-amz-meta-auth").unwrap(), basic);
+}
+
+#[test]
+fn nothing_is_injected_into_a_cleartext_request() {
+    for body in [false, true] {
+        let inj = Injector::with_rules(vec![rule().with_inject_body(body)], &[]);
+        let mut req = request_with("http", &["Authorization"]);
+        req.body = format!("k={PH}").into_bytes();
+        let sent = req.clone();
+        let verdict = inj.check_injection_policy(&req).unwrap().expect("flagged");
+        assert_eq!(verdict.action, Action::Flag);
+        assert_eq!(
+            verdict.reason,
+            "placeholder K not injected: request to api.example.com is not encrypted (set allow_plain_http on the rule to inject over plain http)"
+        );
+        assert!(inj.inject_request(&mut req).unwrap().is_empty());
+        assert_eq!(req.headers, sent.headers);
+        assert_eq!(req.body, sent.body);
+
+        // Control: the same request over TLS is injected, with no verdict.
+        let mut tls = request_with("https", &["Authorization"]);
+        assert!(inj.check_injection_policy(&tls).unwrap().is_none());
+        assert_eq!(inj.inject_request(&mut tls).unwrap(), ["K"]);
+    }
+}
+
+#[test]
+fn allow_plain_http_opts_a_rule_in_to_cleartext() {
+    let inj = Injector::with_rules(vec![rule().with_allow_plain_http(true)], &[]);
+    let mut req = request_with("http", &["Authorization"]);
+    assert!(inj.check_injection_policy(&req).unwrap().is_none());
+    assert_eq!(inj.inject_request(&mut req).unwrap(), ["K"]);
+    assert_eq!(req.headers.0[0].1, format!("v {REAL}").into_bytes());
+    // The opt-in is about the scheme only: content headers stay excluded.
+    let mut meta = request_with("http", &["x-goog-meta-token"]);
+    assert!(inj.inject_request(&mut meta).unwrap().is_empty());
+}
+
+#[test]
+fn a_cleartext_request_does_not_run_the_transform() {
+    let minted = Arc::new(Scripted {
+        tokens: Mutex::new(vec!["tok-1".into()]),
+        live: Mutex::new(Vec::new()),
+    });
+    let inj = Injector::with_rules(vec![rule().with_transform("scripted", minted.clone())], &[]);
+    let mut req = request_with("http", &["Authorization"]);
+    assert!(inj.inject_request(&mut req).unwrap().is_empty());
+    assert!(minted.live.lock().unwrap().is_empty(), "no token minted");
+    let mut tls = request_with("https", &["Authorization"]);
+    assert_eq!(inj.inject_request(&mut tls).unwrap(), ["K"]);
+    assert_eq!(tls.headers.0[0].1, b"v tok-1");
+}
+
+#[test]
+fn websocket_frames_are_injected_only_on_an_encrypted_connection() {
+    let frame = format!("token={PH}");
+    let host = "api.example.com";
+    let inj = Injector::with_rules(vec![rule().with_inject_body(true)], &[]);
+    let (out, names) = inj.inject_ws_content(frame.as_bytes(), host, "http");
+    assert_eq!(out, frame.as_bytes());
+    assert!(names.is_empty());
+    let verdict = inj
+        .check_ws_injection_policy(frame.as_bytes(), host, "http")
+        .expect("flagged");
+    assert_eq!(verdict.action, Action::Flag);
+    assert_eq!(
+        verdict.reason,
+        "placeholder K not injected: WebSocket frame to api.example.com is not encrypted (set allow_plain_http on the rule to inject over plain http)"
+    );
+
+    let (out, names) = inj.inject_ws_content(frame.as_bytes(), host, "https");
+    assert_eq!(out, format!("token={REAL}").into_bytes());
+    assert_eq!(names, ["K"]);
+    assert!(
+        inj.check_ws_injection_policy(frame.as_bytes(), host, "https")
+            .is_none()
+    );
+
+    let opted = Injector::with_rules(
+        vec![rule().with_inject_body(true).with_allow_plain_http(true)],
+        &[],
+    );
+    let (out, _) = opted.inject_ws_content(frame.as_bytes(), host, "http");
+    assert_eq!(out, format!("token={REAL}").into_bytes());
+    assert!(
+        opted
+            .check_ws_injection_policy(frame.as_bytes(), host, "http")
+            .is_none()
+    );
+
+    // A strict rule never injects into a frame, so there is nothing to
+    // report about the connection either (as before).
+    let strict = Injector::with_rules(vec![rule()], &[]);
+    assert!(
+        strict
+            .check_ws_injection_policy(frame.as_bytes(), host, "http")
+            .is_none()
+    );
+}
+
+#[test]
+fn allow_plain_http_is_read_as_a_real_boolean_only() {
+    let lookup = |_: &str| "value".to_owned();
+    for (yaml, want) in [
+        ("", false),
+        ("  allow_plain_http: false\n", false),
+        ("  allow_plain_http: true\n", true),
+        // A truthy string must not switch cleartext injection on.
+        ("  allow_plain_http: \"false\"\n", false),
+        ("  allow_plain_http: \"true\"\n", false),
+        ("  allow_plain_http: 1\n", false),
+    ] {
+        let cfg = agentcage_core::yaml::load(&format!(
+            "- env: K\n  placeholder: '{{{{K}}}}'\n  inject_to: [example.com]\n{yaml}"
+        ))
+        .unwrap();
+        let inj = Injector::new();
+        inj.configure_with(Some(&cfg), &lookup, &crate::transforms::build);
+        assert_eq!(inj.rules()[0].allow_plain_http, want, "{yaml:?}");
+    }
 }

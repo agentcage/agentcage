@@ -1095,7 +1095,10 @@ impl Pipeline {
             .emit(&*engine.audit, live.log_allowed);
             return Ok((WsVerdict::Drop, Decision::Blocked));
         }
-        if let Some(v) = engine.injector.check_ws_injection_policy(&body, &req.host) {
+        if let Some(v) = engine
+            .injector
+            .check_ws_injection_policy(&body, &req.host, &req.scheme)
+        {
             self.probe_hit(req, &v);
             results.push(v.clone());
             ctx.prior_results.push(v);
@@ -1115,8 +1118,9 @@ impl Pipeline {
         }
         let injector = Arc::clone(&engine.injector);
         let host = req.host.clone();
+        let scheme = req.scheme.clone();
         let (content, injected) =
-            blocking(move || injector.inject_ws_content(&body, &host)).await?;
+            blocking(move || injector.inject_ws_content(&body, &host, &scheme)).await?;
         msg.content = content;
         let flagged: Vec<&str> = results
             .iter()

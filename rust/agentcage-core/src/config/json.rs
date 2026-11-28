@@ -193,7 +193,7 @@ fn secrets(secrets: &SecretsConfig) -> Json {
 }
 
 fn rule(rule: &SecretInjectionRule) -> Json {
-    object([
+    let mut json = object([
         ("env", Json::string(&rule.env)),
         ("placeholder", Json::string(&rule.placeholder)),
         ("inject_to", strings(&rule.inject_to)),
@@ -205,7 +205,16 @@ fn rule(rule: &SecretInjectionRule) -> Json {
         ),
         ("inject_body", Json::Bool(rule.inject_body)),
         ("inject_headers", strings(&rule.inject_headers)),
-    ])
+    ]);
+    // Only when set: this object is hashed into a cage's fingerprint, so
+    // a key on every rule would make `cage update` see every deployed
+    // cage as changed. An absent key reads as false.
+    if rule.allow_plain_http
+        && let Json::Object(fields) = &mut json
+    {
+        fields.push(("allow_plain_http".to_owned(), Json::Bool(true)));
+    }
+    json
 }
 
 fn relay(relay: &ProtocolRelay) -> Json {
@@ -484,6 +493,22 @@ fn json_key(key: &Value) -> String {
 mod tests {
     use super::to_json;
     use crate::config::{Config, FixedHost, load};
+
+    /// The resolved config is hashed into a cage's fingerprint, so a
+    /// rule that does not opt in to plain http must serialize exactly
+    /// as it did before the key existed.
+    #[test]
+    fn allow_plain_http_is_written_only_when_set() {
+        let host = FixedHost::linux(&["192.0.2.53"]);
+        let rule = "name: c\nsecret_injection:\n- env: A\n  source: env:A\n";
+        let off = to_json(&load("<test>", rule, &host).unwrap());
+        assert!(!off.contains("allow_plain_http"), "{off}");
+        let explicit_off = format!("{rule}  allow_plain_http: false\n");
+        assert_eq!(to_json(&load("<test>", &explicit_off, &host).unwrap()), off);
+        let on = format!("{rule}  allow_plain_http: true\n");
+        let on = to_json(&load("<test>", &on, &host).unwrap());
+        assert!(on.contains("\"allow_plain_http\": true"), "{on}");
+    }
 
     /// Integral floats keep their decimal point, which is the whole
     /// reason this module does not use `serde_json`.

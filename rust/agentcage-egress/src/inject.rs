@@ -6,11 +6,17 @@
 //! On a request to a host a rule's `inject_to` covers, the placeholder is
 //! swapped for the rule's real value, or for the value its transform
 //! derives (a minted access token). Strict mode, the default, only touches
-//! credential-bearing headers (a name containing `auth`, `key` or `token`,
-//! or listed in `inject_headers`), including inside `Authorization:
-//! Basic`; `inject_body: true` also rewrites the URL's path and query
-//! (never its scheme, host or port: a placeholder there fails the
-//! request), every header and the body.
+//! credential-bearing headers (see [`AUTH_HEADER_KEYWORDS`]; or a name
+//! listed in `inject_headers`), including inside `Authorization: Basic`;
+//! `inject_body: true` also rewrites the URL's path and query (never its
+//! scheme, host or port: a placeholder there fails the request), every
+//! other header and the body. Neither mode writes into a
+//! header the upstream stores or derives a reply from (object metadata,
+//! the WebSocket handshake, …: [`is_content_header`]) unless
+//! `inject_headers` names it, and nothing is injected into a request that
+//! leaves in cleartext (`http://`, `ws://`) unless the rule sets
+//! `allow_plain_http: true`; the placeholder then goes out as it came and
+//! the request is flagged.
 //!
 //! The other direction is redaction: every real value, and every token a
 //! transform minted that may still be live, is swapped back to its
@@ -58,16 +64,67 @@ pub mod stream;
 
 pub use stream::{StreamRedactError, StreamRedactor};
 
-/// The keyword stems that make a header credential-bearing under strict
-/// injection (matched as case-insensitive substrings of its name).
+/// The keywords that make a header credential-bearing under strict
+/// injection.
 ///
-/// Almost every API's auth header contains one (`Authorization`,
-/// `x-api-key`, `x-goog-api-key`, `private-token`, `x-auth-token`,
-/// `ocp-apim-subscription-key`, …). The match only matters where a rule's
-/// unique placeholder already sits, so a broad match cannot put a secret
-/// anywhere the agent did not. Headers without a stem (Honeycomb's
-/// `x-honeycomb-team`) go in a rule's `inject_headers`.
+/// The header's name is lower-cased and split on `-` and `_`; it is
+/// credential-bearing when one of its words equals or ends with a keyword
+/// (`x-api-key`, `apikey`, `private-token`, `x-auth-token`, `x-authtoken`,
+/// `ocp-apim-subscription-key`, …) or is one of [`AUTH_HEADER_WORDS`]
+/// (`Authorization`, `Proxy-Authorization`), and the name is not a content
+/// header ([`is_content_header`]). A keyword in the middle of a word does
+/// not count (`x-keyboard-layout`, `www-authenticate`). Headers without a
+/// keyword (Honeycomb's `x-honeycomb-team`) go in a rule's
+/// `inject_headers`.
+///
+/// The cage chooses the header its placeholder sits in, so this match is
+/// what keeps the real value out of the headers a server treats as data.
 pub const AUTH_HEADER_KEYWORDS: [&str; 3] = ["auth", "key", "token"];
+
+/// Whole words that make a header credential-bearing without ending in
+/// one of [`AUTH_HEADER_KEYWORDS`].
+pub const AUTH_HEADER_WORDS: [&str; 2] = ["authorization", "authentication"];
+
+/// Words that mark a header as content wherever they appear in its name:
+/// user metadata the upstream stores with an object and serves back to
+/// whoever can read it (`x-goog-meta-*`, `x-amz-meta-*`, `x-ms-meta-*`,
+/// `x-oss-meta-*`, `x-object-meta-*`, any `…-meta-…`), and idempotency
+/// keys (`Idempotency-Key`), which are request identifiers.
+const CONTENT_HEADER_WORDS: [&str; 2] = ["meta", "idempotency"];
+
+/// Name prefixes of content headers: the WebSocket handshake (the server
+/// answers `Sec-WebSocket-Key` with a SHA-1 of it, an offline hash of the
+/// secret, and echoes `Sec-WebSocket-Protocol`), Cloud Storage's custom
+/// audit-log fields and Backblaze B2's file info.
+const CONTENT_HEADER_PREFIXES: [&str; 3] = ["sec-websocket-", "x-goog-custom-audit-", "x-bz-info-"];
+
+/// A header name as the match reads it: lower-cased, `_` as `-` (gateways
+/// that fold the two treat `x_amz_meta_key` as `x-amz-meta-key`).
+fn header_match_name(name: &str) -> String {
+    name.to_ascii_lowercase().replace('_', "-")
+}
+
+/// Whether `name` is a header whose value the upstream stores, echoes or
+/// derives a reply from rather than checks as a credential. Injection
+/// never writes into one, in strict mode or with `inject_body`, unless
+/// the rule's `inject_headers` names it exactly.
+#[must_use]
+pub fn is_content_header(name: &str) -> bool {
+    let n = header_match_name(name);
+    CONTENT_HEADER_PREFIXES.iter().any(|p| n.starts_with(p))
+        || n.split('-').any(|w| CONTENT_HEADER_WORDS.contains(&w))
+}
+
+/// Whether `name` is credential-bearing by the keyword match alone (see
+/// [`AUTH_HEADER_KEYWORDS`]); content headers are not.
+#[must_use]
+pub fn is_credential_header(name: &str) -> bool {
+    let n = header_match_name(name);
+    !is_content_header(&n)
+        && n.split('-').any(|w| {
+            AUTH_HEADER_WORDS.contains(&w) || AUTH_HEADER_KEYWORDS.iter().any(|kw| w.ends_with(kw))
+        })
+}
 
 /// The inspector name injection-policy verdicts carry.
 pub const INSPECTOR_NAME: &str = "secret-injector";
@@ -1505,6 +1562,10 @@ pub struct Rule {
     pub inject_body: bool,
     /// Extra credential-bearing header names (case-insensitive).
     pub inject_headers: Vec<String>,
+    /// Also inject into a request that leaves in cleartext (`http://`,
+    /// `ws://`). Off by default: the value would cross the network
+    /// unencrypted.
+    pub allow_plain_http: bool,
     /// The last two derived values, for a transform that does not list
     /// its own.
     recent: Mutex<Vec<String>>,
@@ -1528,6 +1589,7 @@ impl Rule {
             transform_impl: None,
             inject_body: false,
             inject_headers: Vec::new(),
+            allow_plain_http: false,
             recent: Mutex::new(Vec::new()),
             basic: Mutex::new(Vec::new()),
         }
@@ -1547,6 +1609,13 @@ impl Rule {
         self
     }
 
+    /// The same rule with `allow_plain_http` set.
+    #[must_use]
+    pub fn with_allow_plain_http(mut self, on: bool) -> Self {
+        self.allow_plain_http = on;
+        self
+    }
+
     /// The same rule with a transform.
     #[must_use]
     pub fn with_transform(mut self, name: &str, transform: Arc<dyn Transform>) -> Self {
@@ -1555,16 +1624,37 @@ impl Rule {
         self
     }
 
+    /// Whether the rule's `inject_headers` names `name` (exactly,
+    /// case-insensitively): the operator's explicit allow, which wins over
+    /// every heuristic.
+    fn lists_header(&self, name: &str) -> bool {
+        let n = name.to_lowercase();
+        self.inject_headers
+            .iter()
+            .any(|extra| n == extra.to_lowercase())
+    }
+
     /// Whether `name` is a credential-bearing header this rule injects
-    /// into under the strict default.
+    /// into under the strict default: one `inject_headers` lists, or one
+    /// the keyword match accepts ([`is_credential_header`]).
     #[must_use]
     pub fn is_auth_header(&self, name: &str) -> bool {
-        let n = name.to_lowercase();
-        AUTH_HEADER_KEYWORDS.iter().any(|kw| n.contains(kw))
-            || self
-                .inject_headers
-                .iter()
-                .any(|extra| n == extra.to_lowercase())
+        self.lists_header(name) || is_credential_header(name)
+    }
+
+    /// Whether this rule may write into header `name` at all: what
+    /// `inject_body` reaches. Every header but the content ones
+    /// ([`is_content_header`]), unless `inject_headers` lists it.
+    #[must_use]
+    pub fn may_inject_header(&self, name: &str) -> bool {
+        self.lists_header(name) || !is_content_header(name)
+    }
+
+    /// Whether this rule injects into a request with this scheme: only
+    /// one that leaves over TLS, unless the rule opts in to cleartext.
+    #[must_use]
+    pub fn injects_over(&self, scheme: &str) -> bool {
+        self.allow_plain_http || is_tls_scheme(scheme)
     }
 
     /// The transform's value for the wire.
@@ -1647,6 +1737,14 @@ impl Rule {
             None => Some(self.real_value.clone()),
         }
     }
+}
+
+/// Whether a request with this scheme leaves over TLS. The proxy opens
+/// the upstream connection from the same field, so `https` (and `wss`,
+/// should a caller pass a WebSocket URL's scheme) is the encrypted case
+/// and anything else is cleartext.
+fn is_tls_scheme(scheme: &str) -> bool {
+    scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("wss")
 }
 
 /// Suffix match on dot boundaries, case-insensitive: `example.com`
@@ -2096,14 +2194,27 @@ impl Injector {
         )
     }
 
+    fn plain_http_flag(rule: &Rule, host: &str, what: &str) -> Verdict {
+        Verdict::new(
+            INSPECTOR_NAME,
+            Action::Flag,
+            format!(
+                "placeholder {} not injected: {what} to {host} is not encrypted (set allow_plain_http on the rule to inject over plain http)",
+                rule.name
+            ),
+            Severity::Error,
+        )
+    }
+
     /// Check the request against the rules without modifying it.
     ///
     /// Block when a real value (in any of its forms) heads for a host
     /// outside its rule's `inject_to`, or anywhere at all for a rule with
     /// a transform (the cage never legitimately holds the underlying
     /// credential); block a minted token outside `inject_to`; flag a
-    /// placeholder sent where it will not be injected. `redact_to` hosts
-    /// are not checked.
+    /// placeholder sent where it will not be injected: to a host outside
+    /// `inject_to`, or in a cleartext request the rule does not allow.
+    /// `redact_to` hosts are not checked.
     ///
     /// # Errors
     ///
@@ -2147,6 +2258,9 @@ impl Injector {
             if rule.inject_to.is_empty() || !domain_matches(&host, &rule.inject_to) {
                 return Ok(Some(Self::placeholder_flag(rule, &host)));
             }
+            if !rule.injects_over(&req.scheme) {
+                return Ok(Some(Self::plain_http_flag(rule, &host, "request")));
+            }
         }
         Ok(None)
     }
@@ -2156,6 +2270,10 @@ impl Injector {
     /// Replace placeholders with real values for every rule whose
     /// `inject_to` covers the request's host; on a `redact_to` host,
     /// redact real values instead. Returns the names acted on.
+    ///
+    /// A rule is skipped, its placeholder left as sent, for a request that
+    /// leaves in cleartext unless it sets `allow_plain_http`
+    /// ([`Injector::check_injection_policy`] flags that request).
     ///
     /// A rule with a transform calls it here (possibly a blocking mint);
     /// a transform failure leaves that rule's placeholder in place.
@@ -2223,6 +2341,11 @@ impl Injector {
             if rule.inject_to.is_empty() || !domain_matches(host, &rule.inject_to) {
                 continue;
             }
+            // Before the transform runs: a request that will not be
+            // injected must not mint a token either.
+            if !rule.injects_over(&req.scheme) {
+                continue;
+            }
             let Some(value) = rule.the_value() else {
                 continue;
             };
@@ -2235,6 +2358,9 @@ impl Injector {
             let (ph, value) = (rule.placeholder.as_bytes(), value.as_bytes());
             if rule.inject_body {
                 for (k, v) in header_items(&req.headers) {
+                    if !rule.may_inject_header(&String::from_utf8_lossy(&k)) {
+                        continue;
+                    }
                     if contains(&v, ph) {
                         set_header(&mut req.headers, &k, replace_all(&v, ph, value));
                         injected = true;
@@ -2449,9 +2575,14 @@ impl Injector {
     // ── WebSocket ──
 
     /// [`Injector::check_injection_policy`] for one outbound WebSocket
-    /// message.
+    /// message on a connection whose upgrade request had `scheme`.
     #[must_use]
-    pub fn check_ws_injection_policy(&self, content: &[u8], host: &str) -> Option<Verdict> {
+    pub fn check_ws_injection_policy(
+        &self,
+        content: &[u8],
+        host: &str,
+        scheme: &str,
+    ) -> Option<Verdict> {
         let state = self.snapshot();
         if !self.has_anything(&state) {
             return None;
@@ -2493,15 +2624,26 @@ impl Injector {
             if rule.inject_to.is_empty() || !domain_matches(&host, &rule.inject_to) {
                 return Some(Self::placeholder_flag(rule, &host));
             }
+            // Only an `inject_body` rule injects into a frame at all.
+            if rule.inject_body && !rule.injects_over(scheme) {
+                return Some(Self::plain_http_flag(rule, &host, "WebSocket frame"));
+            }
         }
         None
     }
 
     /// Inject into one outbound WebSocket message: only rules with
     /// `inject_body` (strict injection has no header to target here), for
-    /// hosts in their `inject_to`; on a `redact_to` host, redact instead.
+    /// hosts in their `inject_to`, on a connection that is encrypted
+    /// (`scheme` is the upgrade request's) or whose rule sets
+    /// `allow_plain_http`; on a `redact_to` host, redact instead.
     #[must_use]
-    pub fn inject_ws_content(&self, content: &[u8], host: &str) -> (Vec<u8>, Vec<String>) {
+    pub fn inject_ws_content(
+        &self,
+        content: &[u8],
+        host: &str,
+        scheme: &str,
+    ) -> (Vec<u8>, Vec<String>) {
         let state = self.snapshot();
         if !self.has_anything(&state) {
             return (content.to_vec(), Vec::new());
@@ -2518,6 +2660,9 @@ impl Injector {
                 continue;
             }
             if rule.inject_to.is_empty() || !domain_matches(&host, &rule.inject_to) {
+                continue;
+            }
+            if !rule.injects_over(scheme) {
                 continue;
             }
             let Some(value) = rule.the_value() else {
@@ -2641,6 +2786,9 @@ fn build_rule(
             .collect(),
         _ => Vec::new(),
     };
+    // A real boolean only: `"false"` is a truthy string, and this key
+    // sends a credential in cleartext.
+    let allow_plain_http = matches!(entry.get("allow_plain_http"), Some(Value::Bool(true)));
     let transform = config::as_str(entry.get("transform"))
         .unwrap_or_default()
         .to_owned();
@@ -2684,6 +2832,7 @@ fn build_rule(
         transform_impl,
         inject_body,
         inject_headers,
+        allow_plain_http,
         recent: Mutex::new(Vec::new()),
         basic: Mutex::new(Vec::new()),
     })

@@ -82,16 +82,24 @@ pub struct SecretInjectionRule {
     /// The transform's own settings, kept raw for the proxy to read.
     pub transform_config: Mapping,
     /// Strict by default: only substitute placeholders found in a
-    /// credential-bearing request header — one whose name contains
-    /// "auth", "key", or "token" (Authorization, x-api-key, `*-token`,
-    /// …). Set `inject_body: true` to also inject into the request URL
-    /// and body (the legacy, looser behavior).
+    /// credential-bearing request header — one with a `-`/`_`-separated
+    /// word that is `authorization` or ends in "auth", "key", or "token"
+    /// (Authorization, x-api-key, `*-token`, …), and that is not a
+    /// content header (`x-*-meta-*`, `sec-websocket-*`,
+    /// `idempotency-key`, …). Set `inject_body: true` to also inject
+    /// into the request URL, the other headers and the body (the legacy,
+    /// looser behavior); content headers stay excluded.
     pub inject_body: bool,
     /// Extra request headers to treat as credential-bearing under the
     /// strict default — for auth headers whose name doesn't match the
-    /// keyword heuristic (e.g. `x-honeycomb-team`). Matched
-    /// case-insensitively.
+    /// keyword heuristic (e.g. `x-honeycomb-team`), or a content header
+    /// the operator does want injected. Matched case-insensitively.
     pub inject_headers: Vec<String>,
+    /// Injection only happens on requests that leave over TLS. Set
+    /// `allow_plain_http: true` to also inject into `http://` (and
+    /// `ws://`) requests to this rule's hosts, where the real value
+    /// crosses the network in cleartext.
+    pub allow_plain_http: bool,
 }
 
 /// `BuildConfig` — build the workload image instead of pulling it.
