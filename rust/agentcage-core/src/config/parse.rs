@@ -365,6 +365,14 @@ pub fn load(source: &str, text: &str, host: &dyn HostProbe) -> Parsed<Config> {
             .iter()
             .map(|header| coerce_to_string(header).trim().to_owned())
             .collect(),
+            // A real boolean, unlike `inject_body`: a quoted "false" is
+            // truthy, and this key sends a credential in cleartext. The
+            // egress reads it the same way.
+            allow_plain_http: real_bool(
+                entry.get("allow_plain_http"),
+                false,
+                "secret_injection[].allow_plain_http",
+            )?,
         });
     }
 
@@ -1906,6 +1914,25 @@ mod tests {
         );
         assert_eq!(config.secret_injection.len(), 1);
         assert_eq!(config.secret_injection[0].env, "TOKEN");
+    }
+
+    /// Injection over plain http is an opt-in that sends a credential
+    /// in cleartext, so only a real boolean switches it on: a quoted
+    /// "false" is truthy and must be refused, not read as true.
+    #[test]
+    fn allow_plain_http_is_off_by_default_and_must_be_a_real_boolean() {
+        let rule =
+            |extra: &str| format!("name: c\nsecret_injection:\n- env: A\n  source: env:A\n{extra}");
+        assert!(!parse(&rule("")).secret_injection[0].allow_plain_http);
+        assert!(!parse(&rule("  allow_plain_http: false\n")).secret_injection[0].allow_plain_http);
+        assert!(parse(&rule("  allow_plain_http: true\n")).secret_injection[0].allow_plain_http);
+        for bad in ["'false'", "'true'", "1", "yes-please", "[true]"] {
+            assert_eq!(
+                error(&rule(&format!("  allow_plain_http: {bad}\n"))).message(),
+                "secret_injection[].allow_plain_http must be a boolean (true/false)",
+                "{bad}"
+            );
+        }
     }
 
     #[test]

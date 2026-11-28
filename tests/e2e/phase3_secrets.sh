@@ -191,8 +191,10 @@ fi
 # the next request.
 e2e_timer_start
 CAGE_STARTED_3=$(podman inspect --format '{{.State.StartedAt}}' "${CAGE}-cage" 2>/dev/null)
+# The mock upstream speaks plain http only and injection is TLS-only by
+# default, so the declared rule opts in (allow_plain_http: true) for 3.4e.
 echo "brand-new-value-777" | "$AGENTCAGE" secret set "$CAGE" BRAND_NEW_KEY \
-  --declare --inject-to httpbin.org >/dev/null 2>&1 || true
+  --declare --inject-to httpbin.org --allow-plain-http >/dev/null 2>&1 || true
 CAGE_STARTED_4=$(podman inspect --format '{{.State.StartedAt}}' "${CAGE}-cage" 2>/dev/null)
 NEW_KEY_PH=$("$AGENTCAGE" cage exec "$CAGE" -- printenv BRAND_NEW_KEY 2>/dev/null | tr -d '\r') || true
 if [ "$CAGE_STARTED_3" = "$CAGE_STARTED_4" ] \

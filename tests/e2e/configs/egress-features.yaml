@@ -31,6 +31,9 @@ secret_injection:
     inject_to:
       - httpbin.org
     inject_body: true
+    # 9.20 connects with ws:// (the mock has no TLS listener for it);
+    # injection is TLS-only unless the rule opts in.
+    allow_plain_http: true
 logging:
   # smtp_data / imap_command "allowed" records only exist with this on.
   allowed_requests: true

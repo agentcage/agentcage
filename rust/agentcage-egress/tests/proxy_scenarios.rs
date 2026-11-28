@@ -2616,10 +2616,10 @@ async fn a_client_that_goes_away_stops_the_upstream_read() {
 // ── Request targets and URL injection ────────────────────────
 
 /// A pipeline with one `inject_body` rule: `placeholder` for [`SECRET`]
-/// on `localhost`.
+/// on `localhost`, over plain http too (the mocks these tests use).
 fn url_injecting_pipeline(placeholder: &str) -> (Arc<agentcage_egress::flow::Pipeline>, Sink) {
     let extra = format!(
-        "secret_injection:\n  rules:\n    - env: TEST_TOKEN\n      placeholder: \"{placeholder}\"\n      inject_to: [localhost]\n      inject_body: true\n"
+        "secret_injection:\n  rules:\n    - env: TEST_TOKEN\n      placeholder: \"{placeholder}\"\n      inject_to: [localhost]\n      inject_body: true\n      allow_plain_http: true\n"
     );
     let (handler, sink, _) = pipeline_with(
         false,
@@ -3387,4 +3387,62 @@ async fn the_transparent_listener_holds_the_sni_to_the_effective_host() {
     let audit = audit.text();
     assert!(audit.contains("secrets_injected"), "{audit}");
     assert_eq!(up.accepted.load(Ordering::SeqCst), 1);
+}
+
+/// `GET /echo` on the plain-http mock through the forward proxy, with the
+/// placeholder as a bearer token.
+async fn plain_http_bearer(eg: &Egress, port: u16) -> Streamed {
+    let mut s = TcpStream::connect(eg.regular).await.unwrap();
+    s.write_all(
+        format!(
+            "GET http://localhost:{port}/echo HTTP/1.1\r\nHost: localhost:{port}\r\nAuthorization: Bearer {PLACEHOLDER}\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), read_streamed(&mut s, 4096))
+        .await
+        .expect("response in time")
+}
+
+#[tokio::test]
+async fn a_plain_http_request_is_forwarded_uninjected_and_flagged() {
+    let root = test_root();
+    let up = mock(Kind::Plain, &root).await;
+    let p = up.addr.port();
+
+    // The default: the request goes out, the placeholder stays, and the
+    // audit record says why nothing was injected.
+    let (handler, audit, _) = pipeline(true, false);
+    let eg = egress(handler, &root, vec![p], 1 << 20, None).await;
+    let got = plain_http_bearer(&eg, p).await;
+    assert!(got.head.starts_with("HTTP/1.1 200"), "{}", got.head);
+    let log = audit.text();
+    assert!(!log.contains("TEST_TOKEN\"]"), "nothing injected: {log}");
+    assert!(log.contains("\"decision\": \"flagged\""), "{log}");
+    assert!(
+        log.contains("placeholder TEST_TOKEN not injected: request to localhost is not encrypted"),
+        "{log}"
+    );
+    assert!(!log.contains(SECRET), "{log}");
+
+    // A rule that opts in is injected over plain http, unflagged.
+    let (handler, audit, _) = pipeline_with(
+        false,
+        false,
+        &format!(
+            "secret_injection:\n  rules:\n    - env: TEST_TOKEN\n      placeholder: \"{PLACEHOLDER}\"\n      inject_to: [localhost]\n      allow_plain_http: true\n"
+        ),
+        Arc::new(agentcage_egress::inspect::chain::NoPlugins),
+    );
+    let eg = egress(handler, &root, vec![p], 1 << 20, None).await;
+    let got = plain_http_bearer(&eg, p).await;
+    assert!(got.head.starts_with("HTTP/1.1 200"), "{}", got.head);
+    let log = audit.text();
+    assert!(
+        log.contains("\"secrets_injected\": [\"TEST_TOKEN\"]"),
+        "{log}"
+    );
+    assert!(!log.contains("not injected"), "{log}");
 }

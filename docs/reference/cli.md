@@ -394,7 +394,8 @@ agentcage secret set my-agent ANTHROPIC_API_KEY
 **Options**:
 - `--declare`: Automatically add a `secret_injection` rule to `cage.yaml` if none exists.
 - `--placeholder TEXT`: Provide an explicit placeholder string (implies `--declare`).
-- `--inject-to TEXT`: Restrict substitution to specific domains (repeatable).
+- `--inject-to TEXT`: Restrict substitution to specific domains (repeatable; implies `--declare`).
+- `--allow-plain-http`: Write `allow_plain_http: true` on the declared rule, so the value is also injected into requests that leave unencrypted (`http://`, `ws://`); implies `--declare`. Without it a declared rule injects over TLS only. Use it only for an upstream that has no TLS endpoint and is reached over a network you trust. It has no effect on a rule that already exists; edit that one with `agentcage cage edit`.
 
 A value shorter than 16 bytes is stored, with a warning on stderr: a compromised cage can recover a short secret by guessing it against the egress's own leak protection (see [Security Model](../explain/security-model.md), residual risk 6). `cage create -s` warns the same way.
 
