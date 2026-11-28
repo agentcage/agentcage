@@ -506,6 +506,60 @@ fn the_system_prefix_reaches_the_wire_ahead_of_the_prompt() {
     );
 }
 
+/// A body under the 8 KiB cap can still open thousands of arrays. The
+/// parser used to recurse once per bracket, and on a worker thread's
+/// 2 MiB stack that overflowed and aborted the egress. The handler runs
+/// on a thread with that stack here, so a regression kills the test
+/// binary instead of passing by luck on a larger one.
+#[test]
+fn a_deeply_nested_body_is_a_400_not_a_stack_overflow() {
+    let (_tmp, api, env) = simple_api("nested", vec![], "{requests_per_second: 0}");
+    let open = "[".repeat(7000);
+    let bodies = [
+        open.clone(),
+        format!("{}{}", "[".repeat(MAX_BODY / 2), "]".repeat(MAX_BODY / 2)),
+        format!(r#"{{"domain": "x.com", "reason": "needed", "pad": {open}"#),
+        r#"{"a": "#.repeat(MAX_BODY / 6),
+    ];
+    for path in ["/v1/allowlist/requests", "/v1/allowlist/removals"] {
+        for body in &bodies {
+            assert!(body.len() <= MAX_BODY, "the body must pass the size gate");
+            let status = std::thread::scope(|scope| {
+                std::thread::Builder::new()
+                    .stack_size(2 * 1024 * 1024)
+                    .spawn_scoped(scope, || {
+                        api.handle(&ControlRequest {
+                            method: "POST",
+                            path,
+                            body: body.as_bytes(),
+                            headers: &[],
+                        })
+                        .status
+                    })
+                    .unwrap()
+                    .join()
+                    .unwrap()
+            });
+            assert_eq!(status, 400, "{path}");
+        }
+    }
+    // Refused before the decider was asked anything.
+    assert!(lock(&env.transport.seen).is_empty());
+    // Nesting that a real client could send is still read.
+    let nested = format!(
+        r#"{{"domain": "a.com", "reason": "needed", "pad": {}{}}}"#,
+        "[".repeat(100),
+        "]".repeat(100)
+    );
+    let ok = api.handle(&ControlRequest {
+        method: "POST",
+        path: "/v1/allowlist/requests",
+        body: nested.as_bytes(),
+        headers: &[],
+    });
+    assert_eq!(ok.status, 200);
+}
+
 #[test]
 fn a_non_object_reply_is_a_deny_not_a_crash() {
     let reply = object([("status", Json::Int(200)), ("body", Json::string("[]"))]);

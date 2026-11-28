@@ -144,6 +144,23 @@ impl fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
+/// How many arrays and objects [`parse`] lets a document nest inside one
+/// another.
+///
+/// The parser recurses once per level, and so does everything that later
+/// walks the value it returns: [`dumps`], the derived `Clone`,
+/// `PartialEq` and `Drop`, and every caller's own walker. Without a
+/// bound the nesting depth of the *input* decides how much stack all of
+/// them use, and the input is often written by the cage or by a remote
+/// server: a few kilobytes of `[` overflowed a 2 MiB thread stack, which
+/// aborts the process rather than unwinding. With the bound, a parsed
+/// value is never deeper than this, whichever thread reads it.
+///
+/// 128 is the limit `serde_json` and `serde_norway` apply for the same
+/// reason. The documents this parser exists for (capture and audit
+/// lines, HAR, state files, provider replies) nest about a dozen levels.
+pub const MAX_DEPTH: usize = 128;
+
 /// Parse one JSON document, the way `json.loads` does.
 ///
 /// Like `json.loads` this accepts the non-standard `NaN`, `Infinity` and
@@ -153,9 +170,15 @@ impl std::error::Error for ParseError {}
 /// # Errors
 ///
 /// Returns [`ParseError`] for anything `json.loads` would raise
-/// `JSONDecodeError` on.
+/// `JSONDecodeError` on, and for a document that nests arrays and
+/// objects more than [`MAX_DEPTH`] deep (where `json.loads` raises
+/// `RecursionError`).
 pub fn parse(text: &str) -> Result<Json, ParseError> {
-    let mut p = Parser { src: text, pos: 0 };
+    let mut p = Parser {
+        src: text,
+        pos: 0,
+        depth: 0,
+    };
     p.skip_whitespace();
     let value = p.parse_value()?;
     p.skip_whitespace();
@@ -168,6 +191,8 @@ pub fn parse(text: &str) -> Result<Json, ParseError> {
 struct Parser<'a> {
     src: &'a str,
     pos: usize,
+    /// How many arrays and objects enclose `pos`.
+    depth: usize,
 }
 
 impl Parser<'_> {
@@ -199,8 +224,8 @@ impl Parser<'_> {
 
     fn parse_value(&mut self) -> Result<Json, ParseError> {
         match self.peek() {
-            Some(b'{') => self.parse_object(),
-            Some(b'[') => self.parse_array(),
+            Some(b'{') => self.nested(Self::parse_object),
+            Some(b'[') => self.nested(Self::parse_array),
             Some(b'"') => Ok(Json::Str(self.parse_string()?)),
             Some(b't') if self.eat("true") => Ok(Json::Bool(true)),
             Some(b'f') if self.eat("false") => Ok(Json::Bool(false)),
@@ -214,6 +239,23 @@ impl Parser<'_> {
             Some(c) if c == b'-' || c.is_ascii_digit() => self.parse_number(),
             _ => Err(self.err("Expecting value")),
         }
+    }
+
+    /// Parse one array or object, refusing it if it would be more than
+    /// [`MAX_DEPTH`] containers deep. The check comes before the
+    /// recursion, so the stack used is bounded however long the run of
+    /// opening brackets is.
+    fn nested(
+        &mut self,
+        container: fn(&mut Self) -> Result<Json, ParseError>,
+    ) -> Result<Json, ParseError> {
+        if self.depth >= MAX_DEPTH {
+            return Err(self.err("Too many nested arrays or objects"));
+        }
+        self.depth += 1;
+        let value = container(self);
+        self.depth -= 1;
+        value
     }
 
     fn parse_object(&mut self) -> Result<Json, ParseError> {
@@ -645,7 +687,101 @@ pub fn format_float(value: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{DumpOptions, Json, dumps, format_float, parse};
+    use super::{DumpOptions, Json, MAX_DEPTH, dumps, format_float, parse};
+
+    /// Run `body` on a thread with a 256 KiB stack: far less than the
+    /// 2 MiB the egress's worker threads get, so an unbounded recursion
+    /// overflows it (and aborts the test binary) within a few thousand
+    /// levels.
+    fn on_a_small_stack<T: Send + 'static>(body: impl FnOnce() -> T + Send + 'static) -> T {
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(body)
+            .unwrap()
+            .join()
+            .unwrap()
+    }
+
+    fn nested_arrays(depth: usize) -> String {
+        format!("{}{}", "[".repeat(depth), "]".repeat(depth))
+    }
+
+    fn nested_objects(depth: usize) -> String {
+        format!("{}1{}", "{\"a\": ".repeat(depth), "}".repeat(depth))
+    }
+
+    /// Alternating `[` and `{"a": `, `depth` containers in all.
+    fn nested_mixed(depth: usize) -> String {
+        let mut open = String::new();
+        let mut close = Vec::new();
+        for level in 0..depth {
+            if level % 2 == 0 {
+                open.push('[');
+                close.push(']');
+            } else {
+                open.push_str("{\"a\": ");
+                close.push('}');
+            }
+        }
+        let close: String = close.into_iter().rev().collect();
+        format!("{open}null{close}")
+    }
+
+    #[test]
+    fn nesting_up_to_the_limit_parses_and_round_trips() {
+        for document in [
+            nested_arrays(MAX_DEPTH),
+            nested_objects(MAX_DEPTH),
+            nested_mixed(MAX_DEPTH),
+        ] {
+            let text = document.clone();
+            let dumped = on_a_small_stack(move || {
+                let value = parse(&text).expect("a document at the limit parses");
+                assert_eq!(value.clone(), value);
+                dumps(&value, DumpOptions::default())
+            });
+            assert_eq!(dumped, document);
+        }
+    }
+
+    #[test]
+    fn nesting_one_past_the_limit_is_a_parse_error() {
+        for document in [
+            nested_arrays(MAX_DEPTH + 1),
+            nested_objects(MAX_DEPTH + 1),
+            nested_mixed(MAX_DEPTH + 1),
+        ] {
+            let error = parse(&document).expect_err("one level too deep");
+            assert_eq!(error.message, "Too many nested arrays or objects");
+        }
+        // The position is the bracket that went too far.
+        let error = parse(&nested_arrays(MAX_DEPTH + 1)).unwrap_err();
+        assert_eq!(error.position, MAX_DEPTH);
+        // Depth is nesting, not the number of containers: siblings do
+        // not add up.
+        let wide = format!("[{}]", vec![nested_arrays(MAX_DEPTH - 1); 4].join(", "));
+        assert!(parse(&wide).is_ok());
+    }
+
+    /// The regression: a run of opening brackets used to recurse once
+    /// per level and overflow the stack, which aborts the process.
+    /// Closed or not, the document is refused at the limit.
+    #[test]
+    fn a_hundred_thousand_levels_is_an_error_not_a_stack_overflow() {
+        const DEPTH: usize = 100_000;
+        let documents = [
+            "[".repeat(DEPTH),
+            nested_arrays(DEPTH),
+            "{\"a\": ".repeat(DEPTH),
+            nested_objects(DEPTH),
+            "[{\"a\": ".repeat(DEPTH / 2),
+            nested_mixed(DEPTH),
+        ];
+        for document in documents {
+            let error = on_a_small_stack(move || parse(&document)).expect_err("far too deep");
+            assert_eq!(error.message, "Too many nested arrays or objects");
+        }
+    }
 
     /// Every expectation here is CPython's `json.dumps` output.
     #[test]
