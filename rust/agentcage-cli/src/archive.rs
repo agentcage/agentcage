@@ -28,7 +28,11 @@
 //!   second step — a member `link -> /home/luca` followed by a member
 //!   `link/.bashrc` escapes even an extractor that checked the first
 //!   name. Both are refused here, by name and by link target, before
-//!   anything is created.
+//!   anything is created. And because a check on a link's *text* is a
+//!   guess about a tree that does not exist yet, nothing is ever
+//!   written *through* a link either: every directory a member passes
+//!   through must be a real directory, so two links that are each
+//!   innocent (`x -> .`, then `x/y -> ..`) cannot add up to an escape.
 //!
 //!   Symlinks are *carried*, not banned outright, because a cage's
 //!   staged build context is an operator's directory and really does
@@ -61,7 +65,7 @@
 
 use std::fs;
 use std::io::{self, Read as _, Write as _};
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Component, Path, PathBuf};
 
 /// One archive member.
@@ -131,6 +135,24 @@ pub enum ArchiveError {
         /// Where it pointed.
         target: String,
     },
+    /// A member would be written through a symbolic link an earlier
+    /// member created: one of the directories in its name is a link, or
+    /// a file or directory member lands on one. Whatever the link's
+    /// target says, following it is how a write leaves the destination.
+    LinkTraversal {
+        /// The member's name, as the archive spells it.
+        name: String,
+        /// The link in the way, relative to the destination.
+        link: String,
+    },
+    /// A file or symlink member names a path an earlier member created
+    /// as a directory. A later member replaces an earlier *file* of
+    /// the same name; it never replaces a directory with something
+    /// that later members would be written through.
+    ReplacesDirectory {
+        /// The member's name, as the archive spells it.
+        name: String,
+    },
     /// A member is not a regular file, a directory or a symlink — a
     /// hard link, a device node or a FIFO.
     UnsupportedEntry {
@@ -153,6 +175,16 @@ impl std::fmt::Display for ArchiveError {
                 f,
                 "archive member {name:?} is a symbolic link to {target:?}, \
                  which is outside the destination directory"
+            ),
+            Self::LinkTraversal { name, link } => write!(
+                f,
+                "archive member {name:?} would be written through the \
+                 symbolic link {link:?}, which an earlier member created"
+            ),
+            Self::ReplacesDirectory { name } => write!(
+                f,
+                "archive member {name:?} would replace a directory an \
+                 earlier member created"
             ),
             Self::UnsupportedEntry { name, kind } => write!(
                 f,
@@ -344,6 +376,14 @@ pub fn member_names(tarball: &Path) -> Result<Vec<String>, ArchiveError> {
 ///   escapes an extractor that only checked names. Links that pass are
 ///   re-created as links, never followed — so a *dangling* one is
 ///   fine, and a backup's staged build context keeps its shape;
+/// * no member is written through a link. Every directory in a
+///   member's name must be a real directory under `dest`, and a file
+///   or directory member must not land on a link. The rule above reads
+///   a link's text; this one looks at what is on disk, because links
+///   compose: `x -> .` followed by `x/y -> ..` creates `y -> ..` one
+///   level higher than the text of the second link was judged at;
+/// * a later member replaces an earlier regular file or link of the
+///   same name, and never a directory;
 /// * the resolved path must still be under `dest` after joining, which
 ///   catches anything the name check did not think of.
 ///
@@ -392,34 +432,112 @@ pub fn extract_into(tarball: &Path, dest: &Path) -> Result<(), ArchiveError> {
             return Err(ArchiveError::UnsafePath(name));
         }
         if kind.is_dir() {
-            fs::create_dir_all(&target)?;
-            fs::set_permissions(&target, fs::Permissions::from_mode(EXTRACT_DIR_MODE))?;
+            real_dir(dest, &relative, &name)?;
             continue;
         }
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
-            fs::set_permissions(parent, fs::Permissions::from_mode(EXTRACT_DIR_MODE))?;
+        if let Some(link_to) = &link_to
+            && !link_stays_inside(&relative, link_to)
+        {
+            return Err(ArchiveError::UnsafeLink {
+                name,
+                target: link_to.clone(),
+            });
+        }
+        if let Some(parent) = relative.parent() {
+            real_dir(dest, parent, &name)?;
+        }
+        // What an earlier member left under this name, without
+        // following it.
+        let existing = match fs::symlink_metadata(&target) {
+            Ok(meta) => Some(meta),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        if existing.as_ref().is_some_and(fs::Metadata::is_dir) {
+            return Err(ArchiveError::ReplacesDirectory { name });
         }
         if let Some(link_to) = link_to {
-            if !link_stays_inside(&relative, &link_to) {
-                return Err(ArchiveError::UnsafeLink {
-                    name,
-                    target: link_to,
-                });
-            }
             // An archive may name the same path twice; the last one
             // wins, as it does for a regular file, and `symlink` will
-            // not overwrite.
-            if fs::symlink_metadata(&target).is_ok() {
+            // not overwrite. `remove_file` removes a link, not what it
+            // points at.
+            if existing.is_some() {
                 fs::remove_file(&target)?;
             }
             std::os::unix::fs::symlink(&link_to, &target)?;
             continue;
         }
-        let mut file = fs::File::create(&target)?;
-        fs::set_permissions(&target, fs::Permissions::from_mode(EXTRACT_FILE_MODE))?;
+        if let Some(existing) = existing {
+            // A file written over a link would be written to wherever
+            // the link points. Refused rather than replaced: no archive
+            // `cage backup` writes names a path twice.
+            if existing.file_type().is_symlink() {
+                return Err(ArchiveError::LinkTraversal {
+                    link: relative.display().to_string(),
+                    name,
+                });
+            }
+            fs::remove_file(&target)?;
+        }
+        // `create_new` is `O_CREAT | O_EXCL`, which fails on a link in
+        // the last component instead of following it, and the mode is
+        // set on the descriptor rather than by path.
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(EXTRACT_FILE_MODE)
+            .open(&target)?;
+        file.set_permissions(fs::Permissions::from_mode(EXTRACT_FILE_MODE))?;
         io::copy(&mut entry, &mut file)?;
         file.flush()?;
+    }
+    Ok(())
+}
+
+/// Make `relative` a directory under `dest`, one component at a time,
+/// creating what is missing at [`EXTRACT_DIR_MODE`] and refusing to
+/// pass through, or land on, a symbolic link.
+///
+/// Not `create_dir_all`: that resolves links on the way down, so with
+/// `x -> ..` already extracted it would create `x/y` outside `dest`,
+/// and the `chmod` that followed would land there too. `relative` has
+/// been through [`safe_relative_path`], so every component is a plain
+/// name. `name` is the member this is done for, for the refusal.
+fn real_dir(dest: &Path, relative: &Path, name: &str) -> Result<(), ArchiveError> {
+    let mut current = dest.to_path_buf();
+    for part in relative.components() {
+        current.push(part);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let link = current.strip_prefix(dest).unwrap_or(&current);
+                return Err(ArchiveError::LinkTraversal {
+                    name: name.to_owned(),
+                    link: link.display().to_string(),
+                });
+            }
+            Ok(_) => {
+                return Err(ArchiveError::Io(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "archive member {name:?} needs {} to be a directory, \
+                         and an earlier member created it as a file",
+                        current.display()
+                    ),
+                )));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // `create_dir` fails on anything already there, a link
+                // included, so the `chmod` below is of the directory
+                // just made. It is there for a umask that would
+                // otherwise leave the directory unwritable.
+                fs::DirBuilder::new()
+                    .mode(EXTRACT_DIR_MODE)
+                    .create(&current)?;
+                fs::set_permissions(&current, fs::Permissions::from_mode(EXTRACT_DIR_MODE))?;
+            }
+            Err(error) => return Err(error.into()),
+        }
     }
     Ok(())
 }
@@ -488,11 +606,22 @@ fn safe_relative_path(name: &str) -> Result<PathBuf, ArchiveError> {
 /// on what happens to exist on this host, and when writing, the file
 /// the link points at need not exist at all — a dangling link inside
 /// the tree is portable and is carried.
+///
+/// A lexical walk is only right while `..` means what it says, so a
+/// target may climb only *first*: `../../a/b` is judged, `a/../b` is
+/// refused. After a name, `..` is the parent of whatever that name
+/// resolves to, and if the name is itself a link (`a -> .`, then
+/// `b -> a/..`) that is one level above where the text says. With every
+/// `..` leading, the climb starts from the link's own directory, which
+/// [`extract_into`] has made sure is a real one, and each link the rest
+/// of the target passes through is held to the same rule — so a tree
+/// of links that each pass cannot resolve outside it.
 #[must_use]
 pub fn link_stays_inside(name: &Path, target: &str) -> bool {
     if target.is_empty() || Path::new(target).is_absolute() {
         return false;
     }
+    let mut descended = false;
     // Start from the link's own directory, as the kernel would.
     let mut depth: usize = name.parent().map_or(0, |parent| {
         parent
@@ -502,8 +631,13 @@ pub fn link_stays_inside(name: &Path, target: &str) -> bool {
     });
     for component in Path::new(target).components() {
         match component {
-            Component::Normal(_) => depth += 1,
+            Component::Normal(_) => {
+                descended = true;
+                depth += 1;
+            }
             Component::CurDir => {}
+            // `..` after a name: not decidable from the text.
+            Component::ParentDir if descended => return false,
             Component::ParentDir => match depth.checked_sub(1) {
                 Some(next) => depth = next,
                 // Climbed past the root: the link points outside.
@@ -857,6 +991,259 @@ mod tests {
         assert!(!config.join("dangling").exists(), "still dangling");
     }
 
+    /// One member of a hand-made archive, for [`plant_all`].
+    enum Planted<'a> {
+        Dir(&'a str),
+        File(&'a str, &'a [u8]),
+        Link(&'a str, &'a str),
+    }
+
+    /// Write an archive holding `members` *in the order given*.
+    ///
+    /// [`write_targz`] sorts, and every attack below is an ordering: a
+    /// link first, then a member that walks through it.
+    fn plant_all(path: &std::path::Path, members: &[Planted<'_>]) {
+        let mut builder = tar::Builder::new(Vec::new());
+        for member in members {
+            let mut header = tar::Header::new_gnu();
+            header.set_mtime(0);
+            match member {
+                Planted::Dir(name) => {
+                    header.set_entry_type(tar::EntryType::Directory);
+                    header.set_mode(0o755);
+                    header.set_size(0);
+                    builder
+                        .append_data(&mut header, format!("{name}/"), std::io::empty())
+                        .unwrap();
+                }
+                Planted::File(name, data) => {
+                    header.set_entry_type(tar::EntryType::Regular);
+                    header.set_mode(0o644);
+                    header.set_size(data.len() as u64);
+                    builder.append_data(&mut header, name, *data).unwrap();
+                }
+                Planted::Link(name, target) => {
+                    header.set_entry_type(tar::EntryType::Symlink);
+                    header.set_mode(0o777);
+                    header.set_size(0);
+                    builder.append_link(&mut header, name, target).unwrap();
+                }
+            }
+        }
+        let raw = builder.into_inner().unwrap();
+        let mut gz = flate2::GzBuilder::new().mtime(0).write(
+            fs::File::create(path).unwrap(),
+            flate2::Compression::default(),
+        );
+        gz.write_all(&raw).unwrap();
+        gz.finish().unwrap();
+    }
+
+    /// Links compose. `x -> .` is innocent, and `x/y -> ..` is judged
+    /// two directories deep, where `..` stays inside — but it is
+    /// created *through* `x`, one level up, as `y -> ..`. Each further
+    /// link climbs one more, and the regular file at the end is written
+    /// outside the destination. Every target here passes the lexical
+    /// rule; the refusal is for walking through a link at all.
+    #[test]
+    fn a_chain_of_in_tree_symlinks_cannot_carry_a_write_outside() {
+        let dir = TestDir::new("archive-symlink-chain");
+        let path = dir.join("evil.tar.gz");
+        plant_all(
+            &path,
+            &[
+                Planted::Link("agentcage-backup/x", "."),
+                Planted::Link("agentcage-backup/x/y", ".."),
+                Planted::Link("agentcage-backup/y/z", ".."),
+                Planted::File("agentcage-backup/y/z/escaped", b"pwned\n"),
+            ],
+        );
+        let out = dir.join("out");
+        let error = extract_into(&path, &out).unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                ArchiveError::LinkTraversal { name, link }
+                    if name == "agentcage-backup/x/y" && link == "agentcage-backup/x"
+            ),
+            "{error:?}"
+        );
+        assert!(!dir.join("escaped").exists(), "written outside `out`");
+        assert!(
+            fs::symlink_metadata(out.join("agentcage-backup/y")).is_err(),
+            "the second link was created through the first"
+        );
+    }
+
+    /// The plain form: a member under a directory that is a link. The
+    /// link stays inside, so the write would too — and it is refused
+    /// all the same, because "where does this link point" is the
+    /// question the chain above shows cannot be answered from its text.
+    /// Neither a file, a directory nor another link goes through.
+    #[test]
+    fn a_member_under_a_symlinked_directory_is_refused() {
+        for (label, last) in [
+            ("file", Planted::File("agentcage-backup/config/d/K", b"v")),
+            ("dir", Planted::Dir("agentcage-backup/config/d/sub")),
+            ("link", Planted::Link("agentcage-backup/config/d/l", "K")),
+            // Landing on the link itself is the same thing for a
+            // directory: `create_dir_all` would have accepted it, and
+            // the `chmod` would have gone to `secrets`.
+            ("dir-on-link", Planted::Dir("agentcage-backup/config/d")),
+        ] {
+            let dir = TestDir::new(&format!("archive-symlink-parent-{label}"));
+            let path = dir.join("evil.tar.gz");
+            plant_all(
+                &path,
+                &[
+                    Planted::Dir("agentcage-backup/secrets"),
+                    Planted::Dir("agentcage-backup/config"),
+                    Planted::Link("agentcage-backup/config/d", "../secrets"),
+                    last,
+                ],
+            );
+            let out = dir.join("out");
+            let error = extract_into(&path, &out).unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    ArchiveError::LinkTraversal { link, .. }
+                        if link == "agentcage-backup/config/d"
+                ),
+                "{label}: {error:?}"
+            );
+            assert_eq!(
+                fs::read_dir(out.join("agentcage-backup/secrets"))
+                    .unwrap()
+                    .count(),
+                0,
+                "{label}: something was written through the link"
+            );
+        }
+    }
+
+    /// A second member of the same name must not turn a directory into
+    /// a link: everything already extracted under it would be replaced
+    /// by whatever the link points at, for the members that follow and
+    /// for the restore that reads the tree afterwards.
+    #[test]
+    fn a_duplicate_member_cannot_replace_a_directory_with_a_link() {
+        let dir = TestDir::new("archive-dup-dir-link");
+        let path = dir.join("evil.tar.gz");
+        plant_all(
+            &path,
+            &[
+                Planted::Dir("agentcage-backup/secrets"),
+                Planted::Dir("agentcage-backup/config"),
+                Planted::File("agentcage-backup/config/cage.yaml", b"name: x\n"),
+                Planted::Link("agentcage-backup/config", "secrets"),
+                Planted::File("agentcage-backup/config/K", b"v"),
+            ],
+        );
+        let out = dir.join("out");
+        let error = extract_into(&path, &out).unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                ArchiveError::ReplacesDirectory { name } if name == "agentcage-backup/config"
+            ),
+            "{error:?}"
+        );
+        assert!(
+            fs::symlink_metadata(out.join("agentcage-backup/config"))
+                .unwrap()
+                .is_dir()
+        );
+        assert!(!out.join("agentcage-backup/secrets/K").exists());
+    }
+
+    /// The same trick one level down: a link, then a regular file of
+    /// the same name. `File::create` follows the link and writes the
+    /// file's bytes to its target.
+    #[test]
+    fn a_file_member_is_not_written_through_a_link_of_the_same_name() {
+        let dir = TestDir::new("archive-dup-file-link");
+        let path = dir.join("evil.tar.gz");
+        plant_all(
+            &path,
+            &[
+                Planted::Link("agentcage-backup/f", "g"),
+                Planted::File("agentcage-backup/f", b"through\n"),
+            ],
+        );
+        let out = dir.join("out");
+        let error = extract_into(&path, &out).unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                ArchiveError::LinkTraversal { name, link }
+                    if name == "agentcage-backup/f" && link == "agentcage-backup/f"
+            ),
+            "{error:?}"
+        );
+        assert!(!out.join("agentcage-backup/g").exists());
+    }
+
+    /// What is still allowed for a repeated name: a later regular file
+    /// or link replaces an earlier regular file or link.
+    #[test]
+    fn a_repeated_name_keeps_the_last_file_or_link() {
+        let dir = TestDir::new("archive-dup-last-wins");
+        let path = dir.join("x.tar.gz");
+        plant_all(
+            &path,
+            &[
+                Planted::File("agentcage-backup/a", b"first\n"),
+                Planted::File("agentcage-backup/a", b"second\n"),
+                Planted::Link("agentcage-backup/l", "nowhere"),
+                Planted::Link("agentcage-backup/l", "a"),
+                Planted::File("agentcage-backup/b", b"file\n"),
+                Planted::Link("agentcage-backup/b", "a"),
+            ],
+        );
+        let out = dir.join("out/agentcage-backup");
+        extract_into(&path, &dir.join("out")).unwrap();
+        assert_eq!(fs::read(out.join("a")).unwrap(), b"second\n");
+        assert_eq!(
+            fs::read_link(out.join("l")).unwrap(),
+            std::path::Path::new("a")
+        );
+        assert_eq!(
+            fs::read_link(out.join("b")).unwrap(),
+            std::path::Path::new("a")
+        );
+        let mode = fs::metadata(out.join("a")).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    /// The escape that needs no write through a link at all: `a -> .`
+    /// stays inside, and `b -> a/..` stays inside *as text*, but `a/..`
+    /// is the parent of what `a` resolves to. Anything that later reads
+    /// `b/<path>` reads outside the tree.
+    #[test]
+    fn a_symlink_that_climbs_after_a_name_is_refused() {
+        let dir = TestDir::new("archive-symlink-through");
+        let path = dir.join("evil.tar.gz");
+        plant_all(
+            &path,
+            &[
+                Planted::Link("agentcage-backup/a", "."),
+                Planted::Link("agentcage-backup/b", "a/../.."),
+            ],
+        );
+        let out = dir.join("out");
+        let error = extract_into(&path, &out).unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                ArchiveError::UnsafeLink { name, target }
+                    if name == "agentcage-backup/b" && target == "a/../.."
+            ),
+            "{error:?}"
+        );
+        assert!(fs::symlink_metadata(out.join("agentcage-backup/b")).is_err());
+    }
+
     /// The containment rule both halves of a backup ask, on its own.
     #[test]
     fn link_containment_is_judged_from_the_links_own_directory() {
@@ -878,6 +1265,13 @@ mod tests {
         ));
         assert!(!link_stays_inside(Path::new("a/b/link"), "../../../x"));
         assert!(!link_stays_inside(Path::new("link"), ""));
+
+        // `..` after a name is the parent of whatever the name resolves
+        // to, which the text does not say.
+        assert!(!link_stays_inside(Path::new("a/link"), "b/../c"));
+        assert!(!link_stays_inside(Path::new("a/b/link"), "../c/../d"));
+        assert!(!link_stays_inside(Path::new("link"), "a/.."));
+        assert!(link_stays_inside(Path::new("a/b/link"), "./../../c/./d"));
     }
 
     /// A half-copied backup: the gzip stream ends inside a member. It
