@@ -51,7 +51,7 @@ use crate::policy::{CONTENT_TYPE, ControlRequest};
 use crate::proxy::{
     BodyBudget, ConnInfo, ConnectDecision, ConnectTarget, Direction, FlowEnd, FlowHandler, Refusal,
     RequestAction, Reservation, ResponseStream, TransportSettings, UpstreamError, WsMessage,
-    WsVerdict, canonical_host, make_response, parse_authority, retarget_to_host,
+    WsVerdict, canonical_host, effective_host, make_response, retarget_to_host,
 };
 use crate::text;
 use crate::text::bounds::Decoded;
@@ -256,20 +256,6 @@ async fn run_inspectors(
     .await
 }
 
-/// The Host header's host part, as the SNI/Host rule compares it: the
-/// port stripped (`rsplit(":", 1)[0]`), but an IPv6 literal unbracketed
-/// whole rather than cut at its last colon.
-fn host_header_name(header: &str) -> String {
-    if header.starts_with('[') {
-        parse_authority(header).0
-    } else {
-        header
-            .rsplit_once(':')
-            .map_or(header, |(h, _)| h)
-            .to_owned()
-    }
-}
-
 /// An HTTP decision record for `req` as it is now, with the chain's
 /// verdicts.
 fn record(
@@ -286,6 +272,14 @@ fn record(
 
 fn normalise(name: &str) -> String {
     name.to_lowercase().trim_end_matches('.').to_owned()
+}
+
+/// A name as the SNI/Host rule compares it: in the one canonical spelling
+/// every later gate uses ([`canonical_host`]). A name that has none (the
+/// pipeline refuses such a request host right after) is compared as it
+/// always was.
+fn sni_rule_name(name: &str) -> String {
+    canonical_host(name).unwrap_or_else(|| normalise(name))
 }
 
 impl Pipeline {
@@ -485,19 +479,32 @@ impl Pipeline {
         ))
     }
 
-    /// Step 4: TLS SNI and HTTP Host must name the same host.
+    /// Step 4: the TLS SNI must name the host the request goes to. That
+    /// is the `Host` name or, with no `Host` header, the destination the
+    /// connection already has (the `CONNECT` target, the original
+    /// destination). A request with no `Host` header is checked as well:
+    /// its destination is what every later step and the upstream TLS
+    /// identity use, so the SNI must not name anything else.
     fn sni_host_mismatch(&self, conn: &ConnInfo, req: &Request, live: &Live) -> Option<Response> {
         let sni = conn.sni.as_deref().filter(|s| !s.is_empty())?;
-        let host_hdr = req.host_header().filter(|h| !h.is_empty())?;
-        if normalise(sni) == normalise(&host_header_name(&host_hdr)) {
+        let effective = effective_host(req);
+        if sni_rule_name(sni) == sni_rule_name(&effective) {
             return None;
         }
+        let host_hdr = req.host_header().unwrap_or_else(|| effective.clone());
+        let found = if req.headers.contains("host") {
+            format!("HTTP Host header is {}", quote_text(&host_hdr))
+        } else {
+            format!(
+                "the request has no Host header and its destination is {}",
+                quote_text(&effective)
+            )
+        };
         let reason = format!(
-            "SNI/Host header mismatch: TLS was established with SNI={} but HTTP Host header \
-             is {}; agentcage requires strict equality so audit identity, allowlist \
+            "SNI/Host header mismatch: TLS was established with SNI={} but {found}; \
+             agentcage requires strict equality so audit identity, allowlist \
              decisions, and secret-injection routing all reference the same upstream",
-            quote_text(sni),
-            quote_text(&host_hdr)
+            quote_text(sni)
         );
         record(
             req,
@@ -588,7 +595,8 @@ impl Pipeline {
     /// header leaves the destination address as its host while the
     /// upstream handshake still carries the client's SNI: judge that name
     /// too. Allowlist mode needs nothing here (the address itself has to
-    /// be allowed).
+    /// be allowed). Step 4 already refuses an SNI that does not name the
+    /// request's host, so this is a second check behind it.
     fn sni_blocklisted(&self, conn: &ConnInfo, req: &mut Request, live: &Live) -> Option<Response> {
         if conn.direction() == Direction::Inbound {
             return None;
@@ -1258,14 +1266,6 @@ impl FlowHandler for Pipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn host_header_names_strip_ports_but_keep_ipv6_literals() {
-        assert_eq!(host_header_name("example.com:443"), "example.com");
-        assert_eq!(host_header_name("example.com"), "example.com");
-        assert_eq!(host_header_name("[::1]:443"), "::1");
-        assert_eq!(host_header_name("[::1]"), "::1");
-    }
 
     #[test]
     fn flow_ids_are_uuid_shaped() {
