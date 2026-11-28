@@ -19,6 +19,7 @@ this directory records it by hand. All of it is asserted:
 | global `--no-color` | `help/*.txt`; `ADDED_OPTIONS` in `conformance.rs` | spelling/help where click declared it (`cage audit`) |
 | global `--quiet` | `help/*.txt`; `ADDED_OPTIONS` in `conformance.rs` | allowlisted: click has no counterpart |
 | `--json` on `domain list` / `secret list` | `help/*.txt`; `ADDED_OPTIONS` in `conformance.rs` | allowlisted: click has no counterpart |
+| `--project-scaffold` on `cage run`, `init`, `scaffold create` / `edit` / `export` / `show` | `surface.json` (one param per node, and `counts.options`); `help/*.txt` | every `surface.json` check, like a click option |
 | `paths`, `version` commands | `help/paths.txt`, `help/version.txt` | `ADDED_COMMANDS` in `conformance.rs` |
 | `completions print` | none (the whole command is hidden) | not part of the surface |
 

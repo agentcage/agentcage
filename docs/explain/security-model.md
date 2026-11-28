@@ -101,6 +101,8 @@ Real credentials never enter the workload sandbox:
 - **Host Pivot Masks**: When binding a project directory to `/workspace`, agentcage automatically places tmpfs overlays over:
   - `/workspace/.git/hooks/`: Prevents the agent from writing executable git hooks that execute on your host during your next `git commit`.
   - `/workspace/.claude/`: Prevents the agent from tampering with host-level agent configuration files or memory dumps.
+  - `/workspace/.agentcage/`: Prevents the agent from writing a project scaffold (`.agentcage/scaffolds/<name>/`) that your next `agentcage run` or `agentcage init` on the host would render. The cage sees a copy of the directory, and its writes are discarded when the cage stops.
+- **Untrusted Project Scaffolds**: A scaffold in the project's `.agentcage/scaffolds/` never replaces a built-in or user scaffold with the same name or alias unless you pass `--project-scaffold` for that command, and agentcage prints the scaffold's directory on stderr whenever it uses one. See [Scaffold Resolution Hierarchy](../reference/scaffolds.md#scaffold-resolution-hierarchy).
 - **Isolated State**: The agent cannot access `~/.ssh`, `~/.aws`, or host configuration directories.
 
 ### Layer 8: Autonomous Policy & Auditing

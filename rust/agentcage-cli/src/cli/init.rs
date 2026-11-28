@@ -45,6 +45,7 @@ pub(crate) fn init() -> Command {
             "list-scaffolds",
             "List available scaffolds and exit.",
         ))
+        .arg(crate::cli::args::project_scaffold_flag())
         .arg(
             value_opt(
                 "port",
@@ -87,7 +88,7 @@ pub(crate) fn main(ctx: &Ctx, matches: &ArgMatches) -> ExitCode {
               and the build context is frozen after."
 )]
 fn run(ctx: &Ctx, matches: &ArgMatches) -> Result<(), ExitCode> {
-    let scaffolds = scaffolds(ctx)?;
+    let scaffolds = scaffolds(ctx)?.prefer_project(matches.get_flag("project_scaffold"));
 
     // `--list-scaffolds` is checked before the NAME requirement,
     // deliberately: `agentcage init --list-scaffolds` with no name is
@@ -99,7 +100,21 @@ fn run(ctx: &Ctx, matches: &ArgMatches) -> Result<(), ExitCode> {
         } else {
             println!("Available scaffolds:");
             for name in names {
-                println!("  {name}");
+                // A built-in or user scaffold is listed by name alone, as
+                // it always was. Anything the project directory has a
+                // hand in says so, with the directory.
+                if scaffolds.source(&name) == agentcage_cli::scaffold::Source::Local
+                    && let Some(dir) = scaffolds.resolve(&name)
+                {
+                    println!("  {name}  (project scaffold: {})", dir.display());
+                } else if let Some(dir) = scaffolds.skipped_project(&name) {
+                    println!(
+                        "  {name}  (project scaffold in {} is ignored without --project-scaffold)",
+                        dir.display()
+                    );
+                } else {
+                    println!("  {name}");
+                }
             }
         }
         return Ok(());
@@ -135,6 +150,9 @@ fn run(ctx: &Ctx, matches: &ArgMatches) -> Result<(), ExitCode> {
                 }
             );
             return Err(ExitCode::from(EXIT_FAILURE));
+        }
+        for note in scaffolds.project_notes(scaffold) {
+            eprintln!("{note}");
         }
     }
 

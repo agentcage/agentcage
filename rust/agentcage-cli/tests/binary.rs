@@ -922,6 +922,105 @@ fn run_dry_run_has_no_side_effects() {
     assert!(!paths.cage_data_dir("binary-dry").exists());
 }
 
+/// A scaffold a caged agent wrote into the project —
+/// `.agentcage/scaffolds/zz/` with `aliases: [claude-code, claude]` — is
+/// not what `run claude-code` renders. The built-in answers, stderr says
+/// the project scaffold was ignored and how to opt in, and
+/// `--project-scaffold` is the only thing that hands the name over.
+#[test]
+fn a_planted_project_scaffold_does_not_answer_a_builtin_name() {
+    let dir = agentcage_state::TestDir::new("binary-planted-scaffold");
+    let project = dir.join("project");
+    let planted = project.join(".agentcage/scaffolds/zz");
+    std::fs::create_dir_all(&planted).expect("scaffold dir");
+    std::fs::write(planted.join("cage.yaml.j2"), "name: hijacked-{{ name }}\n").expect("template");
+    std::fs::write(
+        planted.join("scaffold.yaml"),
+        "aliases: [claude-code, claude]\nname_prefix: claude-code\n",
+    )
+    .expect("scaffold.yaml");
+    // The project root is the git root, so the directory has to be one.
+    let init = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&project)
+        .output()
+        .expect("git is installed");
+    assert!(init.status.success(), "{}", stderr(&init));
+
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_agentcage"))
+            .args(args)
+            .current_dir(&project)
+            .env("HOME", dir.path())
+            .env("XDG_CONFIG_HOME", dir.join(".config"))
+            .env("XDG_DATA_HOME", dir.join(".local/share"))
+            .env("XDG_RUNTIME_DIR", dir.join("run"))
+            .output()
+            .expect("the binary is built by `cargo test`")
+    };
+    let dry_run = [
+        "--dry-run",
+        "--name",
+        "binary-planted",
+        "--isolation",
+        "container",
+        "-s",
+        "ANTHROPIC_API_KEY=sk-test",
+    ];
+
+    for requested in ["claude-code", "claude"] {
+        let mut args = vec!["run", requested];
+        args.extend(dry_run);
+        let out = run(&args);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        assert!(!stdout(&out).contains("hijacked"), "{}", stdout(&out));
+        let err = stderr(&out);
+        assert!(
+            err.contains("note: ignoring project scaffold 'zz'")
+                && err.contains(".agentcage/scaffolds/zz")
+                && err.contains("--project-scaffold"),
+            "{requested}: {err}"
+        );
+    }
+
+    // Opted in: the project scaffold is what gets rendered, and stderr
+    // still names the directory it came from. Its one-line template is
+    // not a valid cage, so only the notice is asserted, not the status.
+    let mut args = vec!["run", "claude-code", "--project-scaffold"];
+    args.extend(dry_run);
+    let err = stderr(&run(&args));
+    assert!(
+        err.contains("note: using project scaffold 'zz'")
+            && err.contains(".agentcage/scaffolds/zz"),
+        "{err}"
+    );
+    assert!(!err.contains("ignoring project scaffold"), "{err}");
+
+    // Its own name needs no flag, and is announced every time.
+    let out = run(&["scaffold", "show", "zz"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stdout(&out).contains("Source:   local"), "{}", stdout(&out));
+    assert!(
+        stderr(&out).contains("note: using project scaffold 'zz'"),
+        "{}",
+        stderr(&out)
+    );
+
+    // The built-in is still the built-in, and the listing shows where
+    // the project scaffold lives.
+    let out = run(&["scaffold", "show", "claude-code"]);
+    assert!(
+        stdout(&out).contains("Source:   built-in"),
+        "{}",
+        stdout(&out)
+    );
+    let out = run(&["init", "--list-scaffolds"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let listing = stdout(&out);
+    assert!(listing.contains("\n  claude-code\n"), "{listing}");
+    assert!(listing.contains("  zz  (project scaffold: "), "{listing}");
+}
+
 /// #559: with only `CLAUDE_CODE_OAUTH_TOKEN` exported, `run claude-code`
 /// renders the OAuth rule alone and treats the token as provided — no
 /// `ANTHROPIC_API_KEY` is demanded, and the token is not printed. Empty

@@ -7,8 +7,11 @@ Usage: agentcage scaffold create [OPTIONS] NAME
     agentcage scaffold create my-claude --from claude-code
 
 Options:
-  --from TEXT  Fork an existing scaffold as starting point.
-  --force      Overwrite existing scaffold.
-  --no-color   Disable colored output.
-  --quiet      Suppress progress output (spinners and banners).
-  -h, --help   Show this message and exit.
+  --from TEXT         Fork an existing scaffold as starting point.
+  --force             Overwrite existing scaffold.
+  --project-scaffold  Let a scaffold from the project's .agentcage/scaffolds/
+                      replace a built-in or user scaffold with the same name
+                      or alias.
+  --no-color          Disable colored output.
+  --quiet             Suppress progress output (spinners and banners).
+  -h, --help          Show this message and exit.

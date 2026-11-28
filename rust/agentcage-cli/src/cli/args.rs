@@ -109,6 +109,20 @@ pub(crate) fn flag(id: &'static str, long: &'static str, help: &'static str) -> 
         .help(help)
 }
 
+/// Help for `--project-scaffold`, shared by every command that resolves
+/// a scaffold by name.
+const PROJECT_SCAFFOLD_HELP: &str = "Let a scaffold from the project's .agentcage/scaffolds/ replace a built-in or user scaffold with the same name or alias.";
+
+/// `--project-scaffold`: the per-invocation opt-in that lets a project
+/// scaffold answer a name a built-in or user scaffold already answers.
+pub(crate) fn project_scaffold_flag() -> Arg {
+    flag(
+        "project_scaffold",
+        "project-scaffold",
+        PROJECT_SCAFFOLD_HELP,
+    )
+}
+
 /// A single-value option.
 pub(crate) fn value_opt(
     id: &'static str,

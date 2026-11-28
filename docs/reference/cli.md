@@ -115,7 +115,8 @@ agentcage init my-agent --scaffold claude-code
 - `--image TEXT`: Base container image (default: `node:22-slim`).
 - `--isolation [container|vm|apple-container]`: Specify backend (default: auto-detected).
 - `--scaffold TEXT`: Initialize from a scaffold template (e.g. `claude-code`, `pi`, `codex`, `openclaw`).
-- `--list-scaffolds`: Print all available scaffolds and exit.
+- `--list-scaffolds`: Print all available scaffolds and exit. A project scaffold is listed with its directory.
+- `--project-scaffold`: Let a scaffold from the project's `.agentcage/scaffolds/` replace a built-in or user scaffold with the same name or alias. Without it the built-in or user scaffold is used and a note says the project one was ignored. See [Scaffold Resolution Hierarchy](scaffolds.md#scaffold-resolution-hierarchy).
 - `--force`: Overwrite existing target file without prompting.
 
 ---
@@ -139,6 +140,7 @@ agentcage run claude-code -s ANTHROPIC_API_KEY
 - `-v, --verbose`: Display full image build output.
 - `--rm`: Stop the session and destroy the cage's deployment, volumes, secrets and scoped resources. The cage's kept audit/data directory is retained and the command prints its path.
 - `--keep`: Keep the stopped cage after the session (the default). Cannot be combined with `--rm`.
+- `--project-scaffold`: Let a scaffold from the project's `.agentcage/scaffolds/` replace a built-in or user scaffold with the same name or alias. Without it the built-in or user scaffold is used and a note says the project one was ignored. A project scaffold with a name nothing else uses needs no flag, and is announced on stderr with its directory. See [Scaffold Resolution Hierarchy](scaffolds.md#scaffold-resolution-hierarchy).
 - `--dry-run`: Render and validate the same config a real run would use, print the plan (name, scaffold, isolation, image/build, project mount, allowlist, secrets, ports and commands), and exit without creating state, building an image, binding a port or starting the cage.
 
 On a normal exit the cage is **stopped, not destroyed**. The `Kept:` block names the cage, its data directory and what survived in it, and prints the exact `agentcage cage destroy <name> -y` command to remove it. `--rm` runs that same destroy path, but always leaves the audit/data directory in place so the policy audit log cannot be erased as a side effect of ending a session; it says how to remove that directory by hand.

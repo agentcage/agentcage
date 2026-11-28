@@ -931,7 +931,7 @@ fn apple_container_warnings(config: &Config, warnings: &mut Vec<String>) {
             .filter(|target| {
                 matches!(
                     target.trim_end_matches('/'),
-                    "/workspace/.git/hooks" | "/workspace/.claude"
+                    "/workspace/.git/hooks" | "/workspace/.claude" | "/workspace/.agentcage"
                 )
             })
             .collect();
