@@ -257,7 +257,7 @@ EGRESS DOMAINS & GRANTS
   agentcage cage grants NAME list             List active runtime Policy API grants
   agentcage cage grants NAME promote DOMAIN   Promote dynamic grant into static cage.yaml
   agentcage cage grants NAME revoke DOMAIN    Immediately drop dynamic runtime grant
-  agentcage cage grants NAME sync             Reconcile expired or accepted grants
+  agentcage cage grants NAME sync             Prune expired grants and allowlist entries
 
 SECRET MANAGEMENT
   agentcage secret set NAME KEY [--declare]   Store secret encrypted on host

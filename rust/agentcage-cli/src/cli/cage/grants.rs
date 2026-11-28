@@ -20,55 +20,36 @@ use crate::cli::args::{aliases_section, cage_name, group, leaf, positional};
 
 /// `cage grants sync`'s long help.
 ///
-/// Forty-two lines of it, because the command is the one place where the
-/// host CLI and the in-egress addon divide a single responsibility and
-/// the help text is the only record of the split. It is kept whole
-/// rather than summarised: `--help` is where an operator reads it.
+/// Kept whole rather than summarised: `--help` is where an operator
+/// reads what the reconcile does and, since it stopped promoting, what
+/// it deliberately does not.
 const SYNC_LONG: &str = "\
-Reconcile decided grants into the operator's cage.yaml baseline.
+Prune expired entries from the baseline and the runtime grants overlay.
 
-This is bookkeeping, not enforcement. A granted domain is already live:
-the egress applies it to the L7 inspector in-memory and publishes the zone
-to the egress supervisor, which re-renders dnsmasq's servers-file and
-SIGHUPs it. This command makes the grant DURABLE — it writes the domain
-into the operator's ``domains.allow`` so it survives a cage rebuild and
-shows up in ``domain list`` — and prunes entries whose expiry has passed.
+This is bookkeeping, not enforcement, and it never widens anything. A
+granted domain is already live: the egress applies it to the L7 inspector
+in-memory, persists it to the grants overlay and publishes the zone to the
+egress supervisor, which re-renders dnsmasq's servers-file and SIGHUPs it.
+The egress reloads the overlay when it starts, so a runtime grant keeps
+working across an egress restart and a ``cage update`` without this command.
 
-It runs implicitly from the CLI paths that read a cage, so an operator
-normally never types it. See docs/explain/egress-local-dns-apply.md.
+What it does:
+  * Removes ``domains.allow`` entries whose ``domains.expires`` TTL has
+    passed (from ``domain add --expires-in``, ``cage grants promote`` of a
+    TTL'd grant, or a grant an older release promoted on its own), and
+    reloads DNS.
+  * Drops runtime grants whose ``expires_at`` has passed from the overlay.
+    The baseline is not touched for these.
 
-Mirrors ``agentcage domain add`` exactly: for each grant the egress's
-decider approved (an overlay entry), this command appends the domain to
-the static ``domains.allow`` baseline (preserving its TTL into
-``domains.expires``) and runs the live-reload chain
-(``save_raw_config`` → ``save_proxy_config`` →
-``_update_dns_quadlet`` → dnsmasq SIGHUP). That is what makes a granted
-domain actually *reachable*: the egress resolves its upstreams through
-dnsmasq, so the L7 ``DomainInspector.grant()`` alone (which the egress
-also applies) is not enough — the domain must be resolvable too, and
-the only component that can write the dnsmasq allowlist + SIGHUP it is
-the host CLI (the egress runs as ``acproxy``, uid 200, no ``CAP_KILL``).
+What it does NOT do: copy a runtime grant into ``cage.yaml``. A grant the
+decider issued stays a runtime grant: only the egress applies it, the
+private-address guard still covers it, and the traffic watcher and
+``cage grants <name> revoke`` can still take it away. Making one part of the
+operator's baseline is an explicit act:
+``agentcage cage grants <name> promote <domain>``.
 
-Robustness:
-  * Idempotent — promoted entries are removed from the overlay (they
-    now live in the baseline), so a duplicate decision never
-    re-promotes the same domain.
-  * TTL-aware — when an entry's ``expires_at`` passes, the domain is
-    removed from the baseline (via the ``domain rm`` chain) and the
-    entry dropped from the overlay, so a TTL'd grant stops being
-    reachable instead of silently becoming permanent.
-  * Serial — pending grants are promoted in one batch (one
-    ``save_raw_config`` + one reload) so a burst of decisions makes one
-    atomic baseline edit, not a thundering herd of read-modify-writes.
-
-Grants are APPLIED in-egress automatically: the egress publishes the
-decided zone and raises the supervisor's reload flag, the supervisor
-re-renders dnsmasq's servers-file (baseline + granted) and SIGHUPs it,
-and the in-egress sweeper prunes expired grants (30s poll) so they drop
-out of the runtime DNS via the next render. This command only PROMOTES
-a decided grant into the operator's STATIC baseline so it survives a
-cage rebuild — there is no continuous watcher to run, so it needs no
-supervision unit.";
+It runs implicitly from ``domain list``, so an operator normally never
+types it. See docs/explain/egress-local-dns-apply.md.";
 
 /// `cage grants revoke`'s docstring, verbatim from `cli.py`.
 const REVOKE_LONG: &str = "\
@@ -103,7 +84,7 @@ pub(crate) fn command() -> Command {
         )
         .subcommand(
             leaf("sync")
-                .about("Reconcile decided grants into the operator's cage.yaml baseline.")
+                .about("Prune expired entries from the baseline and the runtime grants overlay.")
                 .long_about(SYNC_LONG),
         )
 }
@@ -123,11 +104,27 @@ pub(crate) fn command() -> Command {
 //
 // The merge is sound because of an asymmetry, not because of timing.
 // The host only ever REMOVES overlay entries — `promote` and `revoke`
-// drop one, the reconcile drops the expired and the promoted, and no
-// host path ever adds one. So `merged = on_disk − removed` keeps every
+// drop one, the reconcile drops the expired, and no host path ever adds
+// one. So `merged = on_disk − removed` keeps every
 // entry the addon persisted during the window, however long that window
 // was. `agentcage-state`'s atomic writer (PR D2) is what makes the
 // re-read see a whole file rather than a prefix.
+//
+// # The reconcile does not promote
+//
+// Earlier releases had the reconcile copy every overlay entry into
+// `domains.allow` and drop it from the overlay. That dated from when the
+// host was the only component that could make a granted name resolve;
+// the egress now applies a grant's DNS itself
+// (docs/explain/egress-local-dns-apply.md), which left the copy with one
+// effect: it turned a decision of the in-egress LLM decider into the
+// operator's own baseline. A baseline entry is exempt from the
+// private-peer guard, cannot be revoked by the traffic watcher or given
+// back through `/v1/allowlist/removals`, does not count against
+// `max_grants`, and outlives the cage's data directory. None of that is
+// the decider's to hand out, so the reconcile only prunes, and the one
+// path from the overlay into the baseline is `promote`, typed by the
+// operator for one named domain.
 //
 // One refinement on top of that: the
 // removal set is keyed by domain and carries the SNAPSHOT entry's
@@ -147,7 +144,7 @@ use clap::ArgMatches;
 use crate::cli::context::{Ctx, EXIT_FAILURE, ensure_v022_cage};
 use crate::cli::domain::{
     apply_baseline_change, canonical, ensure_domain_section, existing_list_mut, is_blocklist_mode,
-    list_mut, now_iso, read_domain_config, read_domain_expires, scalar_str, write_domain_expires,
+    list_mut, now_iso, read_domain_expires, scalar_str, write_domain_expires,
 };
 
 /// `str(e.get(key, ""))` for an overlay entry.
@@ -169,13 +166,12 @@ fn grant_domain_match(entry_domain: &str, target: &str) -> bool {
     canonical(entry_domain) == canonical(target)
 }
 
-/// `cli._host_never_grant` — the floor the reconcile applies on
-/// promotion.
+/// `cli._host_never_grant` — the floor `promote` applies.
 ///
 /// Mirrors the in-container addon's
 /// `PolicyApi._effective_never_grant`: the built-in suffix set plus the
 /// control host from `agents.decider.host`, defaulting to
-/// `agentcage.local`. The reconcile runs on the host and cannot import
+/// `agentcage.local`. `promote` runs on the host and cannot import
 /// the addon, which lives in the egress image, so this is a deliberate
 /// duplicate.
 ///
@@ -206,7 +202,7 @@ fn host_never_grant(raw: &Value) -> BTreeSet<String> {
 /// family. The `encoded_private_ip` check in front of it is the case
 /// suffix matching structurally cannot see — `10.0.0.1.nip.io` resolves
 /// to a private address and matches no suffix in the set. This copy is
-/// what stops the reconcile promoting such a domain into the operator's
+/// what stops `promote` writing such a domain into the operator's
 /// baseline from an overlay that was hand-edited or written by an older
 /// addon.
 fn is_never_grant(domain: &str, never: &BTreeSet<String>) -> bool {
@@ -365,7 +361,57 @@ fn list_inner(ctx: &Ctx, name: &str) -> Result<(), ExitCode> {
             field(entry, "source"),
         );
     }
+    // A runtime grant is the decider's, not the operator's, and nothing
+    // moves it into `cage.yaml` on its own. Say so where the operator is
+    // looking at them, with the command that does.
+    println!();
+    println!(
+        "Runtime grants are not part of cage.yaml. To keep one: \
+         agentcage cage grants {name} promote DOMAIN"
+    );
     Ok(())
+}
+
+/// A runtime grant as `domain list` shows it: the canonical domain and
+/// its `expires_at` (empty for none).
+pub(crate) struct PendingGrant {
+    pub(crate) domain: String,
+    pub(crate) expires_at: String,
+}
+
+/// The live runtime grants `domain list` prints beside the baseline.
+///
+/// The overlay minus what has expired and minus what `baseline` already
+/// names exactly — a domain the operator also added is the operator's
+/// entry and is listed once, as that. Sorted by domain, one row per
+/// domain. `None` is the vm backend's unreachable guest, which the
+/// caller reports rather than printing an empty list as if it were
+/// known to be empty.
+pub(crate) fn pending_grants(
+    ctx: &Ctx,
+    name: &str,
+    baseline: &[String],
+) -> Option<Vec<PendingGrant>> {
+    let isolation = ctx
+        .paths
+        .load_deployment_config(name, &agentcage_cli::hostenv::RealHost)
+        .map(|config| config.isolation)
+        .ok()?;
+    let entries = load_overlay(ctx, name, &isolation)?;
+    let now = now_iso();
+    let in_baseline: BTreeSet<String> = baseline.iter().map(|domain| canonical(domain)).collect();
+    let pending: BTreeMap<String, String> = entries
+        .iter()
+        .filter(|entry| !is_expired(entry, &now))
+        .map(|entry| (entry_domain(entry), field(entry, "expires_at")))
+        .filter(|(domain, _)| !in_baseline.contains(domain))
+        .collect();
+    Some(
+        pending
+            .into_iter()
+            .map(|(domain, expires_at)| PendingGrant { domain, expires_at })
+            .collect(),
+    )
 }
 
 /// `grants promote` — a runtime grant into the permanent baseline.
@@ -590,14 +636,12 @@ pub(crate) fn sync(ctx: &Ctx, matches: &ArgMatches) -> ExitCode {
     reconcile(ctx, &name_of(matches), false)
 }
 
-/// `cli._reconcile_grants` — promote decided grants, prune expired
-/// entries.
+/// `cli._reconcile_grants` — prune expired entries. Never promotes.
 ///
-/// Factored out of `grants sync` so the CLI paths that read a cage can
-/// converge the baseline implicitly; the operator should not have to
-/// know this step exists. `quiet` suppresses the not-found refusal for
-/// those implicit callers, for whom a missing cage is the caller's
-/// problem to report.
+/// Factored out of `grants sync` so `domain list` can prune implicitly;
+/// the operator should not have to know this step exists. `quiet`
+/// suppresses the not-found refusal for that implicit caller, for whom a
+/// missing cage is the caller's problem to report.
 ///
 /// Every failure below the existence check is swallowed, which is
 /// `cli._safe_tick`: a malformed overlay written across the trust
@@ -636,30 +680,34 @@ pub(crate) fn reconcile(ctx: &Ctx, name: &str, quiet: bool) -> ExitCode {
 /// `granted_at`.
 type Removals = BTreeMap<String, String>;
 
-/// One reconcile pass.
+/// One reconcile pass: prune, and nothing else.
 ///
-/// Steps 0 and 1 prune, step 2 promotes, step 3 persists the overlay.
-/// Only step 3 writes the overlay, and only once, so a burst of
-/// decisions makes one baseline edit rather than a thundering herd of
-/// read-modify-writes.
-#[allow(clippy::too_many_lines)]
+/// Step 0 prunes expired baseline entries, step 1 drops expired grants
+/// from the overlay, step 3 persists the overlay. There is no step 2:
+/// it was the promotion of every overlay entry into `domains.allow`,
+/// and the module note says why it is gone. The numbering is kept so
+/// older notes still line up.
+///
+/// An overlay entry that has not expired is left exactly as it is —
+/// not copied, not validated, not removed. The egress owns it.
 fn tick(ctx: &Ctx, name: &str, isolation: &str) {
-    let Some(mut entries) = load_overlay(ctx, name, isolation) else {
+    let Some(entries) = load_overlay(ctx, name, isolation) else {
         // An unreachable guest is a quiet no-op tick, not an error: the
         // next pass picks the overlay up once the cage starts, and L7
         // enforcement inside the egress is unaffected either way.
         return;
     };
     let now = now_iso();
-    let mut changed = false;
     let mut removed: Removals = Removals::new();
 
     // ── 0. Prune expired ALLOWLIST entries ────────────────────
     //
-    // These came from `domain add --expires-in` and live in
-    // `domains.expires`, not the overlay. The L7 inspector already
-    // blocks them; this keeps the baseline and dnsmasq tidy so
-    // `domain list` and DNS stay accurate.
+    // These live in `domains.expires`, not the overlay: they came from
+    // `domain add --expires-in`, from `grants promote` of a TTL'd
+    // grant, or from the automatic promotion of a TTL'd grant by a
+    // release that still did that. The L7 inspector already blocks
+    // them; this keeps the baseline and dnsmasq tidy so `domain list`
+    // and DNS stay accurate.
     if let Ok(mut raw) = ctx
         .paths
         .load_raw_config(name, agentcage_state::AgentSchema::Check)
@@ -704,185 +752,42 @@ fn tick(ctx: &Ctx, name: &str, isolation: &str) {
             } else {
                 let _ = ctx.paths.save_raw_config(name, &raw);
             }
-            changed = true;
         }
     }
 
-    // ── 1. Drop expired GRANTS from baseline and overlay ──────
-    let past_ttl: Vec<Mapping> = entries
-        .iter()
-        .filter(|entry| is_expired(entry, &now))
-        .cloned()
-        .collect();
-    if !past_ttl.is_empty() {
-        if let Ok(mut raw) = ctx
-            .paths
-            .load_raw_config(name, agentcage_state::AgentSchema::Check)
-        {
-            ensure_domain_section(&mut raw);
-            let mut baseline_changed = false;
-            for entry in &past_ttl {
-                let domain = entry_domain(entry);
-                if let Some(allow) = existing_list_mut(&mut raw, "allow")
-                    && let Some(index) = allow
-                        .iter()
-                        .position(|item| canonical(&scalar_str(item)) == domain)
-                {
-                    allow.remove(index);
-                    baseline_changed = true;
-                }
-            }
-            if baseline_changed {
-                // Tolerate a reload failure — a stopped cage is the
-                // common case at startup. The baseline write is already
-                // durable; the SIGHUP retries next tick.
-                let _ = apply_baseline_change(ctx, name, &raw);
-            }
-        }
-        let expired_domains: BTreeSet<String> = past_ttl.iter().map(entry_domain).collect();
-        for entry in &past_ttl {
-            removed.insert(entry_domain(entry), field(entry, "granted_at"));
-            ctx.paths.append_policy_audit(
-                name,
-                &now,
-                &Json::Object(vec![
-                    ("kind".to_owned(), Json::string("policy_grant_removed")),
-                    ("domain".to_owned(), Json::string(field(entry, "domain"))),
-                    ("reason".to_owned(), Json::string("ttl expired")),
-                    ("source".to_owned(), Json::string(field(entry, "source"))),
-                    ("action".to_owned(), Json::string("removed_from_baseline")),
-                ]),
-            );
-        }
-        entries.retain(|entry| !expired_domains.contains(&entry_domain(entry)));
-        // The overlay shrank and must be persisted even when the
-        // expired domain was not in the baseline, or the entry reloads
-        // next tick and re-audits forever.
-        changed = true;
-    }
-
-    // ── 2. Promote pending grants into the baseline ───────────
-    if !entries.is_empty()
-        && let Ok(mut raw) = ctx
-            .paths
-            .load_raw_config(name, agentcage_state::AgentSchema::Check)
-    {
-        ensure_domain_section(&mut raw);
-        // In blocklist mode a grant is meaningless; leave the entries
-        // pending rather than appending granted domains to the BLOCK
-        // list, which would be the exact opposite of a grant.
-        if !is_blocklist_mode(&raw) {
-            let never = host_never_grant(&raw);
-            let mut expires = read_domain_expires(&raw);
-            let mut allow_lower: BTreeSet<String> = read_domain_config(&raw)
-                .1
-                .iter()
-                .map(|x| canonical(x))
-                .collect();
-            let mut promoted: BTreeSet<String> = BTreeSet::new();
-            let mut baseline_touched = false;
-            // Per-pass dedup for rejected entries. A rejected entry
-            // stays in the overlay — it is neither promoted nor
-            // removed, so the operator can see it — which would
-            // re-audit every tick without this.
-            let mut rejected_seen: BTreeSet<String> = BTreeSet::new();
-            let reject = |domain: &str, reason: &str, seen: &mut BTreeSet<String>| {
-                if !seen.insert(domain.to_owned()) {
-                    return;
-                }
-                ctx.paths.append_policy_audit(
-                    name,
-                    &now,
-                    &Json::Object(vec![
-                        ("kind".to_owned(), Json::string("policy_grant_rejected")),
-                        ("domain".to_owned(), Json::string(domain)),
-                        ("reason".to_owned(), Json::string(reason)),
-                        ("action".to_owned(), Json::string("not_promoted")),
-                    ]),
-                );
-            };
-
-            for entry in entries.clone() {
-                let domain = entry_domain(&entry);
-                // Validate BEFORE the string lands in `domains.allow`:
-                // a value containing `\n` or `/` renders as multiple
-                // valid `server=` lines and `dnsmasq --test` PASSES.
-                if !valid_domain(&domain, LabelPolicy::StrictDotted) {
-                    reject(&domain, "invalid domain syntax", &mut rejected_seen);
-                    continue;
-                }
-                if is_never_grant(&domain, &never) {
-                    reject(&domain, "never_grant", &mut rejected_seen);
-                    continue;
-                }
-                if !allow_lower.contains(&domain) {
-                    // Always `allow`, not the computed key: the blocklist case is excluded
-                    // above, so this is the only list a grant can
-                    // widen.
-                    list_mut(&mut raw, "allow").push(Value::from(domain.clone()));
-                    allow_lower.insert(domain.clone());
-                    baseline_touched = true;
-                    // Preserve the TTL **only** when this promotion
-                    // actually ADDED the domain. `grants promote`
-                    // deliberately writes an overlay TTL onto an
-                    // already-permanent entry too, because that is an
-                    // explicit operator act; the reconcile is automatic
-                    // and must be more conservative, or a stale overlay
-                    // TTL would let step 0 of a later tick prune the
-                    // operator's own permanent `domain add` entry.
-                    let at = field(&entry, "expires_at");
-                    if !at.is_empty() {
-                        expires.insert(domain.clone(), at);
-                    }
-                    // Audit only actual baseline additions: an entry
-                    // already in the baseline is a no-op promotion, not
-                    // a record worth writing every tick.
-                    ctx.paths.append_policy_audit(
-                        name,
-                        &now,
-                        &Json::Object(vec![
-                            ("kind".to_owned(), Json::string("policy_grant_applied")),
-                            ("domain".to_owned(), Json::string(field(&entry, "domain"))),
-                            ("reason".to_owned(), Json::string(field(&entry, "reason"))),
-                            ("source".to_owned(), Json::string(field(&entry, "source"))),
-                            (
-                                "expires_at".to_owned(),
-                                Json::string(field(&entry, "expires_at")),
-                            ),
-                            ("action".to_owned(), Json::string("added_to_baseline")),
-                        ]),
-                    );
-                }
-                // Removed from the overlay whether it was newly added
-                // or already in the baseline: it lives in the baseline
-                // either way, and keeping it would grow the file
-                // without bound.
-                promoted.insert(domain.clone());
-                removed.insert(domain, field(&entry, "granted_at"));
-            }
-            if !expires.is_empty() {
-                write_domain_expires(&mut raw, &expires);
-            }
-            // Only run the live-reload chain — which execs podman,
-            // hundreds of milliseconds — when a domain was actually
-            // appended. When every pending entry was rejected the
-            // baseline is untouched and there is nothing to SIGHUP.
-            if baseline_touched {
-                let _ = apply_baseline_change(ctx, name, &raw);
-            }
-            entries.retain(|entry| !promoted.contains(&entry_domain(entry)));
-            if !promoted.is_empty() {
-                changed = true;
-            }
-        }
+    // ── 1. Drop expired GRANTS from the overlay ───────────────
+    //
+    // The overlay only. This step used to remove the domain from
+    // `domains.allow` as well, which was right while every overlay
+    // entry was on its way into the baseline. Now a baseline entry with
+    // the same name as a runtime grant is one the operator put there
+    // (`domain add`), and a grant's TTL running out must not delete it.
+    // A baseline entry that does carry a TTL is step 0's, through
+    // `domains.expires`.
+    for entry in entries.iter().filter(|entry| is_expired(entry, &now)) {
+        removed.insert(entry_domain(entry), field(entry, "granted_at"));
+        ctx.paths.append_policy_audit(
+            name,
+            &now,
+            &Json::Object(vec![
+                ("kind".to_owned(), Json::string("policy_grant_removed")),
+                ("domain".to_owned(), Json::string(field(entry, "domain"))),
+                ("reason".to_owned(), Json::string("ttl expired")),
+                ("source".to_owned(), Json::string(field(entry, "source"))),
+                ("action".to_owned(), Json::string("overlay_entry_removed")),
+            ]),
+        );
     }
 
     // ── 3. Persist the overlay, merged ────────────────────────
-    if changed {
+    //
+    // Only when step 1 dropped something, or the entry reloads next
+    // tick and re-audits forever. A tick with nothing expired must not
+    // rewrite a file the egress is also writing.
+    if !removed.is_empty() {
         let Some(current) = load_overlay(ctx, name, isolation) else {
-            // The guest went away mid-tick. The baseline changes are
-            // already durable host-side; skip the overlay write and let
-            // the next reachable tick re-merge.
+            // The guest went away mid-tick. Skip the overlay write and
+            // let the next reachable tick re-merge.
             return;
         };
         let merged: Vec<Mapping> = current
@@ -916,7 +821,7 @@ fn dropped_by_tick(entry: &Mapping, removed: &Removals) -> bool {
 mod tests {
     use super::{
         Removals, authorize_revoke, dropped_by_tick, entry_domain, field, grant_domain_match,
-        host_never_grant, is_expired, is_never_grant, persist_revoke,
+        host_never_grant, is_expired, is_never_grant, pending_grants, persist_revoke, tick,
     };
     use crate::cli::context::Ctx;
     use agentcage_core::yaml::{self, Mapping, Value};
@@ -1190,6 +1095,210 @@ mod tests {
         let after = domains(&ctx.paths.load_grants("acme"));
         assert!(!after.contains(&"a.example.com".to_owned()));
         assert!(!after.is_empty(), "the proxy's grants were wiped");
+    }
+
+    // ── the reconcile never promotes ─────────────────────────
+
+    const FAR_FUTURE: &str = "2999-01-01T00:00:00+00:00";
+    const LONG_AGO: &str = "2001-01-01T00:00:00+00:00";
+
+    /// A context whose runner answers every command with a failure: the
+    /// live-reload chain finds no running cage and stops, and a test can
+    /// still count how many commands a tick tried to run.
+    fn reconcile_ctx(dir: &std::path::Path) -> (Ctx, agentcage_exec::FakeRunner) {
+        let runner = agentcage_exec::FakeRunner::new();
+        runner.default_reply(agentcage_exec::Reply::failed(1, ""));
+        let ctx = Ctx {
+            paths: Paths::under(dir),
+            runner: Box::new(runner.clone()),
+            version: agentcage_core::VERSION.to_owned(),
+        };
+        (ctx, runner)
+    }
+
+    /// A stored allowlist cage with a decider, as `cage create` leaves it.
+    fn stage_cage(ctx: &Ctx, domains: &str) -> String {
+        let config = format!(
+            "name: acme\nisolation: container\ncontainer:\n  image: \"alpine\"\n\
+             domains:\n{domains}"
+        );
+        std::fs::create_dir_all(ctx.paths.deployment_dir("acme")).unwrap();
+        std::fs::write(ctx.paths.stored_config_path("acme"), &config).unwrap();
+        ctx.paths.ensure_grants_dir("acme").unwrap();
+        config
+    }
+
+    fn grant(domain: &str, expires_at: &str) -> Mapping {
+        let mut map = entry(domain, "2026-09-20T12:00:00+00:00");
+        map.insert(Value::from("expires_at"), Value::from(expires_at));
+        map.insert(Value::from("reason"), Value::from("needed for the build"));
+        map.insert(Value::from("source"), Value::from("policy-hook"));
+        map
+    }
+
+    fn stored_config(ctx: &Ctx) -> String {
+        std::fs::read_to_string(ctx.paths.stored_config_path("acme")).unwrap()
+    }
+
+    /// **The finding.** A grant the in-egress decider issued used to be
+    /// appended to `domains.allow` and dropped from the overlay by the
+    /// next `domain list` or `grants sync`. In the baseline it is exempt
+    /// from the private-peer guard, out of the traffic watcher's reach,
+    /// refused by `/v1/allowlist/removals`, free against `max_grants`,
+    /// and permanent. The reconcile now leaves it exactly where the
+    /// egress put it: `cage.yaml` byte-identical, overlay byte-identical,
+    /// nothing reloaded, nothing audited.
+    #[test]
+    fn the_reconcile_does_not_promote_a_runtime_grant_into_the_baseline() {
+        let dir = TestDir::new("grants-no-promotion");
+        let (ctx, runner) = reconcile_ctx(dir.path());
+        let config = stage_cage(&ctx, "  allow:\n    - example.com\n");
+        ctx.paths
+            .save_grants(
+                "acme",
+                &[
+                    grant("permanent.example.org", ""),
+                    grant("session.example.org", FAR_FUTURE),
+                ],
+            )
+            .unwrap();
+        let overlay = std::fs::read(ctx.paths.grants_file("acme")).unwrap();
+
+        tick(&ctx, "acme", "container");
+        // A second pass is as inert as the first.
+        tick(&ctx, "acme", "container");
+
+        assert_eq!(stored_config(&ctx), config, "cage.yaml was rewritten");
+        assert_eq!(
+            std::fs::read(ctx.paths.grants_file("acme")).unwrap(),
+            overlay,
+            "the overlay was rewritten"
+        );
+        assert_eq!(runner.call_count(), 0, "{:?}", runner.argv_sequence());
+        assert!(
+            !ctx.paths.policy_audit_file("acme").exists(),
+            "an inert reconcile wrote an audit record"
+        );
+    }
+
+    /// The other direction of the same change: with grants now living in
+    /// the overlay for their whole life, a baseline entry of the same
+    /// name is the operator's own `domain add`, and a grant's TTL running
+    /// out must not delete it.
+    #[test]
+    fn an_expired_grant_leaves_the_overlay_and_not_the_operators_baseline() {
+        let dir = TestDir::new("grants-expired-overlay-only");
+        let (ctx, runner) = reconcile_ctx(dir.path());
+        let config = stage_cage(
+            &ctx,
+            "  allow:\n    - example.com\n    - both.example.org\n",
+        );
+        ctx.paths
+            .save_grants(
+                "acme",
+                &[
+                    grant("both.example.org", LONG_AGO),
+                    grant("gone.example.org", LONG_AGO),
+                    grant("live.example.org", FAR_FUTURE),
+                ],
+            )
+            .unwrap();
+
+        tick(&ctx, "acme", "container");
+
+        assert_eq!(
+            domains(&ctx.paths.load_grants("acme")),
+            ["live.example.org"]
+        );
+        assert_eq!(stored_config(&ctx), config, "cage.yaml was rewritten");
+        assert_eq!(runner.call_count(), 0, "{:?}", runner.argv_sequence());
+        let audit = std::fs::read_to_string(ctx.paths.policy_audit_file("acme")).unwrap();
+        assert_eq!(audit.lines().count(), 2, "{audit}");
+        for line in audit.lines() {
+            assert!(line.contains(r#""kind": "policy_grant_removed""#), "{line}");
+            assert!(
+                line.contains(r#""action": "overlay_entry_removed""#),
+                "{line}"
+            );
+        }
+    }
+
+    /// Step 0 is unchanged, and it is what retires what older releases
+    /// left behind: a TTL'd grant they promoted sits in `domains.allow`
+    /// with its expiry in `domains.expires`, and still has to go when
+    /// that passes. An entry with a future TTL, and one with none, stay.
+    #[test]
+    fn a_ttl_entry_promoted_by_an_older_release_is_still_pruned() {
+        let dir = TestDir::new("grants-legacy-expiry");
+        let (ctx, _runner) = reconcile_ctx(dir.path());
+        stage_cage(
+            &ctx,
+            &format!(
+                "  allow:\n    - example.com\n    - old.example.org\n    - later.example.org\n\
+                 \x20 expires:\n    old.example.org: {LONG_AGO}\n    later.example.org: {FAR_FUTURE}\n"
+            ),
+        );
+        ctx.paths
+            .save_grants("acme", &[grant("live.example.org", "")])
+            .unwrap();
+
+        tick(&ctx, "acme", "container");
+
+        let raw = doc(&stored_config(&ctx));
+        let allow: Vec<String> = raw["domains"]["allow"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(super::scalar_str)
+            .collect();
+        assert_eq!(allow, ["example.com", "later.example.org"]);
+        let expires = super::read_domain_expires(&raw);
+        assert_eq!(
+            expires.keys().collect::<Vec<_>>(),
+            ["later.example.org"],
+            "{expires:?}"
+        );
+        // The live grant is not swept into the baseline on the way.
+        assert_eq!(
+            domains(&ctx.paths.load_grants("acme")),
+            ["live.example.org"]
+        );
+        let audit = std::fs::read_to_string(ctx.paths.policy_audit_file("acme")).unwrap();
+        assert!(
+            audit.contains(r#""kind": "domain_allow_expired""#),
+            "{audit}"
+        );
+        assert!(!audit.contains("policy_grant_applied"), "{audit}");
+    }
+
+    /// What `domain list` shows as runtime grants: live overlay entries
+    /// the baseline does not already name, sorted.
+    #[test]
+    fn pending_grants_are_the_live_overlay_entries_outside_the_baseline() {
+        let dir = TestDir::new("grants-pending");
+        let (ctx, _runner) = reconcile_ctx(dir.path());
+        stage_cage(&ctx, "  allow:\n    - example.com\n");
+        ctx.paths
+            .save_grants(
+                "acme",
+                &[
+                    grant("zeta.example.org", FAR_FUTURE),
+                    grant("Example.COM.", ""),
+                    grant("expired.example.org", LONG_AGO),
+                    grant("alpha.example.org", ""),
+                ],
+            )
+            .unwrap();
+
+        let pending = pending_grants(&ctx, "acme", &["example.com".to_owned()]).unwrap();
+        let shown: Vec<(&str, &str)> = pending
+            .iter()
+            .map(|grant| (grant.domain.as_str(), grant.expires_at.as_str()))
+            .collect();
+        assert_eq!(
+            shown,
+            [("alpha.example.org", ""), ("zeta.example.org", FAR_FUTURE)]
+        );
     }
 
     /// A `revoke` for something that is not in the overlay is refused

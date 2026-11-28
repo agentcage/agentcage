@@ -225,9 +225,9 @@ pub(crate) fn list_key(raw: &Value) -> &'static str {
 
 /// True for a cage whose `domains:` block is blocklist-only.
 ///
-/// The gate both `grants promote` and the reconcile's promotion step
-/// apply: a grant only ever *widens* the allow set, so appending one to
-/// a block list would be the exact opposite of granting it.
+/// The gate `grants promote` applies: a grant only ever *widens* the
+/// allow set, so appending one to a block list would be the exact
+/// opposite of granting it.
 pub(crate) fn is_blocklist_mode(raw: &Value) -> bool {
     raw.get("domains")
         .is_some_and(|dom| dom.get("block").is_some() && dom.get("allow").is_none())
@@ -607,12 +607,14 @@ fn raw_or_refuse(ctx: &Ctx, name: &str) -> Result<Value, ExitCode> {
         })
 }
 
-/// `domain list` — the filter list as it is on disk, after a reconcile.
+/// `domain list` — the filter list as it is on disk, after a reconcile,
+/// and the live runtime grants beside it.
 ///
-/// The implicit `grants sync` is the point of the ordering: grants are
-/// applied live inside the egress and written into `cage.yaml` lazily,
-/// and this is the one command where that lag would be visible. A
-/// no-op when there is nothing pending.
+/// The implicit `grants sync` prunes expired entries first, so the list
+/// is not showing a baseline entry whose TTL has passed. It never adds
+/// anything: a runtime grant is not written into `cage.yaml` by this
+/// command or any other except `cage grants <name> promote`, so the
+/// grants are read from the overlay and listed as what they are.
 pub(crate) fn list(ctx: &Ctx, matches: &ArgMatches) -> ExitCode {
     let name = matches
         .get_one::<String>("name")
@@ -635,12 +637,30 @@ fn list_inner(ctx: &Ctx, name: &str, as_json: bool) -> Result<(), ExitCode> {
     let raw = raw_or_refuse(ctx, name)?;
     ensure_v022_cage(&ctx.paths, name)?;
 
+    let (mode, mut entries, mut passthrough) = read_domain_config(&raw);
+    // Runtime grants only exist in allowlist mode: the decider refuses
+    // to run on a blocklist cage, and a "grant" there means nothing.
+    let grants = if is_blocklist_mode(&raw) {
+        Some(Vec::new())
+    } else {
+        crate::cli::cage::grants::pending_grants(ctx, name, &entries)
+    };
+
     if as_json {
-        crate::cli::json_out::print("domain list", list_json(name, &raw), true, &[]);
+        let warnings: Vec<String> = grants
+            .is_none()
+            .then(|| GRANTS_UNREACHABLE.to_owned())
+            .into_iter()
+            .collect();
+        crate::cli::json_out::print(
+            "domain list",
+            list_json(name, &raw, grants.as_deref().unwrap_or_default()),
+            true,
+            &warnings,
+        );
         return Ok(());
     }
 
-    let (mode, mut entries, mut passthrough) = read_domain_config(&raw);
     let expires = read_domain_expires(&raw);
     let in_passthrough: std::collections::BTreeSet<&String> = passthrough.iter().collect();
 
@@ -667,8 +687,33 @@ fn list_inner(ctx: &Ctx, name: &str, as_json: bool) -> Result<(), ExitCode> {
             println!("{domain} [passthrough only]");
         }
     }
+    // Runtime grants last, tagged, so a reader (or a script) can tell
+    // what the operator wrote from what the decider granted.
+    match grants {
+        None => eprintln!("note: {GRANTS_UNREACHABLE}"),
+        Some(grants) if !grants.is_empty() => {
+            for grant in &grants {
+                let mut tags = String::from(" [runtime grant]");
+                if !grant.expires_at.is_empty() {
+                    let _ = write!(tags, " (expires {})", grant.expires_at);
+                }
+                println!("{}{tags}", grant.domain);
+            }
+            eprintln!(
+                "note: entries marked [runtime grant] were granted by the Policy API \
+                 decider and are not in cage.yaml. To keep one: \
+                 agentcage cage grants {name} promote DOMAIN"
+            );
+        }
+        Some(_) => {}
+    }
     Ok(())
 }
+
+/// What `domain list` says when a vm cage's guest-side overlay could not
+/// be read: the baseline is still listed, the grants are unknown.
+const GRANTS_UNREACHABLE: &str = "could not read the runtime grants (the VM is not reachable); \
+     only the cage.yaml entries are listed";
 
 /// `domain list --json`'s `data`: the same information the table prints,
 /// with a stable shape instead of three line formats.
@@ -677,8 +722,10 @@ fn list_inner(ctx: &Ctx, name: &str, as_json: bool) -> Result<(), ExitCode> {
 /// `passthrough` only when it is also in that list, and `expires_at`
 /// only when a TTL is recorded. `passthrough_only` is the entries that
 /// exist *only* in the passthrough list, which the human output marks
-/// `[passthrough only]`.
-fn list_json(name: &str, raw: &Value) -> Json {
+/// `[passthrough only]`. `runtime_grants` is the live Policy API grants
+/// that are not in `cage.yaml`, each with `expires_at` when it has one;
+/// they are never mixed into `domains`.
+fn list_json(name: &str, raw: &Value, grants: &[crate::cli::cage::grants::PendingGrant]) -> Json {
     let (mode, mut entries, passthrough) = read_domain_config(raw);
     let expires = read_domain_expires(raw);
     // Sort before borrowing, so the two membership sets and the sorted
@@ -710,6 +757,17 @@ fn list_json(name: &str, raw: &Value) -> Json {
         .map(Json::string)
         .collect();
 
+    let runtime_grants: Vec<Json> = grants
+        .iter()
+        .map(|grant| {
+            let mut entry = vec![("domain".to_owned(), Json::string(&grant.domain))];
+            if !grant.expires_at.is_empty() {
+                entry.push(("expires_at".to_owned(), Json::string(&grant.expires_at)));
+            }
+            Json::Object(entry)
+        })
+        .collect();
+
     crate::cli::json_out::object(vec![
         ("cage", Json::string(name)),
         ("mode", Json::string(mode)),
@@ -719,6 +777,7 @@ fn list_json(name: &str, raw: &Value) -> Json {
             crate::cli::json_out::strings(passthrough_sorted),
         ),
         ("passthrough_only", Json::Array(passthrough_only)),
+        ("runtime_grants", Json::Array(runtime_grants)),
     ])
 }
 

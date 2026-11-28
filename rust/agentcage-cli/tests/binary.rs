@@ -2133,6 +2133,92 @@ fn stage_domain_cage(home: &std::path::Path, name: &str) {
     );
 }
 
+/// `domain list` reconciles before it prints, and the reconcile used to
+/// append every runtime grant to `domains.allow` in `cage.yaml` and drop
+/// it from the overlay. A grant the in-egress decider issued became the
+/// operator's baseline because the operator looked at the list.
+///
+/// Now neither `domain list` nor `cage grants sync` moves it: `cage.yaml`
+/// and the overlay are byte-identical afterwards, and the grant is shown
+/// as a runtime grant, apart from the baseline, with the command that
+/// would keep it.
+#[test]
+fn listing_domains_does_not_promote_a_runtime_grant() {
+    let dir = agentcage_state::TestDir::new("binary-no-implicit-promotion");
+    let home = dir.path();
+    stage_domain_cage(home, "acme");
+    let paths = agentcage_state::Paths::under(home);
+    let config_before = std::fs::read(paths.stored_config_path("acme")).expect("staged");
+    std::fs::create_dir_all(paths.grants_dir("acme")).expect("the data dir is writable");
+    let overlay = "- domain: crates.io\n  granted_at: '2026-09-20T12:00:00+00:00'\n  \
+                   expires_at: ''\n  reason: fetch serde\n  source: policy-hook\n\
+                   - domain: static.crates.io\n  granted_at: '2026-09-20T12:00:01+00:00'\n  \
+                   expires_at: '2999-01-01T00:00:00+00:00'\n  reason: fetch serde\n  \
+                   source: policy-hook\n";
+    std::fs::write(paths.grants_file("acme"), overlay).expect("writable");
+
+    let unchanged = |step: &str| {
+        assert_eq!(
+            std::fs::read(paths.stored_config_path("acme")).expect("still there"),
+            config_before,
+            "{step} rewrote cage.yaml"
+        );
+        assert_eq!(
+            std::fs::read_to_string(paths.grants_file("acme")).expect("still there"),
+            overlay,
+            "{step} rewrote the overlay"
+        );
+    };
+
+    let out = agentcage_sandboxed(home, &["domain", "list", "acme"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    unchanged("domain list");
+    let text = stdout(&out);
+    assert!(text.contains("\ncrates.io [runtime grant]\n"), "{text}");
+    assert!(
+        text.contains("\nstatic.crates.io [runtime grant] (expires 2999-01-01T00:00:00+00:00)\n"),
+        "{text}"
+    );
+    assert!(
+        stderr(&out).contains("agentcage cage grants acme promote DOMAIN"),
+        "{}",
+        stderr(&out)
+    );
+
+    let out = agentcage_sandboxed(home, &["cage", "grants", "acme", "sync"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    unchanged("cage grants sync");
+
+    // `--json` keeps the two apart as well: the grants are never in
+    // `domains`.
+    let out = agentcage_sandboxed(home, &["domain", "list", "acme", "--json"]);
+    unchanged("domain list --json");
+    let doc = json_document(&out);
+    assert_eq!(
+        doc["data"]["runtime_grants"],
+        serde_json::json!([
+            {"domain": "crates.io"},
+            {"domain": "static.crates.io", "expires_at": "2999-01-01T00:00:00+00:00"},
+        ])
+    );
+    let domains = doc["data"]["domains"].as_array().expect("domains");
+    assert_eq!(domains.len(), 2, "{domains:?}");
+
+    // `grants list` shows them and names the same command.
+    let out = agentcage_sandboxed(home, &["cage", "grants", "acme", "list"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains("Baseline: api.example.com example.com\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("agentcage cage grants acme promote DOMAIN"),
+        "{text}"
+    );
+    unchanged("cage grants list");
+}
+
 /// `domain list --json` (and its `ls` alias) is the shared envelope, and
 /// carries the same list the table prints.
 #[test]
@@ -2164,6 +2250,7 @@ fn domain_list_json_is_the_shared_envelope() {
         doc["data"]["passthrough_only"],
         serde_json::json!(["passthrough.example.com"])
     );
+    assert_eq!(doc["data"]["runtime_grants"], serde_json::json!([]));
     assert_key_order(
         &text,
         &["schema_version", "command", "ok", "data", "warnings"],

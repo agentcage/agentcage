@@ -1796,7 +1796,7 @@
         "grants"
       ],
       "error_kind": "NoArgsIsHelpError",
-      "error_message": "Usage: agentcage cage grants [OPTIONS] NAME COMMAND [ARGS]...\n\n  Manage Policy API runtime domain grants (see docs/explain/policy-api.md).\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  list     List runtime grants (overlay) and the static baseline for a cage.\n  promote  Promote a runtime grant into the permanent baseline, then drop...\n  revoke   Remove a runtime grant from the overlay (does not touch the...\n  sync     Reconcile decided grants into the operator's cage.yaml baseline.\n\nAliases:\n  ls \u2192 list",
+      "error_message": "Usage: agentcage cage grants [OPTIONS] NAME COMMAND [ARGS]...\n\n  Manage Policy API runtime domain grants (see docs/explain/policy-api.md).\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  list     List runtime grants (overlay) and the static baseline for a cage.\n  promote  Promote a runtime grant into the permanent baseline, then drop...\n  revoke   Remove a runtime grant from the overlay (does not touch the...\n  sync     Prune expired entries from the baseline and the runtime grants o...\n\nAliases:\n  ls \u2192 list",
       "exit_code": 2,
       "frames": [
         {

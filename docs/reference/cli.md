@@ -346,7 +346,7 @@ agentcage domain add my-agent crates.io docs.rs --expires-in 2h
 ---
 
 ### `agentcage domain list NAME` (Alias: `ls`)
-Lists all configured allowlisted, blocked, and passthrough domains:
+Lists all configured allowlisted, blocked, and passthrough domains, then any live Policy API runtime grants, marked `[runtime grant]`. Runtime grants are read from the grants overlay; they are not in `cage.yaml` unless you run `agentcage cage grants NAME promote DOMAIN`:
 
 ```bash
 agentcage domain list my-agent
@@ -357,7 +357,9 @@ agentcage domain ls my-agent --json
 - `--json`: Emit the JSON envelope instead of the text list. `data` holds
   `cage`, `mode` (`allowlist` or `blocklist`), `domains` (sorted, each
   `{domain, passthrough?, expires_at?}`), `passthrough` (every
-  passthrough entry) and `passthrough_only` (entries in no other list).
+  passthrough entry), `passthrough_only` (entries in no other list) and
+  `runtime_grants` (live Policy API grants that are not in `cage.yaml`,
+  each `{domain, expires_at?}`; never repeated in `domains`).
 
 ---
 
@@ -374,9 +376,9 @@ agentcage domain rm my-agent crates.io
 Manages runtime domain access granted by the Policy API / Decider Agent:
 
 - **`grants list <name>`**: Shows both static baseline and active dynamic runtime grants.
-- **`grants promote <name> <domain>`**: Promotes a temporary runtime grant into permanent `cage.yaml`.
-- **`grants revoke <name> <domain>`**: Immediately removes a temporary runtime grant.
-- **`grants sync <name>`**: Reconciles expired grants and cleans up DNS zone configurations.
+- **`grants promote <name> <domain>`**: Moves a runtime grant into `domains.allow` in `cage.yaml`. This is the only way a grant becomes part of the baseline; nothing promotes one automatically.
+- **`grants revoke <name> <domain>`**: Immediately removes a runtime grant.
+- **`grants sync <name>`**: Prunes expired `domains.allow` entries and expired runtime grants. It never adds a grant to `cage.yaml`. `domain list` runs it implicitly.
 
 ---
 
