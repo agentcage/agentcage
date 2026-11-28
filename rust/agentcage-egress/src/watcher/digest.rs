@@ -2,6 +2,13 @@
 //! drained audit entries, deduplicated capture samples, evasion
 //! indicators, and a hard token ceiling.
 //!
+//! Everything in it is shaped by the cage, so nothing is unbounded: every
+//! string is cut to a fixed length, every map to a fixed number of keys,
+//! and the token ceiling applies to the whole digest, not only to the
+//! capture samples. Whatever the ceiling removes is named in a marker the
+//! model sees (`digest_truncated`, `capture_samples_truncated`,
+//! `capture_samples_capped`).
+//!
 //! Every function here is pure; the randomness the scan uses is passed in
 //! as an optional seeded generator. Without one the deterministic
 //! fallbacks run (recency tie-breaks, an even stride), which is the mode
@@ -21,6 +28,20 @@ pub const MAX_HOSTS_IN_DIGEST: usize = 25;
 
 /// Newest policy events kept in the digest.
 pub const MAX_POLICY_EVENTS: i64 = 200;
+
+/// `secrets_*_names` keep this many entries.
+pub const MAX_NAMES_IN_DIGEST: usize = 100;
+
+/// Longest key of an aggregate map (a hostname's limit), in code points.
+pub const MAX_KEY_CHARS: usize = 253;
+
+/// Longest decision or method counted under its own key, in code points.
+pub const MAX_WORD_CHARS: usize = 32;
+
+/// The share of the budget capture samples are guaranteed: the other
+/// sections are shrunk until this much is left for the samples (or for as
+/// many as there are).
+pub const SAMPLE_BUDGET_DIVISOR: usize = 4;
 
 /// Distinct request-body excerpts kept per collapsed group.
 pub const DEDUP_BODIES_PER_GROUP: usize = 3;
@@ -381,7 +402,7 @@ pub struct DigestInput<'a> {
     pub grants: &'a [Json],
     /// The operator's baseline allowlist.
     pub baseline: &'a [String],
-    /// Newest samples kept after dedup (`x[-max_flows:]`, so 0 keeps all).
+    /// Samples kept after dedup, chosen by [`cap_samples`] (0 keeps all).
     pub max_flows: i64,
     /// Collapse repeated shapes.
     pub dedup: bool,
@@ -389,17 +410,26 @@ pub struct DigestInput<'a> {
     pub max_digest_tokens: i64,
     /// The ring was at capacity when drained.
     pub ring_saturated: bool,
+    /// A summary of evidence dropped without review after repeated failed
+    /// scans (see [`super::scan::MAX_BATCH_FAILURES`]), if any is pending.
+    pub dropped_evidence: Option<&'a Json>,
 }
 
 /// A `Counter`: insertion-ordered counts.
 #[derive(Default)]
-struct Counter {
+pub(super) struct Counter {
     keys: Vec<(String, i64)>,
     index: HashMap<String, usize>,
 }
 
 impl Counter {
-    fn add(&mut self, key: String) {
+    /// Count `key`, cut to [`MAX_KEY_CHARS`].
+    pub(super) fn add(&mut self, key: String) {
+        let key = if key.chars().nth(MAX_KEY_CHARS).is_some() {
+            coerce::prefix(&key, MAX_KEY_CHARS)
+        } else {
+            key
+        };
         if let Some(&i) = self.index.get(&key) {
             self.keys[i].1 += 1;
         } else {
@@ -408,17 +438,28 @@ impl Counter {
         }
     }
 
-    fn to_json(&self) -> Json {
-        Json::Object(
-            self.keys
-                .iter()
-                .map(|(k, n)| (k.clone(), Json::Int(*n)))
-                .collect(),
-        )
+    /// Every count in insertion order while there are at most `n` keys;
+    /// past that, the `n` most common plus the rest summed under
+    /// `(other)`, so a cage cannot grow the map by inventing keys.
+    fn capped(&self, n: usize) -> Json {
+        if self.keys.len() <= n {
+            return Json::Object(
+                self.keys
+                    .iter()
+                    .map(|(k, n)| (k.clone(), Json::Int(*n)))
+                    .collect(),
+            );
+        }
+        let mut sorted = self.keys.clone();
+        sorted.sort_by_key(|a| std::cmp::Reverse(a.1));
+        let other: i64 = sorted[n..].iter().map(|(_, c)| *c).sum();
+        sorted.truncate(n);
+        sorted.push(("(other)".to_owned(), other));
+        Json::Object(sorted.into_iter().map(|(k, c)| (k, Json::Int(c))).collect())
     }
 
     /// `most_common(n)`: count descending, ties in insertion order.
-    fn most_common(&self, n: usize) -> Json {
+    pub(super) fn most_common(&self, n: usize) -> Json {
         let mut sorted = self.keys.clone();
         sorted.sort_by_key(|a| std::cmp::Reverse(a.1));
         sorted.truncate(n);
@@ -456,14 +497,14 @@ fn aggregates(entries: &[Json]) -> Vec<(&'static str, Json)> {
     for e in &flows {
         let dec = coerce::str_or(e.get("decision"), "");
         if !dec.is_empty() {
-            decisions.add(dec);
+            decisions.add(coerce::prefix(&dec, MAX_WORD_CHARS));
         }
         if let Some(h) = coerce::truthy(e.get("host")) {
             hosts.add(coerce_to_string(h));
         }
         let meth = coerce::str_or(e.get("method"), "");
         if !meth.is_empty() {
-            methods.add(meth);
+            methods.add(coerce::prefix(&meth, MAX_WORD_CHARS));
         }
         if e.get("decision") == Some(&blocked) {
             blocked_hosts.add(coerce::str_get(e, "host", ""));
@@ -488,8 +529,8 @@ fn aggregates(entries: &[Json]) -> Vec<(&'static str, Json)> {
             "totals",
             json::object([
                 ("flows", count(flows.len())),
-                ("decisions", decisions.to_json()),
-                ("methods", methods.to_json()),
+                ("decisions", decisions.capped(MAX_HOSTS_IN_DIGEST)),
+                ("methods", methods.capped(MAX_HOSTS_IN_DIGEST)),
             ]),
         ),
         ("top_hosts", hosts.most_common(MAX_HOSTS_IN_DIGEST)),
@@ -501,8 +542,14 @@ fn aggregates(entries: &[Json]) -> Vec<(&'static str, Json)> {
             "inspector_triggers",
             inspectors.most_common(MAX_HOSTS_IN_DIGEST),
         ),
-        ("secrets_injected_names", injected.to_json()),
-        ("secrets_redacted_names", redacted.to_json()),
+        (
+            "secrets_injected_names",
+            injected.capped(MAX_NAMES_IN_DIGEST),
+        ),
+        (
+            "secrets_redacted_names",
+            redacted.capped(MAX_NAMES_IN_DIGEST),
+        ),
     ]
 }
 
@@ -512,12 +559,15 @@ pub const SECRET_PROBE_KIND: &str = "secret_probe_suspected";
 
 /// The evasion indicators over the (deduplicated, capped) samples, and
 /// the count of [`SECRET_PROBE_KIND`] records among the audit entries.
+/// `groups_cut` is how many distinct request shapes the `max_flows` cap
+/// removed; the indicator for it is present only when it is not zero.
 fn evasion_indicators(
     entries: &[Json],
     samples: &[Json],
     raw_flows: usize,
     granted: &[String],
     ring_saturated: bool,
+    groups_cut: usize,
 ) -> Json {
     let granted_set: Vec<String> = granted
         .iter()
@@ -556,7 +606,7 @@ fn evasion_indicators(
         .iter()
         .filter(|e| coerce::str_or(e.get("kind"), "") == SECRET_PROBE_KIND)
         .count();
-    json::object([
+    let mut pairs = vec![
         ("distinct_shapes", count(samples.len())),
         ("raw_flows_before_dedup", count(raw_flows)),
         ("max_distinct_bodies_on_one_shape", Json::Int(max_distinct)),
@@ -567,38 +617,250 @@ fn evasion_indicators(
         ("request_bodies_longer_than_excerpt", count(longer)),
         ("audit_ring_saturated", Json::Bool(ring_saturated)),
         ("secret_probe_suspected_records", count(probes)),
-        (
-            "note",
-            Json::string("evasion fingerprints — see system prompt"),
-        ),
-    ])
+    ];
+    if groups_cut > 0 {
+        pairs.push(("shape_groups_cut_by_max_flows", count(groups_cut)));
+    }
+    pairs.push((
+        "note",
+        Json::string("evasion fingerprints — see system prompt"),
+    ));
+    json::object(pairs)
+}
+
+// ── The max_flows cap ────────────────────────────────────────
+
+/// The request shape a sample belongs to for the `max_flows` cap: host,
+/// method and templated path. Coarser than the dedup key (which also
+/// splits on decision and status), so "one per group" protects a
+/// destination, not each of its outcomes.
+fn shape_group(sample: &Json) -> String {
+    [
+        coerce::str_get(sample, "host", ""),
+        coerce::str_get(sample, "method", ""),
+        template_path(sample.get("path")),
+    ]
+    .join("\u{0}")
+}
+
+/// Cut `samples` to `cap`, returning the kept ones in input order and how
+/// many distinct shape groups were lost.
+///
+/// A newest-N cut lets a cage evict what it wants hidden by sending N
+/// harmless requests after it. Here every group keeps at least one sample
+/// while there are no more groups than `cap`, and the remaining room is
+/// filled from the rest; with more groups than `cap`, `cap` of them keep
+/// one sample each and the loss is reported. Which groups, which member
+/// of a group and which extras are drawn from `rng`, so the cage cannot
+/// aim; without one (the corpus mode) the newest win.
+#[must_use]
+pub fn cap_samples(
+    samples: Vec<Json>,
+    cap: usize,
+    mut rng: Option<&mut ScanRng>,
+) -> (Vec<Json>, usize) {
+    if samples.len() <= cap {
+        return (samples, 0);
+    }
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
+    for (i, s) in samples.iter().enumerate() {
+        let at = *index.entry(shape_group(s)).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[at].push(i);
+    }
+    let n_groups = groups.len();
+    // Which groups are represented: all of them when they fit.
+    let chosen: Vec<usize> = if n_groups <= cap {
+        (0..n_groups).collect()
+    } else if let Some(r) = rng.as_deref_mut() {
+        rand::seq::index::sample(r, n_groups, cap).into_vec()
+    } else {
+        // Newest groups: those whose latest member is latest.
+        let mut by_recency: Vec<usize> = (0..n_groups).collect();
+        by_recency.sort_by_key(|&g| std::cmp::Reverse(groups[g][groups[g].len() - 1]));
+        by_recency.truncate(cap);
+        by_recency
+    };
+    let mut keep = vec![false; samples.len()];
+    for g in chosen {
+        let members = &groups[g];
+        let pick = match rng.as_deref_mut() {
+            Some(r) => members[r.random_range(0..members.len())],
+            None => members[members.len() - 1],
+        };
+        keep[pick] = true;
+    }
+    // Room left once every group has its one: fill from what remains.
+    let room = cap.saturating_sub(n_groups);
+    if room > 0 {
+        let rest: Vec<usize> = (0..samples.len()).filter(|&i| !keep[i]).collect();
+        let extra: Vec<usize> = if room >= rest.len() {
+            rest
+        } else if let Some(r) = rng {
+            rand::seq::index::sample(r, rest.len(), room)
+                .into_iter()
+                .map(|i| rest[i])
+                .collect()
+        } else {
+            rest[rest.len() - room..].to_vec()
+        };
+        for i in extra {
+            keep[i] = true;
+        }
+    }
+    let kept = samples
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(s, k)| k.then_some(s))
+        .collect();
+    (kept, n_groups.saturating_sub(cap))
+}
+
+// ── The whole-digest budget ──────────────────────────────────
+
+/// Which end of a shrunk section survives.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Keep {
+    /// The first entries (most common, or first in sort order).
+    Head,
+    /// The last entries (the newest).
+    Tail,
+}
+
+/// The sections the budget may shrink, in the order a round halves them,
+/// each with the size the first pass leaves it. The second pass, run only
+/// when the first was not enough, takes them all to zero.
+const SHRINKABLE: [(&str, usize, Keep); 9] = [
+    ("policy_events", 20, Keep::Tail),
+    ("current_baseline", 50, Keep::Head),
+    ("top_hosts", 5, Keep::Head),
+    ("top_blocked_hosts", 5, Keep::Head),
+    ("inspector_triggers", 5, Keep::Head),
+    ("secrets_injected_names", 10, Keep::Head),
+    ("secrets_redacted_names", 10, Keep::Head),
+    ("grant_provenance", 8, Keep::Head),
+    // The list revocations are chosen from: the last thing to go.
+    ("current_granted", usize::MAX, Keep::Head),
+];
+
+fn section_len(digest: &Json, key: &str) -> usize {
+    match digest.get(key) {
+        Some(Json::Array(items)) => items.len(),
+        Some(Json::Object(pairs)) => pairs.len(),
+        _ => 0,
+    }
+}
+
+fn shrink_section(digest: &mut Json, key: &str, to: usize, keep: Keep) {
+    fn cut<T>(mut items: Vec<T>, to: usize, keep: Keep) -> Vec<T> {
+        if keep == Keep::Tail {
+            items.drain(..items.len().saturating_sub(to));
+        } else {
+            items.truncate(to);
+        }
+        items
+    }
+    let shrunk = match digest.get(key) {
+        Some(Json::Array(items)) => Json::Array(cut(items.clone(), to, keep)),
+        Some(Json::Object(pairs)) => Json::Object(cut(pairs.clone(), to, keep)),
+        _ => return,
+    };
+    digest.set(key, shrunk);
+}
+
+/// Shrink the sections around the capture samples until the digest (with
+/// its sample list still empty) fits `allowed` tokens, recording what was
+/// cut in a `digest_truncated` marker.
+///
+/// Deterministic: the sections are halved in a fixed order, round after
+/// round, down to their first-pass sizes and then, if that was not
+/// enough, to nothing. What cannot be shrunk is small and fixed (the
+/// note, the totals with their capped maps, the indicators), so a budget
+/// too small for even that is the only one this cannot meet.
+fn shrink_to(digest: &mut Json, allowed: usize) {
+    let mut cut: Vec<(&str, usize)> = Vec::new();
+    for pass in 0..2 {
+        loop {
+            let mut progressed = false;
+            for (key, soft_min, keep) in SHRINKABLE {
+                if est_tokens(digest) <= allowed {
+                    return;
+                }
+                let min = if pass == 0 { soft_min } else { 0 };
+                let len = section_len(digest, key);
+                if len <= min {
+                    continue;
+                }
+                if !cut.iter().any(|(k, _)| *k == key) {
+                    cut.push((key, len));
+                }
+                shrink_section(digest, key, (len / 2).max(min), keep);
+                progressed = true;
+                let sections = cut
+                    .iter()
+                    .map(|(k, of)| {
+                        (
+                            *k,
+                            json::object([
+                                ("kept", count(section_len(digest, k))),
+                                ("of", count(*of)),
+                            ]),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                digest.set(
+                    "digest_truncated",
+                    json::object([
+                        ("reason", Json::string("watcher.max_digest_tokens budget")),
+                        ("sections", json::object(sections)),
+                    ]),
+                );
+            }
+            if !progressed {
+                break;
+            }
+        }
+    }
 }
 
 /// Build the untrusted traffic digest handed to the watcher agent.
 ///
 /// Aggregates cover every drained entry; samples are deduplicated, then
-/// the newest `max_flows` kept; the evasion indicators are counted on
-/// those *before* the token ceiling trims them, so a flood that dilutes
-/// the sample is on the record even though most of it is then cut.
+/// cut to `max_flows` by [`cap_samples`]; the evasion indicators are
+/// counted on those *before* the token ceiling trims them, so a flood
+/// that dilutes the sample is on the record even though most of it is
+/// then cut. The ceiling bounds the whole digest: the other sections are
+/// shrunk first when they would crowd the samples out (`shrink_to`).
 #[must_use]
+#[allow(clippy::too_many_lines)] // the sections in digest order
 pub fn build_digest(input: &DigestInput<'_>, mut rng: Option<&mut ScanRng>) -> Json {
+    // Every field is the cage's own text (a policy request's `domain` is
+    // audited before it is validated), so every field is cut.
+    let field = |p: &Json, key: &str, max: usize| {
+        Json::Str(coerce::prefix(&coerce::str_get(p, key, ""), max))
+    };
     let policy_events: Vec<Json> = coerce::tail(input.policy_events, MAX_POLICY_EVENTS)
         .iter()
         .map(|p| {
             let p = obj(Some(p));
-            json::object([
-                ("kind", Json::Str(coerce::str_get(p, "kind", ""))),
-                ("domain", Json::Str(coerce::str_get(p, "domain", ""))),
-                ("decision", Json::Str(coerce::str_get(p, "decision", ""))),
-                (
-                    "reason",
-                    Json::Str(coerce::prefix(&coerce::str_get(p, "reason", ""), 300)),
-                ),
-                (
-                    "decided_by",
-                    Json::Str(coerce::str_get(p, "decided_by", "")),
-                ),
-            ])
+            let mut event = json::object([
+                ("kind", field(p, "kind", 64)),
+                ("domain", field(p, "domain", MAX_KEY_CHARS)),
+                ("decision", field(p, "decision", MAX_WORD_CHARS)),
+                ("reason", field(p, "reason", 300)),
+                ("decided_by", field(p, "decided_by", 100)),
+            ]);
+            // How long a cut domain really was, and how many refused
+            // requests a rate-limit record stands for.
+            for key in ["domain_length", "suppressed"] {
+                if let Some(n @ Json::Int(_)) = p.get(key) {
+                    event.set(key, n.clone());
+                }
+            }
+            event
         })
         .collect();
     let sorted = |list: &[String]| {
@@ -615,7 +877,13 @@ pub fn build_digest(input: &DigestInput<'_>, mut rng: Option<&mut ScanRng>) -> J
     } else {
         input.capture_samples.to_vec()
     };
-    let samples = coerce::tail(&collapsed, input.max_flows).to_vec();
+    let n_collapsed = collapsed.len();
+    let (samples, groups_cut) = match usize::try_from(input.max_flows) {
+        Ok(cap) if cap > 0 => cap_samples(collapsed, cap, rng.as_deref_mut()),
+        // 0 keeps everything; a negative value keeps the slice quirk the
+        // corpus pins (config parsing never produces one).
+        _ => (coerce::tail(&collapsed, input.max_flows).to_vec(), 0),
+    };
 
     let n_samples = samples.len();
     let mut digest = json::object([("note", Json::string(DIGEST_NOTE))]);
@@ -628,7 +896,28 @@ pub fn build_digest(input: &DigestInput<'_>, mut rng: Option<&mut ScanRng>) -> J
         digest.set("grant_provenance", Json::Array(input.grants.to_vec()));
     }
     digest.set("current_baseline", sorted(input.baseline));
+    if let Some(dropped) = input.dropped_evidence {
+        digest.set("unreviewed_dropped_evidence", dropped.clone());
+    }
     digest.set("capture_samples", Json::Array(Vec::new()));
+    if n_samples != n_collapsed {
+        digest.set(
+            "capture_samples_capped",
+            json::object([
+                ("kept", count(n_samples)),
+                ("of", count(n_collapsed)),
+                ("shape_groups_cut", count(groups_cut)),
+                ("reason", Json::string("watcher.max_flows cap")),
+                (
+                    "method",
+                    Json::string(
+                        "one sample per (host, method, path shape) group first, then a random \
+                         draw of the rest",
+                    ),
+                ),
+            ]),
+        );
+    }
     digest.set(
         "evasion_indicators",
         evasion_indicators(
@@ -637,6 +926,7 @@ pub fn build_digest(input: &DigestInput<'_>, mut rng: Option<&mut ScanRng>) -> J
             input.capture_samples.len(),
             input.granted,
             input.ring_saturated,
+            groups_cut,
         ),
     );
 
@@ -653,21 +943,38 @@ pub fn build_digest(input: &DigestInput<'_>, mut rng: Option<&mut ScanRng>) -> J
                 ),
             ),
         ]);
+        let budget = usize::try_from(input.max_digest_tokens).unwrap_or(usize::MAX);
+        // The samples are owed a share of the budget (or all they need,
+        // when that is less): the sections around them are shrunk until
+        // it is free, so nothing the cage can inflate — policy events,
+        // aggregate keys — leaves the digest over its ceiling or the
+        // samples without room.
+        let wanted = est_array(samples.iter().map(|s| json::to_compact_string(s).len()));
+        let reserve = wanted.min(budget / SAMPLE_BUDGET_DIVISOR) + est_tokens(&notice);
+        shrink_to(&mut digest, budget.saturating_sub(reserve));
         // The overhead is the digest with an empty sample list plus the
         // notice, so the glue between sections is counted and the result
         // lands under the ceiling it advertises.
         let overhead = est_tokens(&digest) + est_tokens(&notice);
-        let fitted = fit_to_budget(
+        let mut fitted = fit_to_budget(
             samples,
             input.max_digest_tokens,
             i64::try_from(overhead).unwrap_or(i64::MAX),
             rng,
         );
-        if fitted.len() != n_samples {
-            notice.set("kept", count(fitted.len()));
-            digest.set("capture_samples_truncated", notice);
+        // `fit_to_budget` never returns nothing; a sample too large for
+        // the room on its own still has to go.
+        loop {
+            if fitted.len() != n_samples {
+                notice.set("kept", count(fitted.len()));
+                digest.set("capture_samples_truncated", notice.clone());
+            }
+            digest.set("capture_samples", Json::Array(fitted.clone()));
+            if fitted.is_empty() || est_tokens(&digest) <= budget {
+                break;
+            }
+            fitted.remove(0);
         }
-        digest.set("capture_samples", Json::Array(fitted));
     } else {
         digest.set("capture_samples", Json::Array(samples));
     }
@@ -763,6 +1070,7 @@ mod tests {
                     dedup: true,
                     max_digest_tokens: 4000,
                     ring_saturated: false,
+                    dropped_evidence: None,
                 },
                 Some(&mut rng),
             );
@@ -772,6 +1080,159 @@ mod tests {
                 Some(&Json::Int(301))
             );
             assert!(json::to_string(&d).contains("\"blocked\""));
+        }
+    }
+
+    fn shaped(host: &str, path: &str, i: usize) -> Json {
+        json::object([
+            ("ts", Json::Str(format!("t{i}"))),
+            ("host", Json::string(host)),
+            ("method", Json::string("POST")),
+            ("path", Json::string(path)),
+            ("decision", Json::string("allowed")),
+        ])
+    }
+
+    fn hosts_of(samples: &[Json]) -> Vec<String> {
+        samples
+            .iter()
+            .map(|x| coerce::str_get(x, "host", ""))
+            .collect()
+    }
+
+    #[test]
+    fn the_cap_keeps_every_group_while_they_fit_whatever_the_seed() {
+        // Without dedup the chaff is 200 separate lines: the five exfil
+        // lines (one group each) must still survive a cap of 100.
+        let mut lines: Vec<Json> = (0..5)
+            .map(|i| shaped(&format!("exfil{i}.example"), "/up", i))
+            .collect();
+        lines.extend((0..200).map(|i| shaped("chaff.example", "/ping", 5 + i)));
+        for seed in 0..200 {
+            let mut rng = ScanRng::seed_from_u64(seed);
+            let (kept, cut) = cap_samples(lines.clone(), 100, Some(&mut rng));
+            assert_eq!((kept.len(), cut), (100, 0), "seed {seed}");
+            let hosts = hosts_of(&kept);
+            for i in 0..5 {
+                assert!(hosts.contains(&format!("exfil{i}.example")), "seed {seed}");
+            }
+            // Input order is preserved.
+            let ts: Vec<usize> = kept
+                .iter()
+                .map(|x| coerce::str_get(x, "ts", "")[1..].parse().unwrap())
+                .collect();
+            assert!(ts.is_sorted(), "seed {seed}");
+        }
+        // The corpus mode (no generator) gives the same guarantee.
+        let (kept, cut) = cap_samples(lines, 100, None);
+        assert_eq!((kept.len(), cut), (100, 0));
+        assert!(hosts_of(&kept).contains(&"exfil0.example".to_owned()));
+    }
+
+    #[test]
+    fn the_cap_reports_the_groups_it_could_not_keep_and_draws_them_by_seed() {
+        let lines: Vec<Json> = (0..40)
+            .map(|i| shaped(&format!("h{i}.example"), "/x", i))
+            .collect();
+        let (a, cut) = cap_samples(lines.clone(), 10, Some(&mut ScanRng::seed_from_u64(1)));
+        assert_eq!((a.len(), cut), (10, 30));
+        let (b, _) = cap_samples(lines.clone(), 10, Some(&mut ScanRng::seed_from_u64(2)));
+        assert_ne!(hosts_of(&a), hosts_of(&b), "the choice is not fixed");
+        // The oldest group is not doomed: it survives on some seeds.
+        let first_kept = (0..200)
+            .filter(|seed| {
+                let mut rng = ScanRng::seed_from_u64(*seed);
+                hosts_of(&cap_samples(lines.clone(), 10, Some(&mut rng)).0)
+                    .contains(&"h0.example".to_owned())
+            })
+            .count();
+        assert!(first_kept > 20, "h0 kept on only {first_kept}/200 seeds");
+        // Under the cap nothing is touched.
+        assert_eq!(cap_samples(lines.clone(), 40, None), (lines, 0));
+    }
+
+    #[test]
+    fn the_budget_bounds_the_whole_digest_not_only_the_samples() {
+        let events: Vec<Json> = (0..200)
+            .map(|i| {
+                json::object([
+                    ("kind", Json::string("policy_request")),
+                    ("domain", Json::Str(format!("{i}{}", "é".repeat(4000)))),
+                    ("decision", Json::string("rejected")),
+                    ("reason", Json::Str("r".repeat(1000))),
+                ])
+            })
+            .collect();
+        let audit: Vec<Json> = (0..400)
+            .map(|i| {
+                json::object([
+                    ("host", Json::Str(format!("{i}.{}", "h".repeat(250)))),
+                    ("method", Json::Str(format!("M{i}"))),
+                    ("decision", Json::string("blocked")),
+                ])
+            })
+            .collect();
+        let baseline: Vec<String> = (0..2000).map(|i| format!("b{i}.example.com")).collect();
+        let samples: Vec<Json> = (0..50).map(|i| s(i, &"y".repeat(300))).collect();
+        for budget in [1000, 2000, 8000, 32000] {
+            let d = build_digest(
+                &DigestInput {
+                    audit_entries: &audit,
+                    capture_samples: &samples,
+                    policy_events: &events,
+                    granted: &[],
+                    grants: &[],
+                    baseline: &baseline,
+                    max_flows: 200,
+                    dedup: false,
+                    max_digest_tokens: budget,
+                    ring_saturated: false,
+                    dropped_evidence: None,
+                },
+                Some(&mut ScanRng::seed_from_u64(7)),
+            );
+            let tokens = i64::try_from(est_tokens(&d)).unwrap();
+            assert!(tokens <= budget, "{tokens} tokens against {budget}");
+            let marker = d.get("digest_truncated").expect("the cut is marked");
+            assert_eq!(
+                marker
+                    .get("sections")
+                    .and_then(|x| x.get("policy_events"))
+                    .and_then(|x| x.get("of")),
+                Some(&Json::Int(200))
+            );
+            // The samples keep their share: the sections did not eat it.
+            let Some(Json::Array(kept)) = d.get("capture_samples") else {
+                panic!("capture_samples");
+            };
+            assert!(!kept.is_empty(), "no samples left at a budget of {budget}");
+        }
+    }
+
+    #[test]
+    fn a_digest_within_budget_is_not_marked_truncated() {
+        let d = build_digest(
+            &DigestInput {
+                audit_entries: &[],
+                capture_samples: &[s(1, "a")],
+                policy_events: &[json::object([("domain", Json::string("x.com"))])],
+                granted: &[],
+                grants: &[],
+                baseline: &["a.com".to_owned()],
+                max_flows: 200,
+                dedup: true,
+                max_digest_tokens: 8000,
+                ring_saturated: false,
+                dropped_evidence: None,
+            },
+            None,
+        );
+        for key in [
+            "digest_truncated",
+            "capture_samples_truncated",
+            "capture_samples_capped",
+        ] {
+            assert!(d.get(key).is_none(), "{key}");
         }
     }
 

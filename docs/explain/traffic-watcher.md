@@ -26,11 +26,13 @@ The watcher runs on its own thread in the egress process (`agentcage-egress`), s
 │  1. Collect: drain the ring, read new capture lines                    │
 │     no traffic since the last scan → no model call                     │
 │  2. Digest: per-host aggregates, deduplicated samples, short body      │
-│     excerpts, evasion indicators; trimmed to max_digest_tokens         │
+│     excerpts, evasion indicators; the whole digest is trimmed to       │
+│     max_digest_tokens and says what was cut                            │
 │  3. Review: one forced tool call to the watcher's LLM                  │
 │  4. Apply: findings → audit + findings.jsonl;                          │
 │     revocations → runtime grants removed (if auto_revoke)              │
-│     failure → evidence pushed back, retried next scan                  │
+│     failure → evidence pushed back, retried next scan;                 │
+│     third failure in a row → window dropped, high finding              │
 │                                                                        │
 └────────────────────────────────────────────────────────────────────────┘
 ```
@@ -48,7 +50,7 @@ agents:
     api_key: env:OPENROUTER_API_KEY
     interval_seconds: 900 # one scan per 15 minutes at most (default)
     window_seconds: 3600 # look-back for a scan that starts from scratch (default)
-    max_flows: 200 # capture samples per digest (default)
+    max_flows: 200 # capture samples per digest, after dedup (default)
     max_digest_tokens: 8000 # prompt ceiling per scan (default)
     auto_revoke: true # revoke condemned runtime grants (default)
     dedup_samples: true # collapse repeated flow shapes (default)
@@ -60,7 +62,7 @@ agents:
 
 Every key's accepted values are in the [Configuration Reference](../reference/configuration.md#5-agents-decider--watcher). The watcher requires `domains` allowlist mode.
 
-`max_digest_tokens` is the setting that caps spend whatever the traffic volume. Each scan's prompt is trimmed to fit it; about one scan in twenty is a "full-fidelity" scan with four times the budget, so a cage cannot learn which traffic always falls outside the trimmed digest.
+`max_digest_tokens` is the setting that caps spend whatever the traffic volume. The whole digest is trimmed to fit it, not only the capture samples; about one scan in twenty is a "full-fidelity" scan with four times the budget, so a cage cannot learn which traffic always falls outside the trimmed digest.
 
 ---
 
@@ -77,10 +79,19 @@ Alongside them, every digest lists the cage's baseline and its live runtime gran
 ### Secret hygiene
 The digest never carries a real secret value. Body excerpts come only from the capture's placeholder view, the values of sensitive headers (`Authorization`, cookies, API-key headers) are replaced by name, and the capture itself holds placeholders only. Everything in the digest is treated as untrusted data; the operator's `context` is the only trusted free text in the prompt.
 
-### Fail closed
-An error, a timeout, a missing tool call or a malformed verdict is a **recorded failed scan**, never an all-clear and never a revocation. The evidence of a failed scan is not lost: the drained audit records go back to the front of the ring and the capture offset is not advanced, so the next scan sees the same window plus anything newer. Repeated failures produce a finding on the first failure and every tenth after it.
+### What the cage cannot do to the digest
+Everything in the digest is recorded from the cage's own traffic, so the cage decides what the watcher has to read. Three limits keep it from deciding what the watcher gets to see:
 
-Each scan draws its own random seed for the choices that shape the digest (excerpt windows, tie-breaks, which samples survive the budget), so a cage cannot shape its traffic to sit just past a fixed boundary. The seed is recorded in `state.json`.
+- **Size.** Every string in the digest is cut to a fixed length and every aggregate map to a fixed number of keys, and `max_digest_tokens` bounds the whole digest. When the sections around the capture samples (policy events, the baseline, the per-host aggregates, grant provenance) would leave the samples less than a quarter of the budget, those sections are shortened first, newest policy events and commonest hosts kept, and a `digest_truncated` block tells the model which sections were shortened and by how much. The digest stays under its budget unless the budget is too small for the fixed framing, which the allowed minimum of 2000 tokens rules out.
+- **Sampling.** Capture lines are deduplicated before anything is cut, so 200 identical requests are one sample with `repeated: 200`, not 200 samples that push others out. When there are still more samples than `max_flows`, every distinct (host, method, path shape) group keeps at least one sample while the groups fit, and the rest of the room is filled by a random draw. With more groups than `max_flows`, a random `max_flows` of them are shown; the digest then carries a `capture_samples_capped` block and a `shape_groups_cut_by_max_flows` indicator, and the watcher records a `medium` finding without waiting for the model. Requests sent after the ones a cage wants hidden do not evict them.
+- **Volume.** The audit ring holds 5000 records. A cage that pushes more than that through it between two scans (blocked requests count) evicts the oldest; the watcher cannot recover them, and records a `low` "audit ring was saturated" finding and an `audit_ring_saturated` indicator so the eviction is not silent. The Policy API cannot be used for this: its audited routes are rate limited (see [Policy API](policy-api.md)).
+
+### Fail closed
+An error, a timeout, a missing tool call or a malformed verdict is a **recorded failed scan**, never an all-clear and never a revocation. The evidence of a failed scan is not lost at once: the drained audit records go back to the front of the ring and the capture offset is not advanced, so the next scan sees the same window plus anything newer. Repeated failures produce a `medium` finding on the first failure and every tenth after it.
+
+The retry is bounded. A window whose review fails **three times in a row** is dropped: its audit records are not queued again and the capture offset moves past its lines, so the next scan reviews fresh traffic instead of failing on the same window forever. The drop is recorded as a `high` finding, "watcher dropped unreviewed evidence after 3 failed scans", which names the counts and the busiest hosts of the dropped window, and a summary of it (`unreviewed_dropped_evidence`: counts, time span, hosts) is put in front of the model in the following digests until a review succeeds. Nothing is revoked on a drop. A provider outage or a missing API key looks the same as a window built to break the review, so during an outage this finding repeats every third scan; what the egress logged of a dropped window is still in the audit log (`agentcage cage audit`) and in `capture.jsonl` (`agentcage cage har`) for review by hand.
+
+Each scan draws its own random seed for the choices that shape the digest (excerpt windows, tie-breaks, which samples survive the `max_flows` cap and the budget), so a cage cannot shape its traffic to sit just past a fixed boundary. The seed is recorded in `state.json`.
 
 ---
 

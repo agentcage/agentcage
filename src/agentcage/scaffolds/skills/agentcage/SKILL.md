@@ -110,7 +110,7 @@ Responses:
 | `200` `status: already_allowed` | It was already covered. | Your failure was something else; read the actual error. |
 | `403` `status: denied` | The decider, or a hard rule, said no. `reason` explains why. | Do not reword and resubmit. Tell the user what was denied and why, and give them the operator command from section 4. |
 | `409` | Grant cap reached (32 live grants). | Give back grants you no longer need (section 3), or ask the operator. |
-| `429` | Rate limited (1 request per second, burst 5). | Wait a few seconds. Do not loop. |
+| `429` | Rate limited (1 request per second, burst 5; rejected requests count too). | Wait a few seconds. Do not loop. |
 | `503` | Decider unavailable. Fail-closed, so this is a deny. | Report it to the user and ask the operator. |
 | `400` | Bad domain syntax, missing `reason`, or the cage is not in allowlist mode. | Fix the request. If the mode is wrong, ask the operator. |
 

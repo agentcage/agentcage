@@ -132,7 +132,6 @@ fn tail_case(input: &Json) -> Json {
         max_catchup: u64::try_from(int(input.get("max_catchup"))).expect("u64"),
         line_cap: u64::try_from(int(input.get("line_cap"))).expect("u64"),
     };
-    let max_flows = usize::try_from(int(input.get("max_flows"))).expect("usize");
     let window = match input.get("window_seconds") {
         Some(Json::Int(i)) => f64::from(i32::try_from(*i).expect("small")),
         Some(Json::Float(f)) => *f,
@@ -162,7 +161,7 @@ fn tail_case(input: &Json) -> Json {
             "remove" => std::fs::remove_file(&cap).expect("remove"),
             "read" => {
                 let mut warnings = Vec::new();
-                let read = tail.read(now, window, max_flows, None, &mut |w| {
+                let read = tail.read(now, window, None, &mut |w| {
                     warnings.push(Json::string(w));
                 });
                 if step.get("commit") == Some(&Json::Bool(true)) {
@@ -233,6 +232,7 @@ fn compute(kind: &str, input: &Json) -> Json {
                     dedup: input.get("dedup") != Some(&Json::Bool(false)),
                     max_digest_tokens: input.get("max_digest_tokens").map_or(0, |v| int(Some(v))),
                     ring_saturated: input.get("ring_saturated") == Some(&Json::Bool(true)),
+                    dropped_evidence: None,
                 },
                 None,
             )

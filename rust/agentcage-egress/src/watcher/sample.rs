@@ -17,6 +17,18 @@ use super::coerce::{self, coerce_to_string, obj, str_or};
 /// Longest body excerpt, in code points.
 pub const BODY_EXCERPT_CHARS: usize = 512;
 
+/// Longest header name kept in a sample, in code points.
+pub const HEADER_NAME_CHARS: usize = 64;
+
+/// Longest header value kept in a sample, in code points.
+pub const HEADER_VALUE_CHARS: usize = 256;
+
+/// Longest method kept in a sample, in code points.
+pub const METHOD_CHARS: usize = 32;
+
+/// Longest host kept in a sample, in code points (a hostname's limit).
+pub const HOST_CHARS: usize = 253;
+
 /// Header names whose values never ride the digest, whatever the
 /// perspective. Name-matched, case-insensitive, no substring surprises.
 pub const SENSITIVE_HEADERS: [&str; 11] = [
@@ -33,7 +45,8 @@ pub const SENSITIVE_HEADERS: [&str; 11] = [
     "private-token",
 ];
 
-/// Keep header names always, values only for non-sensitive names.
+/// Keep header names always, values only for non-sensitive names, both
+/// cut to a fixed length (a response header is the remote server's text).
 ///
 /// `headers` is the capture's `[[name, value], …]`; items that are not a
 /// list of at least two elements are skipped.
@@ -50,8 +63,9 @@ pub fn redact_headers(headers: Option<&Json>) -> Vec<Json> {
                 let value = if SENSITIVE_HEADERS.contains(&name.to_lowercase().as_str()) {
                     "[redacted]".to_owned()
                 } else {
-                    coerce_to_string(&pair[1])
+                    coerce::prefix(&coerce_to_string(&pair[1]), HEADER_VALUE_CHARS)
                 };
+                let name = coerce::prefix(&name, HEADER_NAME_CHARS);
                 Some(Json::Array(vec![Json::Str(name), Json::Str(value)]))
             }
             _ => None,
@@ -218,11 +232,11 @@ pub fn sample_capture(entry: &Json, host_hint: &str, mut rng: Option<&mut ScanRn
     let method = match coerce::truthy(entry.get("method"))
         .or_else(|| coerce::truthy(in_req.get("method")))
     {
-        Some(v) => coerce_to_string(v),
+        Some(v) => coerce::prefix(&coerce_to_string(v), METHOD_CHARS),
         None => String::new(),
     };
     let host = match coerce::truthy(entry.get("host")) {
-        Some(v) => coerce_to_string(v),
+        Some(v) => coerce::prefix(&coerce_to_string(v), HOST_CHARS),
         None => host_hint.to_owned(),
     };
     let inspectors: Vec<Json> = match entry.get("inspectors") {
