@@ -2898,7 +2898,9 @@ async fn a_blocklisted_sni_is_blocked_when_the_request_names_only_an_address() {
     let root = test_root();
     let up = mock(Kind::Tls(&[b"http/1.1"]), &root).await;
     // HTTP/1.0 without `Host`: the request host stays the destination
-    // address, and the upstream handshake would carry the client's SNI.
+    // address. The SNI/Host rule (step 4) refuses an SNI that is not that
+    // address before the blocklist's own look at the SNI is reached, so
+    // the name is refused either way and nothing is dialled.
     let no_host = |eg: &Egress, sni: &'static str| {
         let (transparent, ca) = (eg.transparent, eg.ca.clone());
         async move {
@@ -2915,7 +2917,7 @@ async fn a_blocklisted_sni_is_blocked_when_the_request_names_only_an_address() {
         let (head, body) = no_host(&eg, sni).await;
         assert!(head.starts_with("HTTP/1.1 403"), "{sni}: {head}");
         assert!(
-            body.contains("domain in blocklist: localhost\""),
+            body.contains("SNI/Host header mismatch") && body.contains("has no Host header"),
             "{sni}: {body}"
         );
     }
@@ -2923,12 +2925,225 @@ async fn a_blocklisted_sni_is_blocked_when_the_request_names_only_an_address() {
     assert_eq!(up.accepted.load(Ordering::SeqCst), 0);
     assert_eq!(audit.text().matches("\"decision\": \"blocked\"").count(), 2);
 
-    // An SNI the list does not name is not affected.
+    // An SNI the list does not name is held to the same rule: it does
+    // not name the address the request goes to.
     let (handler, _) = pipeline_policy(
         "domains:\n  block: [other.example]\nrate_limit:\n  requests_per_second: 0\n",
     );
     let eg = egress(handler, &root, vec![], 1 << 20, None).await;
     *eg.original_dst.lock().unwrap() = up.addr;
-    let (head, _) = no_host(&eg, "localhost").await;
+    let (head, body) = no_host(&eg, "localhost").await;
+    assert!(head.starts_with("HTTP/1.1 403"), "{head}");
+    assert!(body.contains("SNI/Host header mismatch"), "{body}");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(up.accepted.load(Ordering::SeqCst), 0);
+}
+
+// ── SNI and the effective host (the real pipeline) ───────────
+
+/// A TLS upstream, and the pipeline (allowing and injecting to
+/// `localhost` only) in front of it.
+async fn sni_setup(alpn: &'static [&'static [u8]]) -> (Mock, Egress, Sink) {
+    let root = test_root();
+    let up = mock(Kind::Tls(alpn), &root).await;
+    let (handler, audit, _) = pipeline(true, false);
+    let eg = egress(handler, &root, vec![up.addr.port()], 1 << 20, None).await;
+    (up, eg, audit)
+}
+
+/// A request with the secret placeholder and no `Host` header.
+fn hostless(version: &str) -> Vec<u8> {
+    format!("GET /x {version}\r\nAuthorization: Bearer {PLACEHOLDER}\r\n\r\n").into_bytes()
+}
+
+fn assert_sni_refused(head: &str, body: &[u8], up: &Mock, audit: &Sink) {
+    assert!(head.starts_with("HTTP/1.1 403"), "{head}");
+    let body = String::from_utf8_lossy(body);
+    assert!(body.contains("SNI/Host header mismatch"), "{body}");
+    let audit = audit.text();
+    assert!(audit.contains("sni-host mismatch"), "{audit}");
+    assert!(!audit.contains("secrets_injected"), "{audit}");
+    assert_eq!(
+        up.accepted.load(Ordering::SeqCst),
+        0,
+        "nothing is dialled for a refused request"
+    );
+}
+
+#[tokio::test]
+async fn a_tunnel_whose_sni_is_not_its_target_is_refused_without_a_host_header() {
+    // CONNECT to the allowed host, a ClientHello naming another one and a
+    // request with no Host header: the gates would see the CONNECT target
+    // while the upstream handshake used the client's SNI.
+    for version in ["HTTP/1.0", "HTTP/1.1"] {
+        let (up, eg, audit) = sni_setup(&[b"http/1.1"]).await;
+        let target = format!("localhost:{}", up.addr.port());
+        let (_, tunnel) = connect(eg.regular, &target).await;
+        let mut tls = client_tls(&eg.ca, &[b"http/1.1"])
+            .connect(sn("evil.test"), tunnel)
+            .await
+            .unwrap();
+        let (head, body) = roundtrip(&mut tls, &hostless(version)).await;
+        assert_sni_refused(&head, &body, &up, &audit);
+    }
+}
+
+#[tokio::test]
+async fn a_host_less_request_goes_upstream_under_the_authorised_name() {
+    for version in ["HTTP/1.0", "HTTP/1.1"] {
+        let (up, eg, audit) = sni_setup(&[b"http/1.1"]).await;
+        let port = up.addr.port();
+        let (_, tunnel) = connect(eg.regular, &format!("localhost:{port}")).await;
+        let mut tls = client_tls(&eg.ca, &[b"http/1.1"])
+            .connect(sn("LOCALHOST"), tunnel)
+            .await
+            .unwrap();
+        let (head, body) = if version == "HTTP/1.0" {
+            // An HTTP/1.0 client gets the streamed body until close.
+            tls.write_all(&hostless(version)).await.unwrap();
+            let mut all = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_secs(10), tls.read_to_end(&mut all))
+                .await
+                .expect("response in time");
+            let end = find(&all, b"\r\n\r\n").expect("a head") + 4;
+            let body = all.split_off(end);
+            (String::from_utf8_lossy(&all).into_owned(), body)
+        } else {
+            roundtrip(&mut tls, &hostless(version)).await
+        };
+        assert!(head.starts_with("HTTP/1.1 200"), "{version}: {head}");
+        // The mock echoes the request head it received: the egress named
+        // the authorised host, after the headers the client sent.
+        let echo = String::from_utf8_lossy(&body);
+        assert!(
+            echo.contains(&format!("\r\nHost: localhost:{port}\r\n\r\n")),
+            "{version}: {head}{echo}"
+        );
+        let audit = audit.text();
+        assert!(audit.contains("secrets_injected"), "{audit}");
+    }
+}
+
+#[tokio::test]
+async fn an_h2_request_without_an_authority_is_held_to_the_sni_rule() {
+    async fn get(io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static) -> (u16, String) {
+        let (sender, conn) = h2::client::handshake(io).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let mut sender = sender.ready().await.unwrap();
+        // A path-only target: no `:authority` (and so no Host).
+        let req = http::Request::builder()
+            .uri("/x")
+            .header("authorization", format!("Bearer {PLACEHOLDER}"))
+            .body(())
+            .unwrap();
+        let (resp, _) = sender.send_request(req, true).unwrap();
+        let resp = resp.await.unwrap();
+        let status = resp.status().as_u16();
+        let mut recv = resp.into_body();
+        let mut data = Vec::new();
+        while let Some(Ok(chunk)) = recv.data().await {
+            let _ = recv.flow_control().release_capacity(chunk.len());
+            data.extend_from_slice(&chunk);
+        }
+        (status, String::from_utf8_lossy(&data).into_owned())
+    }
+
+    // The SNI names another host than the CONNECT target.
+    let (up, eg, audit) = sni_setup(&[b"h2"]).await;
+    let port = up.addr.port();
+    let (_, tunnel) = connect(eg.regular, &format!("localhost:{port}")).await;
+    let tls = client_tls(&eg.ca, &[b"h2"])
+        .connect(sn("evil.test"), tunnel)
+        .await
+        .unwrap();
+    let (status, body) = get(tls).await;
+    assert_eq!(status, 403, "{body}");
+    assert!(body.contains("SNI/Host header mismatch"), "{body}");
+    let audit = audit.text();
+    assert!(audit.contains("sni-host mismatch"), "{audit}");
+    assert_eq!(up.accepted.load(Ordering::SeqCst), 0);
+
+    // The SNI names the target: forwarded, with the target as authority.
+    let (up, eg, _) = sni_setup(&[b"h2"]).await;
+    let port = up.addr.port();
+    let (_, tunnel) = connect(eg.regular, &format!("localhost:{port}")).await;
+    let tls = client_tls(&eg.ca, &[b"h2"])
+        .connect(sn("localhost"), tunnel)
+        .await
+        .unwrap();
+    let (status, body) = get(tls).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body.contains(&format!("h2 authority=localhost:{port}\n")),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn the_transparent_listener_holds_the_sni_to_the_effective_host() {
+    // SNI and no Host: the request would go to the original destination
+    // address, which the SNI does not name.
+    let (up, eg, audit) = sni_setup(&[b"http/1.1"]).await;
+    let port = up.addr.port();
+    *eg.original_dst.lock().unwrap() = up.addr;
+    let tcp = TcpStream::connect(eg.transparent).await.unwrap();
+    let mut tls = client_tls(&eg.ca, &[])
+        .connect(sn("localhost"), tcp)
+        .await
+        .unwrap();
+    let (head, body) = roundtrip(&mut tls, &hostless("HTTP/1.0")).await;
+    assert_sni_refused(&head, &body, &up, &audit);
+
+    // SNI and another Host name: refused as before.
+    let tcp = TcpStream::connect(eg.transparent).await.unwrap();
+    let mut tls = client_tls(&eg.ca, &[])
+        .connect(sn("evil.test"), tcp)
+        .await
+        .unwrap();
+    let (head, body) = roundtrip(
+        &mut tls,
+        format!("GET /x HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n").as_bytes(),
+    )
+    .await;
+    assert_sni_refused(&head, &body, &up, &audit);
+
+    // No SNI and no Host: nothing to compare, and the destination address
+    // goes to the gates like any other host (it is not allowlisted here).
+    let (up, eg, audit) = sni_setup(&[b"http/1.1"]).await;
+    *eg.original_dst.lock().unwrap() = up.addr;
+    let tcp = TcpStream::connect(eg.transparent).await.unwrap();
+    let mut tls = client_tls(&eg.ca, &[])
+        .connect(sn("127.0.0.1"), tcp)
+        .await
+        .unwrap();
+    let (head, _) = roundtrip(&mut tls, &hostless("HTTP/1.0")).await;
+    assert!(head.starts_with("HTTP/1.1 403"), "{head}");
+    let audit = audit.text();
+    assert!(!audit.contains("sni-host mismatch"), "{audit}");
+    assert_eq!(up.accepted.load(Ordering::SeqCst), 0);
+
+    // SNI and a matching Host (case and a trailing dot aside): forwarded
+    // to the name, with the secret.
+    let (up, eg, audit) = sni_setup(&[b"http/1.1"]).await;
+    let port = up.addr.port();
+    *eg.original_dst.lock().unwrap() = up.addr;
+    let tcp = TcpStream::connect(eg.transparent).await.unwrap();
+    let mut tls = client_tls(&eg.ca, &[])
+        .connect(sn("localhost"), tcp)
+        .await
+        .unwrap();
+    let (head, _) = roundtrip(
+        &mut tls,
+        format!(
+            "GET /x HTTP/1.1\r\nHost: LocalHost:{port}\r\nAuthorization: Bearer {PLACEHOLDER}\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await;
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let audit = audit.text();
+    assert!(audit.contains("secrets_injected"), "{audit}");
+    assert_eq!(up.accepted.load(Ordering::SeqCst), 1);
 }

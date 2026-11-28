@@ -822,6 +822,18 @@ pub fn canonical_host(host: &str) -> Option<String> {
         .then(|| name.to_ascii_lowercase())
 }
 
+/// The host an outbound request goes to once [`retarget_to_host`] has run:
+/// the name in its `Host` header (the port dropped) or, with no `Host`
+/// header, the destination it already has. The gates, the audit record
+/// and the upstream TLS identity all use this one name.
+#[must_use]
+pub fn effective_host(req: &Request) -> String {
+    match req.host_header() {
+        Some(header) => parse_authority(&header).0,
+        None => req.host.clone(),
+    }
+}
+
 /// Re-target an outbound request to the name in its `Host` header, keeping
 /// the destination port (a port in the header is ignored), and rewrite an
 /// existing `Host` header to `host[:port]` to match — what setting the
@@ -829,10 +841,10 @@ pub fn canonical_host(host: &str) -> Option<String> {
 /// `Host` names the destination already is left alone. Returns whether
 /// the host changed.
 pub fn retarget_to_host(req: &mut Request) -> bool {
-    let Some(header) = req.host_header() else {
+    if req.host_header().is_none() {
         return false;
-    };
-    let (name, _) = parse_authority(&header);
+    }
+    let name = effective_host(req);
     if name == req.host {
         return false;
     }
@@ -1046,6 +1058,21 @@ mod tests {
         retarget_to_host(&mut req);
         assert_eq!(req.headers.get("host").as_deref(), Some("example.com:8443"));
         assert!(!retarget_to_host(&mut req), "already there");
+    }
+
+    #[test]
+    fn the_effective_host_is_the_host_name_or_else_the_destination() {
+        let mut req = Request {
+            scheme: "https".into(),
+            host: "192.0.2.1".into(),
+            port: 443,
+            ..Request::default()
+        };
+        assert_eq!(effective_host(&req), "192.0.2.1", "no Host header");
+        req.headers.add("Host", "Example.com:9999");
+        assert_eq!(effective_host(&req), "Example.com");
+        retarget_to_host(&mut req);
+        assert_eq!(effective_host(&req), req.host);
     }
 
     #[test]

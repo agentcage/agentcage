@@ -123,7 +123,19 @@ Because the CA is per cage and generated in place, an image that copies the CA i
 The egress verifies every upstream certificate against the Mozilla root store compiled into the binary (`webpki-roots`), with the hostname checked. There is no option to skip verification. Both sides negotiate HTTP/2 or HTTP/1.1 by ALPN, independently: an HTTP/2 client can reach an HTTP/1.1 upstream and the other way round. Both sides resume TLS sessions, so a client that reconnects to the same name, or the egress reconnecting to a host it talked to recently, skips the full handshake.
 
 ### C. Strict SNI ↔ Host matching
-To stop domain fronting (an allowlisted name in the SNI, another host in the `Host` header), the egress requires the TLS SNI and the HTTP `Host` to be the same name (case and a trailing dot ignored, the port in `Host` ignored). A mismatch is a `403`.
+To stop domain fronting (an allowlisted name in the SNI, another host in the `Host` header), the egress requires the TLS SNI and the HTTP `Host` (the `:authority` in HTTP/2) to be the same name (case and a trailing dot ignored, the port in `Host` ignored). A mismatch is a `403`.
+
+A request with no `Host` header is held to the same rule. Its host is then the destination the connection already has, and the SNI must name that:
+
+| Listener | SNI | `Host` | The request's host | Result |
+| :-- | :-- | :-- | :-- | :-- |
+| Forward proxy (`CONNECT`) or transparent | sent | sent | the `Host` name | forwarded if the SNI equals it, otherwise `403` |
+| Forward proxy (`CONNECT`) | sent | none | the `CONNECT` target | forwarded if the SNI equals it, otherwise `403` |
+| Transparent | sent | none | the original destination address | `403`: an SNI never names an address |
+| Either | none | sent | the `Host` name | forwarded; there is no SNI to compare |
+| Either | none | none | the `CONNECT` target or the original destination address | forwarded; there is no SNI to compare |
+
+"Forwarded" means on to the allowlist and the other gates, which see the request's host from the table. The same host is the SNI the egress sends upstream and the name it verifies the upstream certificate against; the client's SNI is never used for either. A request that reaches an upstream without a `Host` header gets one naming that host (`Host: <host>[:port]`, added after the headers the client sent), so the upstream cannot pick a virtual host from anything the egress did not check.
 
 **One spelling of the request host.** After that check, the request host is put in one spelling: ASCII-lowercased and with trailing dots stripped. Every gate that follows uses that value: the rate-limit bucket, the peer guard's poison list, the domain allowlist or blocklist and the other inspectors, secret-injection matching, the upstream connection (its SNI and certificate name included) and the audit record. `Example.COM.` and `example.com` are therefore one host to all of them. A host that is neither an IP literal nor a DNS name of ASCII letters, digits, `-` and `_` is refused with a `400` and a `blocked` record rather than case-folded; an internationalised name arrives as punycode, which passes. The `Host` header itself is forwarded as the client wrote it. In blocklist mode, a TLS request that names only an address (no `Host` header) also has its SNI checked against the blocklist.
 
@@ -139,7 +151,7 @@ A host that is reachable **only** because of a runtime grant (no baseline entry 
 | Listener | Port | Used for |
 | :-- | :-- | :-- |
 | Forward proxy | `<egress-ip>:8080` | `CONNECT host:port` and absolute-form HTTP from clients that honour `HTTP(S)_PROXY`. Targets are limited to the inspected ports; any other port is a `403` and a `blocked` record. |
-| Transparent | `:8443` | Everything iptables redirects from an inspected port. The original destination comes from `SO_ORIGINAL_DST`; the upstream is re-targeted to the SNI/`Host` name, not the original IP. |
+| Transparent | `:8443` | Everything iptables redirects from an inspected port. The original destination comes from `SO_ORIGINAL_DST`; the upstream is re-targeted to the `Host` name (which the SNI must equal), not the original IP. |
 | Reverse | one per `container.ports` entry | Inbound connections to a port the cage publishes. The client's forwarding headers (`X-Forwarded-*`, `X-Real-IP`, `Forwarded`) are stripped, and an `Origin` header is rewritten to `<scheme>://<Host>` so the workload's own origin check accepts it. The domain inspector does not apply to inbound traffic; the other inspectors do. |
 
 On the transparent listener and inside a `CONNECT` tunnel the egress peeks at the first bytes:

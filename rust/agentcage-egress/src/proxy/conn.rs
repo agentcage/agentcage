@@ -96,16 +96,27 @@ fn strip_h2c(req: &mut Request) {
     }
 }
 
-/// The SNI an upstream TLS connection carries: the client's own SNI when
-/// the request still goes to the address the client connected to,
-/// otherwise the (re-targeted) host name.
-fn upstream_sni(conn: &ConnInfo, req: &Request) -> Option<String> {
-    if req.scheme != "https" {
-        return None;
-    }
-    match &conn.server_addr {
-        Some(addr) if addr.host == req.host => conn.sni.clone().or_else(|| Some(req.host.clone())),
-        _ => Some(req.host.clone()),
+/// The SNI an upstream TLS connection carries, which is also the name its
+/// certificate is verified against: always the request's host, the one
+/// the handler authorised. The client's own SNI is never used. A client
+/// picks it freely, and a request with no `Host` header would otherwise
+/// go out under whatever name the client put in its `ClientHello`.
+fn upstream_sni(req: &Request) -> Option<String> {
+    (req.scheme == "https").then(|| req.host.clone())
+}
+
+/// Give an outbound request that has no `Host` header one that names the
+/// host it was authorised for, so an upstream never picks a virtual host
+/// from anything else (the TLS SNI, a default site). The headers the
+/// client sent stay as they are, and a request going to the cage (a
+/// reverse listener) is not touched.
+fn ensure_host_header(conn: &ConnInfo, req: &mut Request) {
+    if conn.direction() == super::Direction::Outbound
+        && !req.host.is_empty()
+        && !req.headers.contains("host")
+    {
+        let value = super::host_port(&req.scheme, &req.host, req.port);
+        req.headers.add("Host", value);
     }
 }
 
@@ -279,6 +290,7 @@ pub(crate) async fn exchange<H: FlowHandler>(
         // relay does not implement must not be negotiated.
         req.headers.remove("sec-websocket-extensions");
     }
+    ensure_host_header(conn, &mut req);
     let max = shared.settings.load().max_body;
     let tls = req.scheme == "https";
     let offers: Vec<Vec<u8>> = if !tls || !conn.tls {
@@ -294,8 +306,9 @@ pub(crate) async fn exchange<H: FlowHandler>(
         tls,
         host: req.host.clone(),
         port: req.port,
-        // In the host's spelling, whichever of the two it came from.
-        sni: upstream_sni(conn, &req).map(|sni| super::canonical_host(&sni).unwrap_or(sni)),
+        // In the host's spelling (a handler other than the pipeline may
+        // not have canonicalised it).
+        sni: upstream_sni(&req).map(|sni| super::canonical_host(&sni).unwrap_or(sni)),
         alpn: offers,
         epoch: handler.upstream_epoch(),
     };
@@ -1208,7 +1221,77 @@ async fn connect_tunnel<H: FlowHandler>(
 
 #[cfg(test)]
 mod tests {
-    use super::absolute_form;
+    use super::{
+        ConnInfo, ListenerKind, ServerAddr, absolute_form, ensure_host_header, upstream_sni,
+    };
+    use crate::message::Request;
+
+    fn tunnel(listener: ListenerKind, sni: &str) -> ConnInfo {
+        ConnInfo {
+            id: 1,
+            listener,
+            client_addr: "127.0.0.1:1".parse().unwrap(),
+            local_addr: "127.0.0.1:2".parse().unwrap(),
+            server_addr: Some(ServerAddr {
+                host: "allowed.example".into(),
+                port: 443,
+            }),
+            via_connect: true,
+            sni: Some(sni.into()),
+            tls: true,
+            alpn: None,
+        }
+    }
+
+    fn request(scheme: &str, port: u16) -> Request {
+        Request {
+            scheme: scheme.into(),
+            host: "allowed.example".into(),
+            port,
+            ..Request::default()
+        }
+    }
+
+    #[test]
+    fn the_upstream_tls_name_is_the_request_host_never_the_client_sni() {
+        // The request still goes to the CONNECT target and the client's
+        // ClientHello named somewhere else.
+        let req = request("https", 443);
+        assert_eq!(upstream_sni(&req).as_deref(), Some("allowed.example"));
+        assert_eq!(upstream_sni(&request("http", 80)), None);
+    }
+
+    #[test]
+    fn an_outbound_request_without_a_host_header_gets_the_authorised_one() {
+        let conn = tunnel(ListenerKind::Regular, "attacker.example");
+        let mut req = request("https", 443);
+        req.headers.add("X-First", "1");
+        ensure_host_header(&conn, &mut req);
+        assert_eq!(
+            req.headers.to_strings(),
+            [
+                ("X-First".to_string(), "1".to_string()),
+                ("Host".to_string(), "allowed.example".to_string()),
+            ],
+            "appended; what the client sent is untouched"
+        );
+        // A non-default port is named, and a Host the client sent stays.
+        let mut req = request("https", 8443);
+        ensure_host_header(&conn, &mut req);
+        assert_eq!(
+            req.headers.get("host").as_deref(),
+            Some("allowed.example:8443")
+        );
+        let mut req = request("https", 443);
+        req.headers.add("hOsT", "allowed.example");
+        ensure_host_header(&conn, &mut req);
+        assert_eq!(req.headers.0.len(), 1);
+        assert_eq!(req.headers.0[0].0, b"hOsT");
+        // Inbound requests go to the cage as they came.
+        let mut req = request("http", 8080);
+        ensure_host_header(&tunnel(ListenerKind::Reverse, ""), &mut req);
+        assert!(!req.headers.contains("host"));
+    }
 
     #[test]
     fn only_a_leading_scheme_makes_a_target_absolute() {

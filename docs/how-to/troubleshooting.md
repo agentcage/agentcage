@@ -173,8 +173,8 @@ Every response the egress generates itself is JSON: `{"blocked": <bool>, "reason
 - **Solution**: Add the port to `ports.tcp.allow` (inspected), or to both `allow` and `passthrough` and exclude the host from the proxy with `NO_PROXY` (uninspected).
 
 #### Symptom: `403` "SNI/Host header mismatch"
-- **Cause**: The TLS SNI and the HTTP `Host` header name different hosts, which is how domain fronting works.
-- **Solution**: Make the client send the same name in both. Clients that set `Host` by hand to a different name are refused by design.
+- **Cause**: The TLS SNI and the HTTP `Host` header name different hosts, which is how domain fronting works. A request with no `Host` header at all (HTTP/1.0, or HTTP/2 without `:authority`) is refused the same way when the SNI is not the host it was connecting to; the reason then says "the request has no Host header".
+- **Solution**: Make the client send the same name in both. Clients that set `Host` by hand to a different name are refused by design. A client that sends an SNI but no `Host` header through the transparent path (no `HTTPS_PROXY`) must send a `Host` header.
 
 #### Symptom: A download or stream stops partway, with no error response
 - **Cause**: The upstream failed after the response had started, or a streamed body turned out to be corrupt at its end. The egress cuts the client off (HTTP/1.1 closes the connection, HTTP/2 resets the stream) so a truncated transfer never looks complete. With secrets to redact, a single run of more than 16 MiB without a separator (a huge base64 blob, for instance) is also aborted rather than relayed unredacted.
