@@ -136,6 +136,17 @@ if ! wait_ready "$BASE" 300; then
   print_results; exit 1
 fi
 
+# The gateway's PID inside the cage: the child of entrypoint.sh, which is
+# tini's child. Not looked up by name, because upstream keeps changing it:
+# "openclaw", then "openclaw-gateway", and since the 2026-12 images the
+# plain `node openclaw.mjs gateway ...`. A name pattern also matches CLI
+# calls (`openclaw health` is titled "openclaw"), and signalling one of
+# those looks like a gateway that ignores the signal.
+gateway_pid() {
+  podman exec "${CAGE}-cage" sh -c \
+    'shell=$(pgrep -o -P 1 -f entrypoint.sh) && pgrep -o -P "$shell"' 2>/dev/null || true
+}
+
 # ── Assertions ──────────────────────────────────────────────────────
 
 # 8.1: gateway serves the OpenClaw Control UI unauthenticated.
@@ -204,8 +215,7 @@ else
 fi
 
 # 8.4: self-restart on SIGUSR2 (log-line witness + readiness probe).
-# Openclaw 2026.5+ runs as a single retitled process — "openclaw" until
-# the 2026-07 images, "openclaw-gateway" since — and handles the restart
+# Openclaw 2026.5+ runs as a single process and handles the restart
 # signal with an in-process restart in containers (deliberate — keeps
 # PID 1 alive). The PID never changes; the gateway tears down its server,
 # reinitializes, and starts listening again.
@@ -218,24 +228,23 @@ fi
 # attaches the V8 inspector and the gateway never restarts, which is
 # exactly how this canary failed when 2026.9.6 shipped.
 #
-# We witness the restart via two things that must both hold: openclaw
+# We witness the restart via three things that must all hold: openclaw
 # logs "received SIGUSR2; restarting" (proves the signal landed AND the
-# restart was authorized — see isRestartEnabled in commands.flags), and
-# the gateway becomes ready again on the same port. commands.restart
+# restart was authorized — see isRestartEnabled in commands.flags),
+# the gateway becomes ready again on the same port, and its PID is still
+# the same. commands.restart
 # still gates that authorization and still defaults to true unless the
 # config explicitly sets it false, so no scaffold change is needed.
 e2e_timer_start
-# `pgrep` exits 1 on no-match — wrap in `|| true` so `set -e` doesn't
-# kill the phase before we can report 8.4 as a failure.
-OPENCLAW_PID=$(podman exec "${CAGE}-cage" pgrep -f '^openclaw($|-gateway)' 2>/dev/null | head -1 || true)
+OPENCLAW_PID=$(gateway_pid)
 if [ -z "$OPENCLAW_PID" ]; then
-  e2e_fail "8.4" "self-restart SIGUSR2" "could not find openclaw process before signal"
+  e2e_fail "8.4" "self-restart SIGUSR2" "could not find the gateway process before the signal"
 else
   # Capture the current log size so we only inspect lines emitted after
   # the signal. Avoids matching a "received SIGUSR2" from an earlier
   # restart in the same container.
   LOG_BEFORE=$(podman logs "${CAGE}-cage" 2>&1 | wc -l | tr -d ' ')
-  podman exec "${CAGE}-cage" pkill -USR2 -f '^openclaw($|-gateway)' 2>/dev/null || true
+  podman exec "${CAGE}-cage" kill -USR2 "$OPENCLAW_PID" 2>/dev/null || true
   RESTART_LOGGED=""
   # 60s, not 30s: upstream RESTART_COOLDOWN_MS is 30_000ms. It is skipped
   # for a process's first restart, but if anything during gateway boot
@@ -257,6 +266,9 @@ else
       "openclaw did not log 'received SIGUSR2; restarting' within 60s (signal lost, commands.restart=false, or upstream moved the restart signal again)"
   elif ! wait_ready "$BASE/" 60; then
     e2e_fail "8.4" "self-restart SIGUSR2" "gateway did not recover after in-process restart"
+  elif [ "$(gateway_pid)" != "$OPENCLAW_PID" ]; then
+    e2e_fail "8.4" "self-restart SIGUSR2" \
+      "gateway PID changed from $OPENCLAW_PID to '$(gateway_pid)': it exited instead of restarting in-process"
   else
     e2e_pass "8.4" "self-restart SIGUSR2 (in-process; PID $OPENCLAW_PID held)"
   fi
@@ -432,14 +444,21 @@ fi
 # reclaimed. The cage hostname is now the cage name.
 e2e_timer_start
 cage_hostname=$(podman exec "${CAGE}-cage" cat /proc/sys/kernel/hostname 2>/dev/null || true)
+OPENCLAW_PID=$(gateway_pid)
 if [ "$cage_hostname" != "$CAGE" ]; then
   e2e_fail "8.11" "gateway restarts cleanly after SIGKILL" \
     "cage hostname is '$cage_hostname', expected the cage name '$CAGE'"
+elif [ -z "$OPENCLAW_PID" ]; then
+  e2e_fail "8.11" "gateway restarts cleanly after SIGKILL" \
+    "could not find the gateway process before the signal"
 else
   KILL_SINCE=$(date '+%Y-%m-%d %H:%M:%S')
   # tini forwards nothing for SIGKILL; killing the gateway ends the
   # container non-zero and the unit's Restart=on-failure brings it back.
-  podman exec "${CAGE}-cage" pkill -KILL -f '^openclaw($|-gateway)' 2>/dev/null || true
+  # The unit's container is a new one each time, so its ID witnesses the
+  # restart: a gateway that was never killed is "ready" as well.
+  KILL_ID=$(podman inspect --format '{{.Id}}' "${CAGE}-cage" 2>/dev/null || true)
+  podman exec "${CAGE}-cage" kill -KILL "$OPENCLAW_PID" 2>/dev/null || true
   # Wait for the old gateway to stop answering before polling for the
   # new one, so a probe that lands before the kill does not pass.
   for _ in $(seq 1 20); do
@@ -447,7 +466,12 @@ else
     sleep 1
   done
   if wait_ready "$BASE/" 120; then
-    e2e_pass "8.11" "gateway restarts cleanly after SIGKILL (owner lease reclaimed)"
+    if [ "$(podman inspect --format '{{.Id}}' "${CAGE}-cage" 2>/dev/null)" = "$KILL_ID" ]; then
+      e2e_fail "8.11" "gateway restarts cleanly after SIGKILL" \
+        "the container is still the one from before the kill"
+    else
+      e2e_pass "8.11" "gateway restarts cleanly after SIGKILL (owner lease reclaimed)"
+    fi
   else
     lease_log=$(journalctl --user -u "${CAGE}-cage" --since "$KILL_SINCE" --no-pager 2>/dev/null \
       | grep -c 'owner lease is still active' || true)
