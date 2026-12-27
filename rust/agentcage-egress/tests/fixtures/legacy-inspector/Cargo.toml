@@ -15,7 +15,7 @@ crate-type = ["cdylib", "rlib"]
 # Bindings straight from the frozen 1.0.0 WIT in `wit/`, not through the
 # SDK (which follows the live world): the component this builds has the
 # exports a 1.0.0 plugin has, and no `phases`.
-wit-bindgen = { version = "0.62", default-features = false, features = ["macros", "realloc"] }
+wit-bindgen = { version = "0.64", default-features = false, features = ["macros", "realloc"] }
 
 # The workspace's rust lints are spelled out rather than inherited: the
 # bindings `wit-bindgen` generates are FFI glue, so `unsafe_code` has to

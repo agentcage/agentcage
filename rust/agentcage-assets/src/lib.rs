@@ -169,8 +169,18 @@ pub fn assets_digest() -> String {
         );
         digest.update(file.bytes);
     }
-    let hex = format!("{:x}", digest.finalize());
-    hex[..16].to_owned()
+    let mut hex = hex(&digest.finalize());
+    hex.truncate(16);
+    hex
+}
+
+/// Lowercase hex, two digits per byte.
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut out, byte| {
+        let _ = write!(out, "{byte:02x}");
+        out
+    })
 }
 
 #[cfg(test)]

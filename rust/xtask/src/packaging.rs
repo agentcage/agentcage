@@ -22,6 +22,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 /// The GitHub repository releases are published from.
 const REPO: &str = "agentcage/agentcage";
@@ -62,13 +63,20 @@ fn checksums_from_dist(
 
 /// Checksums read straight off the published release.
 fn checksums_from_release(version: &str) -> Result<BTreeMap<&'static str, String>, String> {
+    #[expect(deprecated, reason = "ring on purpose: deny.toml bans aws-lc-rs")]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let tls = ureq::tls::TlsConfig::builder()
+        .unversioned_rustls_crypto_provider(provider)
+        .build();
+    let agent: ureq::Agent = ureq::Agent::config_builder().tls_config(tls).build().into();
     let mut sums = BTreeMap::new();
     for target in TARGETS {
         let url = format!(
             "https://github.com/{REPO}/releases/download/v{version}/{}.sha256",
             asset(version, target)
         );
-        let text = ureq::get(&url)
+        let text = agent
+            .get(&url)
             .call()
             .and_then(|mut response| response.body_mut().read_to_string())
             .map_err(|e| format!("could not read {url}: {e}"))?;

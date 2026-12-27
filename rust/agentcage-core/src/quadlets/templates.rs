@@ -63,7 +63,8 @@
 
 use std::sync::OnceLock;
 
-use minijinja::value::{Value, ValueKind, from_args};
+use minijinja::syntax::SyntaxConfig;
+use minijinja::value::{Kwargs, Rest, Serde, Value, ValueKind, ValueOrKwargs, from_args};
 use minijinja::{Environment, Error, ErrorKind};
 
 /// The `.j2` sources, as embedded by `agentcage-assets`.
@@ -102,9 +103,13 @@ fn shared() -> &'static Environment<'static> {
 /// `templates_all_parse` pins that.
 pub fn environment() -> Result<Environment<'static>, Error> {
     let mut environment = Environment::new();
-    environment.set_keep_trailing_newline(true);
-    environment.set_trim_blocks(true);
-    environment.set_lstrip_blocks(true);
+    environment.set_syntax(
+        SyntaxConfig::builder()
+            .keep_trailing_newline(true)
+            .trim_blocks(true)
+            .lstrip_blocks(true)
+            .build()?,
+    );
     // The one Jinja2 behaviour minijinja does not carry: `mapping.items()`
     // is a method in Jinja2, and minijinja exposes the same thing as the
     // `items` filter instead, so `{% for k, v in env.items() %}` —
@@ -173,12 +178,27 @@ pub(crate) fn render(name: &str, context: Value) -> Result<String, Error> {
 fn lima() -> &'static Environment<'static> {
     static ENVIRONMENT: OnceLock<Environment<'static>> = OnceLock::new();
     ENVIRONMENT.get_or_init(|| {
-        let mut environment = Environment::new();
-        environment.set_keep_trailing_newline(true);
-        environment.add_filter("indent", jinja_indent);
+        let mut environment = untrimmed().expect("the untrimmed syntax is valid");
         register_templates(&mut environment).expect("embedded templates parse");
         environment
     })
+}
+
+/// An environment with `keep_trailing_newline` only, and `indent`.
+fn untrimmed() -> Result<Environment<'static>, Error> {
+    let mut environment = Environment::new();
+    environment.set_syntax(
+        SyntaxConfig::builder()
+            .keep_trailing_newline(true)
+            .build()?,
+    );
+    environment.add_filter("indent", jinja_indent);
+    Ok(environment)
+}
+
+/// A render context from plain `Serialize` data.
+pub(crate) fn serde_value(context: impl serde::Serialize) -> Value {
+    Value::from(Serde(context))
 }
 
 /// Render one of the embedded templates with Jinja2's *default*
@@ -217,9 +237,7 @@ pub fn render_source<S: serde::Serialize>(
 ) -> Result<String, Error> {
     let mut environment = with_placeholder_global(environment()?, generator);
     environment.add_template_owned(name.to_owned(), source.to_owned())?;
-    environment
-        .get_template(name)?
-        .render(Value::from_serialize(context))
+    environment.get_template(name)?.render(serde_value(context))
 }
 
 /// [`render_source`] with Jinja2's *default* whitespace handling.
@@ -245,13 +263,9 @@ pub fn render_source_untrimmed<S: serde::Serialize>(
     source: &str,
     context: &S,
 ) -> Result<String, Error> {
-    let mut environment = Environment::new();
-    environment.set_keep_trailing_newline(true);
-    environment.add_filter("indent", jinja_indent);
+    let mut environment = untrimmed()?;
     environment.add_template_owned(name.to_owned(), source.to_owned())?;
-    environment
-        .get_template(name)?
-        .render(Value::from_serialize(context))
+    environment.get_template(name)?.render(serde_value(context))
 }
 
 /// The `systemd_exec` filter — [`super::systemd_exec_join`].
@@ -309,18 +323,15 @@ fn systemd_exec(args: &Value) -> Result<String, Error> {
 ///
 /// `blank` is accepted and honoured; `width` must be an integer, which
 /// is all any template here passes (Jinja2 also accepts a string).
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "minijinja's `Filter` impls are over owned argument types"
-)]
-fn jinja_indent(value: Value, rest: minijinja::value::Rest<Value>) -> Result<String, Error> {
+fn jinja_indent(value: &Value, args: Rest<ValueOrKwargs>) -> Result<String, Error> {
     let text = value.to_string();
-    let width = rest.first().map_or(Ok(4_usize), |v| {
+    let [width, first, blank] = jinja_args(args, ["width", "first", "blank"])?;
+    let width = width.map_or(Ok(4_usize), |v| {
         usize::try_from(v.as_i64().unwrap_or(4))
             .map_err(|_| Error::new(ErrorKind::InvalidOperation, "indent width must be positive"))
     })?;
-    let first = rest.get(1).is_some_and(minijinja::value::Value::is_true);
-    let blank = rest.get(2).is_some_and(minijinja::value::Value::is_true);
+    let first = first.is_some_and(|v| v.is_true());
+    let blank = blank.is_some_and(|v| v.is_true());
     let indention = " ".repeat(width);
 
     // `s += newline` then `splitlines()`: the appended newline is what
@@ -375,19 +386,43 @@ fn jinja_indent(value: Value, rest: minijinja::value::Rest<Value>) -> Result<Str
 /// have to agree that it is absent.
 ///
 /// Registered for `d` as well, Jinja2's own alias for it.
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "minijinja's `Function` impls are over owned argument types; \
-              `Rest<Value>` by reference does not satisfy the bound"
-)]
-fn jinja_default(value: &Value, rest: minijinja::value::Rest<Value>) -> Value {
-    let fallback = rest.first().cloned().unwrap_or_else(|| Value::from(""));
-    let boolean = rest.get(1).is_some_and(Value::is_true);
-    if value.is_undefined() || (boolean && !value.is_true()) {
-        fallback
+fn jinja_default(value: &Value, args: Rest<ValueOrKwargs>) -> Result<Value, Error> {
+    let [fallback, boolean] = jinja_args(args, ["default_value", "boolean"])?;
+    let boolean = boolean.is_some_and(|v| v.is_true());
+    Ok(if value.is_undefined() || (boolean && !value.is_true()) {
+        fallback.unwrap_or_else(|| Value::from(""))
     } else {
         value.clone()
+    })
+}
+
+/// A filter's arguments the way Python binds them: each of `names` by
+/// position or by keyword.
+///
+/// # Errors
+///
+/// [`Error`] for too many arguments, a keyword that is not in `names`, or
+/// one that repeats a positional argument.
+fn jinja_args<const N: usize>(
+    args: Rest<ValueOrKwargs>,
+    names: [&str; N],
+) -> Result<[Option<Value>; N], Error> {
+    let values = args.into_values();
+    let (positional, kwargs): (&[Value], Kwargs) = from_args(&values)?;
+    if positional.len() > N {
+        return Err(Error::from(ErrorKind::TooManyArguments));
     }
+    let mut bound = [const { None }; N];
+    for (index, slot) in bound.iter_mut().enumerate() {
+        *slot = match positional.get(index) {
+            Some(value) => Some(value.clone()),
+            None if kwargs.has(names[index]) => Some(kwargs.get(names[index])?),
+            None => None,
+        };
+    }
+    // What is left is unknown, or was already given by position.
+    kwargs.assert_all_used()?;
+    Ok(bound)
 }
 
 /// Install a `placeholder(env_name)` global backed by `generator`.
@@ -517,7 +552,7 @@ mod tests {
         let rendered = environment
             .get_template("t.j2")
             .expect("template")
-            .render(context! { env => map })
+            .render(context! { env => super::serde_value(map) })
             .expect("renders");
         assert_eq!(rendered, "ZED=1;ALPHA=2;");
     }
@@ -563,6 +598,26 @@ mod tests {
         // and why the scaffold passes `true`) and renders it as `None`,
         // the spelling both use.
         assert_eq!(rendered, "18789|x|None|19999|fallback");
+    }
+
+    /// Keyword arguments bind by name, not by "some map was passed".
+    #[test]
+    fn filters_take_keyword_arguments() {
+        let render = |source: &str| {
+            let mut environment = environment().expect("environment");
+            environment.add_template("t.j2", source).expect("parses");
+            let template = environment.get_template("t.j2").expect("template");
+            template.render(context! { s => "a\n\nb", empty => "" })
+        };
+        let ok = |source| render(source).expect("renders");
+        assert_eq!(ok("{{ s | indent(2) }}"), "a\n\n  b");
+        assert_eq!(ok("{{ s | indent(2, first=true) }}"), "  a\n\n  b");
+        assert_eq!(ok("{{ s | indent(2, first=false) }}"), "a\n\n  b");
+        assert_eq!(ok("{{ s | indent(width=2, blank=true) }}"), "a\n  \n  b");
+        assert_eq!(ok("{{ empty | default('x', boolean=true) }}"), "x");
+        assert_eq!(ok("{{ empty | default('x', boolean=false) }}"), "");
+        render("{{ s | indent(2, frist=true) }}").expect_err("a misspelled keyword");
+        render("{{ s | indent(2, width=3) }}").expect_err("width given twice");
     }
 
     /// The `placeholder` global is reachable, and the default one

@@ -54,7 +54,7 @@ exclude = ["rust/agentcage-egress/fuzz"]
 version = "0.55.0"
 edition = "2024"
 # The floor is the latest stable release when it was last raised. Nothing
-# below it builds the workspace; wasmtime 49 (agentcage-egress) alone needs 1.96.
+# below it builds the workspace; wasmtime 52 (agentcage-egress) alone needs 1.98.
 rust-version = "1.99"
 license = "MIT"
 repository = "https://github.com/agentcage/agentcage"
@@ -97,6 +97,9 @@ rust_2018_idioms = { level = "warn", priority = -1 }
 # `.github/workflows/rust.yml` runs `cargo doc` with `RUSTDOCFLAGS=-D
 # warnings`, so a doc warning no workspace member inherits still fails CI.
 [workspace.lints.rustdoc]
+# Explicit targets in `//!` docs are deliberate: rustdoc before 1.101
+# resolves some of those links in the parent module's scope.
+redundant_explicit_links = "allow"
 broken_intra_doc_links = "deny"
 private_intra_doc_links = "deny"
 

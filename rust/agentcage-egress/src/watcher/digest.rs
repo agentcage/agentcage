@@ -16,7 +16,7 @@
 
 use std::collections::HashMap;
 
-use rand::Rng as _;
+use rand::RngExt as _;
 
 use crate::json::{self, Json};
 

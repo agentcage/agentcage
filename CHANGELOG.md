@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **wasmtime 52.0.1** ([RUSTSEC-2026-0633](https://rustsec.org/advisories/RUSTSEC-2026-0633) to [-0643](https://rustsec.org/advisories/RUSTSEC-2026-0643), [-0646](https://rustsec.org/advisories/RUSTSEC-2026-0646) to [-0648](https://rustsec.org/advisories/RUSTSEC-2026-0648) and [-0691](https://rustsec.org/advisories/RUSTSEC-2026-0691) to [-0693](https://rustsec.org/advisories/RUSTSEC-2026-0693)). The egress runs custom inspectors on wasmtime, and 49.0.6 has seventeen advisories against it with no fixed 49.x release. Some concern features the egress does not build (async, GC, Winch). Among those that concern what it does use are a guest that does far more work than its fuel allowance pays for (RUSTSEC-2026-0638) and missing Spectre guards on bulk memory operations when bounds are checked explicitly (RUSTSEC-2026-0639). Only cages with custom inspectors run guest code. Rebuild cages with `agentcage cage update <name>` to get the new egress.
+
+### Changed
+
+- **Rust dependencies updated**, among them rustls 0.23.49, h2 0.4.21, tokio 1.55 and ureq 3.6. rustls now prefers P-384 to X25519 for key exchange with the clients in a cage, which costs a new connection one more round trip on the host. Towards upstream servers the egress still offers X25519 first. TLS still uses the ring provider: ureq's `rustls` feature brings in aws-lc-rs since 3.6, so the egress names ring itself.
+
+- **Templates are rendered with minijinja 3.** The files agentcage generates are unchanged, byte for byte, but a scaffold of your own can render differently where minijinja 3 follows Jinja2 more closely: a list or map printed as is (`{{ items }}`) quotes strings like Python, `round` rounds half to even, and a division by zero is an error. The `indent` and `default` filters now bind keyword arguments by name: `first=false` used to indent the first line, and a misspelled keyword or a surplus argument was accepted; now both are errors.
+
 ### Fixed
 
 - **`cage backup --include-secrets` and vm cages could not read secrets stored with `systemd-creds`.** The host decrypted a cage's `.cred` files without the key scope and the credential name they were encrypted with. For a non-root user, whose secrets are encrypted with the per-user key by default, `systemd-creds` then asked for the system key and failed with `InteractiveAuthenticationRequired`; in system scope it refused the credential because the name did not match. A backup with `--include-secrets` stopped with `could not decrypt secret`, and a vm cage deployed with a `failed to bridge encrypted secret` warning and without the secret. Both now use the cage's `secrets.scope` and the secret's name, as `secret set` and the egress already do. Container cages were not affected at run time, and no stored secret has to be set again; run `agentcage cage update <name>` on a vm cage that showed the warning.
