@@ -235,6 +235,26 @@ else
   e2e_fail "7.39b" "Backup carries the VM's named volume" "marker write or backup failed"
 fi
 
+# 7.39c: a secret set on the running cage survives an egress restart
+# inside the VM. The host has no part in that restart (systemd does the
+# same after a crash), so the value has to be in the VM's podman store
+# already. Set twice: the first declares the rule, the second is the
+# plain `secret set` that used to delete the VM's copy.
+e2e_timer_start
+for value in vm-secret-value-first vm-secret-value-second; do
+  echo "$value" | "$AGENTCAGE" secret set "$CAGE" VM_KEY --declare --inject-to httpbin.org >/dev/null 2>&1 || true
+done
+limactl shell --workdir / "$VM_NAME" -- systemctl --user daemon-reload 2>/dev/null || true
+limactl shell --workdir / "$VM_NAME" -- systemctl --user restart "${CAGE}-egress.service" 2>/dev/null || true
+VALUE=$(limactl shell --workdir / "$VM_NAME" -- sh -c \
+  'systemctl --user is-active --quiet '"$CAGE"'-egress.service && podman unshare cat "$XDG_RUNTIME_DIR/agentcage/'"$CAGE"'/secrets/VM_KEY"' 2>/dev/null) || true
+if [ "$VALUE" = "vm-secret-value-second" ]; then
+  e2e_pass "7.39c" "New secret value survives an egress restart in the VM"
+else
+  e2e_fail "7.39c" "New secret value survives an egress restart in the VM" \
+    "egress not active, or its staged value is '$VALUE'"
+fi
+
 # ── VM Destroy ──────────────────────────────────────────────────────
 e2e_timer_start
 echo "Destroying VM cage..."
