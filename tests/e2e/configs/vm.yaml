@@ -15,3 +15,6 @@ domains:
     - httpbin.org
 capture:
   enable_har: true
+# CI cannot encrypt; a host that can still does (7.39c).
+secrets:
+  allow_plaintext: true

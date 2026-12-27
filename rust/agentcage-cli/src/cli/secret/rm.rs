@@ -19,7 +19,7 @@ pub(crate) fn main(ctx: &Ctx, matches: &ArgMatches) -> ExitCode {
     }
 }
 
-/// Removal is from **three** places, and all three matter.
+/// Removal is from up to **four** places, and all of them matter.
 ///
 /// A `systemd-creds`-backed secret lives as a `.cred` blob in the
 /// cage's state directory; the podman store entry only materializes
@@ -38,8 +38,14 @@ pub(crate) fn main(ctx: &Ctx, matches: &ArgMatches) -> ExitCode {
 /// the value behind, and why the next `cage restart` put it straight
 /// back — measured, on real hardware.
 ///
-/// Removing only some of the three is how a "removed" credential comes
-/// back.
+/// The fourth is the *host's* podman store, for a vm cage whose guest is
+/// up: the podman above is then the guest's. `cage restore` puts a vm
+/// cage's secrets in the host's store, and every deploy copies what is
+/// there into the guest.
+///
+/// Removing only some of them is how a "removed" credential comes back.
+/// The guest's copy cannot be reached while the guest is down, so that
+/// case says so.
 fn run(ctx: &Ctx, matches: &ArgMatches) -> Result<(), ExitCode> {
     let name = matches
         .get_one::<String>("name")
@@ -67,6 +73,11 @@ fn run(ctx: &Ctx, matches: &ArgMatches) -> Result<(), ExitCode> {
 
     let had_cred = cred.is_file();
     let had_store = podman.secret_exists(&full).unwrap_or(false);
+    // A host without podman, a Mac say, has no such copy.
+    let host_copy = podman
+        .is_guest()
+        .then(|| agentcage_exec::tools::podman::Podman::new(ctx.runner.as_ref()))
+        .filter(|host| host.secret_exists(&full).unwrap_or(false));
 
     let env = agentcage_cli::secrets::SystemEnv;
     let host = agentcage_cli::secrets::SecretHost::detect(ctx.runner.as_ref(), &env);
@@ -82,12 +93,20 @@ fn run(ctx: &Ctx, matches: &ArgMatches) -> Result<(), ExitCode> {
             .any(|n| n == &key)
     });
 
-    if !had_cred && !had_store && !had_at_rest {
+    if !had_cred && !had_store && host_copy.is_none() && !had_at_rest {
         eprintln!("error: secret '{full}' does not exist");
         return Err(ExitCode::from(EXIT_FAILURE));
     }
     if had_store {
         let _ = podman.secret_remove(&full);
+    }
+    if let Some(host) = &host_copy
+        && !host.secret_remove(&full).unwrap_or(false)
+    {
+        eprintln!(
+            "warning: could not remove the podman secret '{full}' from this host. The next \
+             deploy would copy it into the VM again; remove it with 'podman secret rm {full}'."
+        );
     }
     if had_cred && let Err(error) = std::fs::remove_file(&cred) {
         eprintln!("error: {}: {error}", cred.display());
@@ -107,6 +126,18 @@ fn run(ctx: &Ctx, matches: &ArgMatches) -> Result<(), ExitCode> {
         }
     }
     println!("Secret '{full}' removed.");
+    if config.isolation == "vm"
+        && !podman.is_guest()
+        && agentcage_exec::tools::limactl::LimaInstance::new(ctx.runner.as_ref(), &name)
+            .exists()
+            .unwrap_or(false)
+    {
+        eprintln!(
+            "warning: the VM is stopped, so a copy of '{key}' inside it could not be removed, \
+             and the cage would use it at the next start. Run 'agentcage cage start {name}', \
+             then this command again."
+        );
+    }
 
     // The empty value is a tombstone: the injector skips the rule
     // rather than falling back to the stale value frozen in the egress
@@ -220,6 +251,73 @@ mod tests {
         assert!(argv[0].ends_with("container"), "{argv:?}");
         assert_eq!(&argv[1..], ["inspect", "acme"], "{argv:?}");
         assert_eq!(fake.call_count(), 1, "{:?}", fake.argv_sequence());
+    }
+
+    /// `secret rm acme API_KEY` on a vm cage with a `.cred` file, whose
+    /// guest is in state `guest`. Returns every `podman secret rm` that
+    /// ran, as "guest" or "host".
+    fn rm_on_a_vm_cage(dir: &TestDir, guest: &str) -> Vec<&'static str> {
+        let fake = FakeRunner::new();
+        fake.assume_installed();
+        fake.on(
+            ["limactl", "list"],
+            Reply::ok(format!(
+                "{{\"name\": \"agentcage-acme\", \"status\": \"{guest}\"}}\n"
+            )),
+        );
+        fake.default_reply(Reply::success());
+        let ctx = Ctx {
+            paths: Paths::under(dir.path()),
+            runner: Box::new(fake.clone()),
+            version: agentcage_core::VERSION.to_owned(),
+        };
+        let source = dir.join("cage.yaml");
+        std::fs::write(
+            &source,
+            "name: acme\nisolation: vm\ncontainer:\n  image: docker.io/library/alpine:3\n",
+        )
+        .expect("config");
+        ctx.paths.save_deployment("acme", &source).expect("saved");
+        std::fs::write(
+            ctx.paths.metadata_path("acme"),
+            format!("{{\"agentcage_version\": \"{}\"}}", ctx.version),
+        )
+        .expect("metadata");
+        let cred = ctx.paths.cred_path("acme", "API_KEY");
+        std::fs::create_dir_all(cred.parent().expect("creds dir")).expect("creds dir");
+        std::fs::write(&cred, "blob").expect("blob");
+
+        let matches = crate::cli::command(false)
+            .try_get_matches_from(["agentcage", "secret", "rm", "acme", "API_KEY"])
+            .expect("parses");
+        let leaf = matches
+            .subcommand()
+            .and_then(|(_, sub)| sub.subcommand())
+            .map(|(_, leaf)| leaf)
+            .expect("the leaf command");
+        super::run(&ctx, leaf).expect("removed");
+        assert!(!cred.exists());
+        fake.argv_sequence()
+            .iter()
+            .filter(|argv| argv.ends_with(&["rm".to_owned(), "acme.API_KEY".to_owned()]))
+            .map(|argv| {
+                if argv[0] == "limactl" {
+                    "guest"
+                } else {
+                    "host"
+                }
+            })
+            .collect()
+    }
+
+    /// The guest's podman store is what the cage reads, and the host's
+    /// is what the next deploy copies from: a removal takes both.
+    #[test]
+    fn a_vm_cage_loses_the_copy_in_the_guest_and_the_one_on_the_host() {
+        let dir = TestDir::new("secret-rm-vm");
+        assert_eq!(rm_on_a_vm_cage(&dir, "Running"), ["guest", "host"]);
+        let dir = TestDir::new("secret-rm-vm-stopped");
+        assert_eq!(rm_on_a_vm_cage(&dir, "Stopped"), ["host"]);
     }
 
     /// A `vm` cage whose at-rest store is a file: the key goes from
