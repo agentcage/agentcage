@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.55.1] - 2026-12-27
+
 ### Security
 
 - **wasmtime 52.0.1** ([RUSTSEC-2026-0633](https://rustsec.org/advisories/RUSTSEC-2026-0633) to [-0643](https://rustsec.org/advisories/RUSTSEC-2026-0643), [-0646](https://rustsec.org/advisories/RUSTSEC-2026-0646) to [-0648](https://rustsec.org/advisories/RUSTSEC-2026-0648) and [-0691](https://rustsec.org/advisories/RUSTSEC-2026-0691) to [-0693](https://rustsec.org/advisories/RUSTSEC-2026-0693)). The egress runs custom inspectors on wasmtime, and 49.0.6 has seventeen advisories against it with no fixed 49.x release. Some concern features the egress does not build (async, GC, Winch). Among those that concern what it does use are a guest that does far more work than its fuel allowance pays for (RUSTSEC-2026-0638) and missing Spectre guards on bulk memory operations when bounds are checked explicitly (RUSTSEC-2026-0639). Only cages with custom inspectors run guest code. Rebuild cages with `agentcage cage update <name>` to get the new egress.
