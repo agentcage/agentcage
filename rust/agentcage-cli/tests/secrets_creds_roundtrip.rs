@@ -12,24 +12,15 @@
 //!
 //! # The probe, and why it is that shape
 //!
-//! `tests/e2e/phase3_secrets.sh:378` gates its systemd-creds case on
+//! [`SecretHost::default_backend`]: a real encryption in the user scope,
+//! then in the system scope, plus the systemd-version floor. It is the
+//! function production uses, so a host where this test skips is a host
+//! where agentcage would refuse to use the backend anyway.
+//! `tests/e2e/phase3_secrets.sh` probes the two scopes in the same order.
 //!
-//! ```sh
-//! command -v systemd-creds && echo probe | systemd-creds encrypt --name _probe - -
-//! ```
-//!
-//! and this reuses it rather than inventing a second opinion about what
-//! "available" means. The Rust spelling of it is
-//! [`SecretHost::default_backend`], which is that probe plus the
-//! systemd-version floor -- and which is also the function production
-//! uses, so a host where this test skips is a host where agentcage
-//! would refuse to use the backend anyway.
-//!
-//! Two differences from the shell, both deliberate. The probe here runs
-//! in *both* scopes and takes whichever works, because the shell's
-//! system-scope probe is exactly what fails on a workstation with an
-//! active graphical session -- polkit routes an interactive
-//! authentication request to the desktop and the probe returns
+//! The system scope alone is not enough: on a workstation with an active
+//! graphical session, polkit routes an interactive authentication
+//! request to the desktop and the probe returns
 //! `io.systemd.InteractiveAuthenticationRequired`. And a host that
 //! cannot encrypt **skips**, loudly, rather than failing: CI containers
 //! have no TPM, no host key and often no session bus, and a test that
@@ -70,8 +61,7 @@ fn a_real_systemd_creds_blob_decrypts_back_to_its_plaintext() {
     if host.default_backend() != Backend::SystemdCreds {
         eprintln!(
             "skipping: systemd-creds cannot encrypt on this host \
-             (the same probe `phase3_secrets.sh:378` uses). Nothing to \
-             round-trip against."
+             in either scope. Nothing to round-trip against."
         );
         return;
     }

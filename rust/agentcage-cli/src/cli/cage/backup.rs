@@ -4161,6 +4161,76 @@ container:
         );
     }
 
+    /// A systemd-creds value has no copy in the podman store, so the
+    /// backup decrypts the blob, with the scope and the name it was
+    /// encrypted with.
+    #[test]
+    fn a_backup_with_secrets_decrypts_the_cred_files() {
+        let dir = TestDir::new("backup-cmd-creds");
+        let paths = Paths::under(dir.join("home"));
+        let source = dir.join("cage.yaml");
+        fs::write(
+            &source,
+            "name: sealed\ncontainer:\n  image: docker.io/library/alpine:3\n\
+             secrets:\n  scope: user\n",
+        )
+        .unwrap();
+        paths.save_deployment("sealed", &source).unwrap();
+        fs::write(
+            paths.metadata_path("sealed"),
+            fixture_state(&format!("xdg-config/agentcage/cages/{RICH}/metadata.json")),
+        )
+        .unwrap();
+        let cred = paths.cred_path("sealed", "API_KEY");
+        fs::create_dir_all(cred.parent().unwrap()).unwrap();
+        fs::write(&cred, "blob").unwrap();
+
+        // Only the exact command answers with the value.
+        let fake = FakeRunner::new();
+        fake.assume_installed();
+        fake.on(
+            [
+                "systemd-creds",
+                "--user",
+                "decrypt",
+                "--name",
+                "API_KEY",
+                &cred.display().to_string(),
+                "-",
+            ],
+            Reply::ok("the-value"),
+        );
+        fake.on(["systemd-creds"], Reply::status(1));
+        fake.default_reply(Reply::success());
+        let ctx = Ctx {
+            paths,
+            runner: Box::new(fake),
+            version: GENERATION.to_owned(),
+        };
+        let out = dir.join("out.tar.gz");
+        let matches = crate::cli::command(false)
+            .try_get_matches_from([
+                "agentcage",
+                "cage",
+                "backup",
+                "sealed",
+                "--include-secrets",
+                "-o",
+                &out.display().to_string(),
+            ])
+            .unwrap();
+        let leaf = matches
+            .subcommand()
+            .and_then(|(_, sub)| sub.subcommand())
+            .map(|(_, leaf)| leaf)
+            .unwrap();
+        assert!(backup_inner(&ctx, leaf).is_ok());
+        assert_eq!(
+            archive::read_member(&out, "agentcage-backup/secrets/API_KEY").unwrap(),
+            Some(b"the-value".to_vec())
+        );
+    }
+
     // ─────────────────────────────────────────────────────
     // apple-container
     // ─────────────────────────────────────────────────────

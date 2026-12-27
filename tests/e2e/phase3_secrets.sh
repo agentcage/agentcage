@@ -335,18 +335,26 @@ else
   e2e_fail "3.8" "Source secrets listed" "expected SRC_ENV_KEY and SRC_CMD_KEY in output"
 fi
 
+# The key `secrets.scope: auto` picks: the per-user one when it works,
+# which root skips, then the system one.
+CREDS_SCOPE=()
+creds_scope_works() {
+  echo probe | systemd-creds "$@" encrypt --name _probe - - >/dev/null 2>&1
+}
+CREDS_AVAILABLE=true
+if [ "$(id -u)" -ne 0 ] && creds_scope_works --user; then
+  CREDS_SCOPE=(--user)
+elif ! creds_scope_works; then
+  CREDS_AVAILABLE=false
+fi
+
 # A resolved env:/cmd: value is stored like `secret set` stores one: a
 # systemd-creds .cred blob where the host can encrypt, the podman store
 # otherwise (this cage sets allow_plaintext). Read it from wherever it is.
 stored_source_value() {
   local cred="${XDG_CONFIG_HOME:-$HOME/.config}/agentcage/cages/${CAGE_SRC}/creds/$1.cred"
   if [ -f "$cred" ]; then
-    # `secrets.scope: auto`: the per-user key when it works, which root skips.
-    local scope=()
-    if [ "$(id -u)" -ne 0 ] && echo probe | systemd-creds --user encrypt --name _probe - - >/dev/null 2>&1; then
-      scope=(--user)
-    fi
-    systemd-creds "${scope[@]}" decrypt --name "$1" "$cred" - 2>&1
+    systemd-creds "${CREDS_SCOPE[@]}" decrypt --name "$1" "$cred" - 2>&1
   else
     podman secret inspect --showsecret --format '{{.SecretData}}' "${CAGE_SRC}.$1" 2>&1
   fi
@@ -394,7 +402,7 @@ fi
 
 # 3.12: systemd-creds backend (only if available)
 e2e_timer_start
-if command -v systemd-creds >/dev/null 2>&1 && echo probe | systemd-creds encrypt --name _probe - - >/dev/null 2>&1; then
+if [ "$CREDS_AVAILABLE" = true ]; then
   CAGE_CREDS="e2e-secrets-creds"
   destroy_cage "$CAGE_CREDS" 2>/dev/null || true
   TMPYAML=$(e2e_mktemp e2e-creds .yaml)
