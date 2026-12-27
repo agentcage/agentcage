@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`cage backup --include-secrets` and vm cages could not read secrets stored with `systemd-creds`.** The host decrypted a cage's `.cred` files without the key scope and the credential name they were encrypted with. For a non-root user, whose secrets are encrypted with the per-user key by default, `systemd-creds` then asked for the system key and failed with `InteractiveAuthenticationRequired`; in system scope it refused the credential because the name did not match. A backup with `--include-secrets` stopped with `could not decrypt secret`, and a vm cage deployed with a `failed to bridge encrypted secret` warning and without the secret. Both now use the cage's `secrets.scope` and the secret's name, as `secret set` and the egress already do. Container cages were not affected at run time, and no stored secret has to be set again; run `agentcage cage update <name>` on a vm cage that showed the warning.
+
 ## [0.55.0] - 2026-11-28
 
 ### Security

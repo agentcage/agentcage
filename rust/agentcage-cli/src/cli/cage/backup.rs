@@ -334,8 +334,8 @@ fn backup_inner(ctx: &Ctx, matches: &ArgMatches) -> Result<(), ExitCode> {
                     Some(value) => value,
                     None if cred_keys.contains(key) => {
                         let cred = ctx.paths.cred_path(&name, key);
-                        agentcage_exec::tools::creds::SystemdCreds::new(ctx.runner.as_ref())
-                            .decrypt(&cred.display().to_string())
+                        secret_host
+                            .decrypt_secret(key, &cred, &config.secrets.scope)
                             .map_err(|e| {
                                 eprintln!("error: could not decrypt secret '{key}': {e}");
                                 ExitCode::from(EXIT_FAILURE)

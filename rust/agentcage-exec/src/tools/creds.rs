@@ -110,43 +110,47 @@ impl<'a> SystemdCreds<'a> {
             .timeout(ENCRYPT_TIMEOUT)
     }
 
-    /// `systemd-creds decrypt <path> -`.
+    /// `systemd-creds [--user] decrypt --name <name> <path> -`.
     ///
-    /// The one *read* direction, and it exists for one caller: the
-    /// `vm` backend bridges a cage's `.cred` blobs into the guest's
-    /// podman store, which means decrypting them on the host and
-    /// piping the plaintext through `limactl shell`
-    /// (`vm.py::_bridge_secrets`). Nothing on the container backend
-    /// decrypts host-side — there the Quadlet's
-    /// `LoadCredentialEncrypted` does it at unit start, which is why
-    /// this is not the mirror of [`SystemdCreds::encrypt`].
+    /// The one *read* direction, for the two callers that need the
+    /// plaintext on the host: the `vm` backend, which pipes it into the
+    /// guest's podman store, and `cage backup --include-secrets`. On the
+    /// container backend the egress unit decrypts for itself at start,
+    /// with the same flags.
     ///
-    /// No scope flag. `systemd-creds decrypt` picks the key from the
-    /// blob's own header, so passing `--user` here would only be able
-    /// to make a decryptable blob undecryptable.
+    /// Scope and name both have to be the ones the blob was encrypted
+    /// with. Without `--user`, systemd-creds hands a non-root caller's
+    /// request to the system service, which asks polkit for a password
+    /// and never tries the per-user key. Without `--name`, it expects
+    /// the *file* name, `KEY.cred`, and refuses a blob bound to `KEY`.
     ///
     /// The trailing `-` writes to stdout, which is where the caller
     /// takes the plaintext from. It is never an argument and never a
     /// file.
     #[must_use]
-    pub fn decrypt_command(path: &str) -> Command {
-        Command::new("systemd-creds")
-            .args(["decrypt", path, "-"])
+    pub fn decrypt_command(scope: Scope, name: &str, path: &str) -> Command {
+        let mut cmd = Command::new("systemd-creds");
+        if let Some(flag) = scope.flag() {
+            cmd = cmd.arg(flag);
+        }
+        cmd.args(["decrypt", "--name", name, path, "-"])
             .captured()
             .timeout(ENCRYPT_TIMEOUT)
     }
 
-    /// Decrypt the blob at `path` and return its plaintext.
+    /// Decrypt the blob at `path`, encrypted as `name` in `scope`, and
+    /// return its plaintext.
     ///
     /// # Errors
     ///
     /// [`ExecError::Timeout`] after [`ENCRYPT_TIMEOUT`],
     /// [`ExecError::Failed`] on a non-zero exit — which is what a blob
-    /// encrypted with a key this host no longer has looks like.
-    pub fn decrypt(&self, path: &str) -> Result<String, ExecError> {
+    /// encrypted with a key this host no longer has looks like, and one
+    /// encrypted under another name or in the other scope.
+    pub fn decrypt(&self, scope: Scope, name: &str, path: &str) -> Result<String, ExecError> {
         let out = self
             .runner
-            .run(&Self::decrypt_command(path))?
+            .run(&Self::decrypt_command(scope, name, path))?
             .check("systemd-creds")?;
         Ok(out.stdout_text())
     }
@@ -247,6 +251,30 @@ mod tests {
     fn the_user_scope_inserts_the_flag_before_encrypt() {
         let cmd = SystemdCreds::encrypt_command(Scope::User, "K", "/out.cred", "v");
         assert_eq!(cmd.argv()[..3], ["systemd-creds", "--user", "encrypt"]);
+    }
+
+    /// Decryption names the scope and the credential, exactly as the
+    /// encryption did.
+    #[test]
+    fn decryption_carries_the_scope_and_the_name() {
+        let user = SystemdCreds::decrypt_command(Scope::User, "K", "/c/K.cred");
+        assert_eq!(
+            user.argv(),
+            [
+                "systemd-creds",
+                "--user",
+                "decrypt",
+                "--name",
+                "K",
+                "/c/K.cred",
+                "-"
+            ]
+        );
+        let system = SystemdCreds::decrypt_command(Scope::System, "K", "/c/K.cred");
+        assert_eq!(
+            system.argv(),
+            ["systemd-creds", "decrypt", "--name", "K", "/c/K.cred", "-"]
+        );
     }
 
     /// The point of the whole module: the value is on stdin, and no

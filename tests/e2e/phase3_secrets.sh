@@ -341,7 +341,12 @@ fi
 stored_source_value() {
   local cred="${XDG_CONFIG_HOME:-$HOME/.config}/agentcage/cages/${CAGE_SRC}/creds/$1.cred"
   if [ -f "$cred" ]; then
-    systemd-creds decrypt "$cred" - 2>&1
+    # `secrets.scope: auto`: the per-user key when it works, which root skips.
+    local scope=()
+    if [ "$(id -u)" -ne 0 ] && echo probe | systemd-creds --user encrypt --name _probe - - >/dev/null 2>&1; then
+      scope=(--user)
+    fi
+    systemd-creds "${scope[@]}" decrypt --name "$1" "$cred" - 2>&1
   else
     podman secret inspect --showsecret --format '{{.SecretData}}' "${CAGE_SRC}.$1" 2>&1
   fi
@@ -419,5 +424,18 @@ YAML
 else
   e2e_pass "3.12" "systemd-creds: skipped (not available)"
 fi
+
+# 3.13: a backup with --include-secrets carries the values, whichever
+# store they are in (see stored_source_value).
+e2e_timer_start
+BACKUP_DIR=$(mktemp -d)
+OUTPUT=$("$AGENTCAGE" cage backup "$CAGE_SRC" --include-secrets -o "$BACKUP_DIR/backup.tar.gz" 2>&1) || true
+VALUE=$(tar -xzOf "$BACKUP_DIR/backup.tar.gz" agentcage-backup/secrets/SRC_CMD_KEY 2>&1) || true
+if [ "$VALUE" = "cmd-secret-value-42" ]; then
+  e2e_pass "3.13" "Backup includes the secret values"
+else
+  e2e_fail "3.13" "Backup includes the secret values" "got '$VALUE'; backup said: $OUTPUT"
+fi
+rm -rf "$BACKUP_DIR"
 
 print_results

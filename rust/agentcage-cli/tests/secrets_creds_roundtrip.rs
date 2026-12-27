@@ -4,8 +4,8 @@
 //! Every other test in this PR drives [`agentcage_exec::FakeRunner`],
 //! which proves the argv and nothing about whether `systemd-creds`
 //! accepts it. This one runs the actual binary: encrypt a value through
-//! [`SecretHost::encrypt_secret`], then decrypt the blob back with
-//! `systemd-creds decrypt` and compare. If the argv were wrong in a way
+//! [`SecretHost::encrypt_secret`], then decrypt the blob back through
+//! [`SecretHost::decrypt_secret`] and compare. If the argv were wrong in a way
 //! a fake cannot see -- a missing `-`, an output path in the wrong
 //! position, a `--user` that belongs after `encrypt` -- this is the test
 //! that notices.
@@ -100,24 +100,16 @@ fn a_real_systemd_creds_blob_decrypts_back_to_its_plaintext() {
         "the blob is not the plaintext with extra steps"
     );
 
-    // ...and back. `--name` has to match what encryption bound it to.
-    let mut decrypt = Command::new("systemd-creds");
-    if let Some(flag) = scope.flag() {
-        decrypt = decrypt.arg(flag);
-    }
-    let out = runner
-        .run(
-            &decrypt
-                .args(["decrypt", "--name", NAME, &path.to_string_lossy(), "-"])
-                .captured(),
-        )
-        .expect("systemd-creds decrypt ran");
-    assert!(
-        out.success(),
-        "decrypt failed: {}",
-        out.stderr_text().trim()
-    );
-    assert_eq!(out.stdout_text(), PLAINTEXT);
+    // ...and back, the way `cage backup --include-secrets` and the vm
+    // backend read it.
+    let value = host
+        .decrypt_secret(NAME, &path, scope.as_str())
+        .expect("decrypt");
+    assert_eq!(value, PLAINTEXT);
+
+    // The name is part of the seal, so asking for another one fails.
+    host.decrypt_secret("OTHER_KEY", &path, scope.as_str())
+        .expect_err("a blob bound to another name");
 
     eprintln!("round trip ran in {} scope", scope.as_str());
 }

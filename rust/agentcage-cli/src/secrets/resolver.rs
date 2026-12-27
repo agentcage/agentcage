@@ -371,6 +371,29 @@ impl<'a> SecretHost<'a> {
         }
     }
 
+    /// Read `cred`, a blob [`Self::encrypt_secret`] wrote for `name`,
+    /// back.
+    ///
+    /// `configured` is the cage's `secrets.scope`, resolved the way
+    /// `secret set` and the egress unit resolve it: the blob opens only
+    /// with the key it was encrypted with.
+    ///
+    /// # Errors
+    ///
+    /// [`SecretError::Value`] for a scope that does not resolve, for the
+    /// 30s timeout, and for a non-zero exit.
+    pub fn decrypt_secret(
+        &self,
+        name: &str,
+        cred: &Path,
+        configured: &str,
+    ) -> Result<String, SecretError> {
+        let scope = self.resolve_scope(configured)?;
+        SystemdCreds::new(self.runner)
+            .decrypt(scope, name, &cred.to_string_lossy())
+            .map_err(|error| SecretError::value(error.to_string()))
+    }
+
     // ── resolution ───────────────────────────────────────────
 
     /// `resolve` -- one `source:` scheme into a [`Resolution`].
