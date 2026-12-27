@@ -237,6 +237,10 @@ fn test_root() -> TestRoot {
     }
 }
 
+#[expect(
+    deprecated,
+    reason = "ring on purpose: aws-lc-rs, the post-quantum provider, is banned in deny.toml"
+)]
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }

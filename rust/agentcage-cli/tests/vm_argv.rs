@@ -762,7 +762,10 @@ fn bridge_secrets_decrypts_on_the_host_and_pipes_into_the_guest() {
     // Calls this test does not assert on still have to answer;
     // a default is checked after every rule, so it shadows none.
     runner.default_reply(Reply::success());
-    runner.on(["systemd-creds", "decrypt"], Reply::ok("sk-decrypted"));
+    runner.on(
+        ["systemd-creds", "--user", "decrypt"],
+        Reply::ok("sk-decrypted"),
+    );
     runner.on(
         ["podman", "secret", "ls"],
         Reply::ok("demo.OTHER\nunrelated\n"),
@@ -773,7 +776,7 @@ fn bridge_secrets_decrypts_on_the_host_and_pipes_into_the_guest() {
     );
     let backend = vm(&paths, &runner);
 
-    let bridged = backend.bridge_secrets("demo").expect("bridges");
+    let bridged = backend.bridge_secrets("demo", "user").expect("bridges");
     assert_eq!(
         bridged.messages,
         [
@@ -788,7 +791,10 @@ fn bridge_secrets_decrypts_on_the_host_and_pipes_into_the_guest() {
         calls[0],
         [
             "systemd-creds",
+            "--user",
             "decrypt",
+            "--name",
+            "API_KEY",
             &home
                 .root
                 .join(".config/agentcage/cages/demo/creds/API_KEY.cred")
@@ -863,7 +869,7 @@ fn a_host_without_podman_bridges_only_the_creds() {
     runner.stub_missing("podman");
     let backend = vm(&paths, &runner);
 
-    let bridged = backend.bridge_secrets("demo").expect("bridges");
+    let bridged = backend.bridge_secrets("demo", "user").expect("bridges");
     assert!(bridged.messages.is_empty());
     assert!(bridged.warnings.is_empty());
 }

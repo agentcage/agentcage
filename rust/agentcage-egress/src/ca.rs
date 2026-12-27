@@ -560,7 +560,7 @@ mod tests {
         let (ca, _) = CertAuthority::load_or_create(&dir, "v").unwrap();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(ca.cert_der().clone()).unwrap();
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = crate::proxy::tls::provider();
         let verifier =
             rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
                 .build()

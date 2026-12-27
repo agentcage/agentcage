@@ -452,6 +452,7 @@ pub struct UreqTransport;
 impl HttpTransport for UreqTransport {
     fn post(&self, request: &WireRequest, timeout: Duration) -> Result<HttpReply, String> {
         let agent: ureq::Agent = ureq::Agent::config_builder()
+            .tls_config(crate::proxy::tls::ureq_tls_config())
             .proxy(None)
             .max_redirects(0)
             .http_status_as_error(false)

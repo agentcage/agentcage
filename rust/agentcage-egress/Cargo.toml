@@ -37,22 +37,26 @@ indexmap = "2"
 # Capture bodies and WebSocket frames that are not UTF-8 are stored as
 # standard base64 (`base64.b64encode` in the replaced implementation);
 # the relays use it for SMTP `AUTH PLAIN` and IMAP mailbox names.
-base64 = "0.22"
+# Without `simd-unsafe`, on by default since 0.23: the scalar engine is fast
+# enough and has no `unsafe` in it.
+base64 = { version = "0.23", default-features = false, features = ["std"] }
 
 # The outbound HTTPS client of the LLM decider, the watcher and the
 # google-jwt-bearer transform: small, blocking (run off the async
 # runtime), rustls with the ring provider and the
 # Mozilla roots from webpki-roots (plan D8). No OpenSSL, no cmake.
-ureq = { version = "3.4", default-features = false, features = ["rustls"] }
+# `rustls-no-provider`, not `rustls`: since 3.6 the latter brings aws-lc-rs,
+# so every agent is given the ring provider explicitly.
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 
 # OS randomness for the Policy API's request ids (`req_` + 24 hex);
 # already in the tree through ring.
-getrandom = "0.3"
+getrandom = "0.4"
 
 # The traffic watcher's per-scan randomness (excerpt windows, tie-breaks,
 # budget sampling, cadence jitter): a seeded StdRng per scan, the seed
 # drawn from the OS.
-rand = { version = "0.9", default-features = false, features = ["std", "std_rng", "os_rng"] }
+rand = { version = "0.10", default-features = false, features = ["std", "std_rng", "sys_rng"] }
 
 # The secrets inspector's patterns and the content-type inspector's
 # base64 scan. Pure Rust, linear time on any input, so a hostile body
@@ -120,14 +124,14 @@ clap = { version = "4", features = ["derive", "env"] }
 # runtime, the Cranelift compiler and the component model: no compile
 # cache, no WAT parser, no GC proposals, no async, no profiling, no
 # parallel compilation -- each of those is size or attack surface the
-# egress has no use for. wasmtime 49 needs rustc 1.96, below the
+# egress has no use for. wasmtime 52 needs rustc 1.98, below the
 # workspace's declared `rust-version`; rust-toolchain.toml tracks stable.
-wasmtime = { version = "49", default-features = false, features = ["runtime", "cranelift", "component-model", "std"] }
+wasmtime = { version = "52.0.1", default-features = false, features = ["runtime", "cranelift", "component-model", "std"] }
 
 # Digest of a relay's resolved credentials, so a reload notices a
 # rotated secret without keeping another plaintext copy of it; compiled
 # inspector plugins are cached by the SHA-256 of their bytes.
-sha2 = "0.10.9"
+sha2 = "0.11"
 # IMAP folder lists compare names NFC-normalized and fully case-folded
 # (Unicode full case folding), as earlier releases compared them.
 unicode-normalization = "0.1.25"
@@ -137,7 +141,7 @@ caseless = "0.2.2"
 # address-space limit the body budget must fit under, through a safe wrapper
 # (`unsafe_code` is forbidden workspace-wide).
 [target.'cfg(target_os = "linux")'.dependencies]
-nix = { version = "0.31", default-features = false, features = ["socket", "net", "resource"] }
+nix = { version = "0.32", default-features = false, features = ["socket", "net", "resource"] }
 
 [dev-dependencies]
 # Test-only: the host's own grants-overlay reader and writer, so an

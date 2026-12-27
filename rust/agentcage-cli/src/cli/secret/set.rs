@@ -172,6 +172,10 @@ impl<'a> SecretWriter<'a> {
             }
         }
 
+        if store.name() != "plaintext" {
+            self.refresh_guest_copy(key, value);
+        }
+
         match store.name() {
             "plaintext" => {
                 eprintln!("warning: secret '{full}' stored UNENCRYPTED at rest.");
@@ -185,6 +189,52 @@ impl<'a> SecretWriter<'a> {
             eprintln!("{warning}");
         }
         Ok(())
+    }
+
+    /// Bring the podman copies of a vm cage's encrypted secret in line
+    /// with the value just stored. Does nothing for any other cage, or
+    /// while the guest is down: a deploy copies the value in.
+    ///
+    /// The guest cannot decrypt what the host's store holds, so its
+    /// egress unit takes the value from the *guest's* podman store, and
+    /// does so again whenever systemd restarts it. Nothing on the host
+    /// runs then, so the copy has to be there, and has to be the new
+    /// value. The systemd-creds store has just deleted it: on a
+    /// container cage a podman secret of that name is only a leftover.
+    ///
+    /// The leftover of a vm cage is on the host, where `cage restore`
+    /// puts it. A deploy copies the host's podman secrets into the guest
+    /// after the decrypted ones, so an old value there would win over
+    /// this one.
+    ///
+    /// Warnings, not errors: the value is stored, and the next deploy
+    /// tries again.
+    fn refresh_guest_copy(&self, key: &str, value: &str) {
+        let Some(guest) = self.podman.as_ref().filter(|podman| podman.is_guest()) else {
+            return;
+        };
+        let full = format!("{}.{key}", self.name);
+
+        let host = agentcage_exec::tools::podman::Podman::new(self.host.runner());
+        // A host without podman, a Mac say, has no such copy.
+        if host.secret_exists(&full).unwrap_or(false) && !host.secret_remove(&full).unwrap_or(false)
+        {
+            eprintln!(
+                "warning: could not remove the old podman secret '{full}' from this host. \
+                 The next deploy would copy it into the VM over the new value; remove it \
+                 with 'podman secret rm {full}'."
+            );
+        }
+
+        // podman has no replace verb. "No such secret" is not a failure.
+        let _ = guest.secret_remove(&full);
+        if let Err(error) = guest.secret_create(&full, value) {
+            eprintln!(
+                "warning: could not update '{full}' in the VM: {error}. Run 'agentcage cage \
+                 restart {}' to copy it in; until then the egress cannot restart by itself.",
+                self.name
+            );
+        }
     }
 }
 
@@ -496,7 +546,7 @@ mod tests {
     use agentcage_core::config::Config;
     use agentcage_core::config::types::SecretInjectionRule;
     use agentcage_core::yaml;
-    use agentcage_exec::FakeRunner;
+    use agentcage_exec::{FakeRunner, Reply};
     use agentcage_state::TestDir;
 
     /// An apple cage's value goes to the apple store, whatever the
@@ -561,6 +611,94 @@ mod tests {
 
         let writer = SecretWriter::new(&fake, &env, &config, "acme", dir.path().to_path_buf());
         assert_eq!(writer.source_scheme("API_KEY"), "systemd-creds");
+    }
+
+    /// A `vm` cage called `acme` whose guest is up, with systemd-creds
+    /// as its store, and a fake that answers for all of it.
+    fn running_vm(isolation: &str, guest: &str) -> (Config, FakeRunner) {
+        let mut config = Config {
+            name: "acme".to_owned(),
+            isolation: isolation.to_owned(),
+            ..Config::default()
+        };
+        config.secrets.scope = "user".to_owned();
+        config.secret_injection.push(SecretInjectionRule {
+            env: "API_KEY".to_owned(),
+            source: "systemd-creds:".to_owned(),
+            ..SecretInjectionRule::default()
+        });
+        let fake = FakeRunner::new();
+        fake.assume_installed();
+        fake.on(
+            ["limactl", "list"],
+            Reply::ok(format!(
+                "{{\"name\": \"agentcage-acme\", \"status\": \"{guest}\"}}\n"
+            )),
+        );
+        fake.default_reply(Reply::success());
+        (config, fake)
+    }
+
+    /// The podman verbs run on the secret, in order, each with where it
+    /// ran and what it got on stdin.
+    fn podman_secret_calls(fake: &FakeRunner) -> Vec<(&'static str, String, Option<String>)> {
+        fake.calls()
+            .iter()
+            .filter_map(|call| {
+                let argv = call.raw_argv();
+                let at = argv.iter().position(|arg| arg == "podman")?;
+                let place = if argv[0] == "limactl" {
+                    "guest"
+                } else {
+                    "host"
+                };
+                assert!(!argv.iter().any(|arg| arg.contains("the-new-value")));
+                Some((place, argv[at + 2].clone(), call.stdin_text()))
+            })
+            .collect()
+    }
+
+    /// The guest's egress reads the guest's podman store on every start,
+    /// so the last thing to happen to that copy must be its creation
+    /// with the new value. The host's copy would overwrite it on the
+    /// next deploy, so that one goes.
+    #[test]
+    fn a_running_vm_gets_the_new_value_and_the_host_keeps_no_copy() {
+        let dir = TestDir::new("secret-set-vm-running");
+        let env = agentcage_cli::secrets::SystemEnv;
+        let (config, fake) = running_vm("vm", "Running");
+        SecretWriter::new(&fake, &env, &config, "acme", dir.path().to_path_buf())
+            .set("API_KEY", "the-new-value")
+            .expect("stored");
+
+        let calls = podman_secret_calls(&fake);
+        let host: Vec<_> = calls.iter().filter(|call| call.0 == "host").collect();
+        assert_eq!(host.last().map(|call| call.1.as_str()), Some("rm"));
+        let last = calls.iter().rfind(|call| call.0 == "guest").expect("one");
+        assert_eq!(last.1, "create");
+        assert_eq!(last.2.as_deref(), Some("the-new-value"));
+    }
+
+    /// With the guest down, and on a container cage, a podman copy is a
+    /// cleartext leftover: removed, never written.
+    #[test]
+    fn no_podman_copy_is_written_without_a_running_guest() {
+        for (isolation, guest) in [("vm", "Stopped"), ("container", "Stopped")] {
+            let dir = TestDir::new("secret-set-no-guest");
+            let env = agentcage_cli::secrets::SystemEnv;
+            let (config, fake) = running_vm(isolation, guest);
+            SecretWriter::new(&fake, &env, &config, "acme", dir.path().to_path_buf())
+                .set("API_KEY", "the-new-value")
+                .expect("stored");
+            let calls = podman_secret_calls(&fake);
+            assert_eq!(calls.last().map(|call| call.1.as_str()), Some("rm"));
+            assert!(
+                calls
+                    .iter()
+                    .all(|call| call.0 == "host" && call.1 != "create"),
+                "{isolation}: {calls:?}"
+            );
+        }
     }
 
     /// A short value is stored with a warning that names the key and

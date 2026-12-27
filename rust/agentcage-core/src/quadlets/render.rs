@@ -1211,7 +1211,7 @@ fn podman_stop_timeout(timeout_stop_sec: i64) -> i64 {
 /// something an operator did, but it must not be a panic: the CLI is the
 /// only process the user has.
 fn render(template: &str, context: &impl Serialize) -> Result<String, ConfigError> {
-    templates::render(template, minijinja::Value::from_serialize(context))
+    templates::render(template, templates::serde_value(context))
         .map_err(|error| ConfigError::runtime(format!("rendering {template}: {error}")))
 }
 

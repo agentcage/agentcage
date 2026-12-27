@@ -39,11 +39,6 @@ use super::Stream;
 /// `ssl_handshake_timeout`.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// The ring provider, the one the whole crate uses.
-fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
-}
-
 /// Build the client config for a relay's upstream: the Mozilla roots
 /// plus every certificate in `ca_pem`.
 ///
@@ -68,7 +63,7 @@ pub fn client_config(ca_pem: &str) -> Result<Arc<ClientConfig>, String> {
             return Err("ca_pem: no certificate or crl found".to_owned());
         }
     }
-    let provider = provider();
+    let provider = crate::proxy::tls::provider();
     let inner = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
         .build()
         .map_err(|e| format!("cannot build certificate verifier: {e}"))?;

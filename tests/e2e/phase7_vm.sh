@@ -235,6 +235,43 @@ else
   e2e_fail "7.39b" "Backup carries the VM's named volume" "marker write or backup failed"
 fi
 
+# 7.39c: a secret set on the running cage survives an egress restart
+# inside the VM. The host has no part in that restart (systemd does the
+# same after a crash), so the value has to be in the VM's podman store
+# already. Set twice: the first declares the rule, the second is the
+# plain `secret set` that used to delete the VM's copy.
+e2e_timer_start
+for value in vm-secret-value-first vm-secret-value-second; do
+  echo "$value" | "$AGENTCAGE" secret set "$CAGE" VM_KEY --declare --inject-to httpbin.org >/dev/null 2>&1 || true
+done
+limactl shell --workdir / "$VM_NAME" -- systemctl --user daemon-reload 2>/dev/null || true
+limactl shell --workdir / "$VM_NAME" -- systemctl --user restart "${CAGE}-egress.service" 2>/dev/null || true
+VALUE=$(limactl shell --workdir / "$VM_NAME" -- sh -c \
+  'systemctl --user is-active --quiet '"$CAGE"'-egress.service && podman unshare cat "$XDG_RUNTIME_DIR/agentcage/'"$CAGE"'/secrets/VM_KEY"' 2>/dev/null) || true
+if [ "$VALUE" = "vm-secret-value-second" ]; then
+  e2e_pass "7.39c" "New secret value survives an egress restart in the VM"
+else
+  e2e_fail "7.39c" "New secret value survives an egress restart in the VM" \
+    "egress not active, or its staged value is '$VALUE'"
+fi
+
+# 7.39d: `secret rm` removes the secret from the VM's podman store and
+# from the host's, where `cage restore` leaves a copy that the next
+# deploy would bring back.
+e2e_timer_start
+podman secret rm "$CAGE.VM_KEY" >/dev/null 2>&1 || true
+echo -n leftover | podman secret create "$CAGE.VM_KEY" - >/dev/null 2>&1
+"$AGENTCAGE" secret rm "$CAGE" VM_KEY >/dev/null 2>&1 || true
+LEFT=""
+podman secret inspect "$CAGE.VM_KEY" >/dev/null 2>&1 && LEFT="$LEFT host"
+[ -n "$(limactl shell --workdir / "$VM_NAME" -- podman secret ls --noheading --filter name="$CAGE.VM_KEY" 2>/dev/null)" ] && LEFT="$LEFT VM"
+if [ -z "$LEFT" ]; then
+  e2e_pass "7.39d" "secret rm leaves no copy in the VM or on the host"
+else
+  e2e_fail "7.39d" "secret rm leaves no copy in the VM or on the host" "still in:$LEFT"
+fi
+podman secret rm "$CAGE.VM_KEY" >/dev/null 2>&1 || true
+
 # ── VM Destroy ──────────────────────────────────────────────────────
 e2e_timer_start
 echo "Destroying VM cage..."

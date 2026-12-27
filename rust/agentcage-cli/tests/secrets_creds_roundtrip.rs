@@ -4,32 +4,23 @@
 //! Every other test in this PR drives [`agentcage_exec::FakeRunner`],
 //! which proves the argv and nothing about whether `systemd-creds`
 //! accepts it. This one runs the actual binary: encrypt a value through
-//! [`SecretHost::encrypt_secret`], then decrypt the blob back with
-//! `systemd-creds decrypt` and compare. If the argv were wrong in a way
+//! [`SecretHost::encrypt_secret`], then decrypt the blob back through
+//! [`SecretHost::decrypt_secret`] and compare. If the argv were wrong in a way
 //! a fake cannot see -- a missing `-`, an output path in the wrong
 //! position, a `--user` that belongs after `encrypt` -- this is the test
 //! that notices.
 //!
 //! # The probe, and why it is that shape
 //!
-//! `tests/e2e/phase3_secrets.sh:378` gates its systemd-creds case on
+//! [`SecretHost::default_backend`]: a real encryption in the user scope,
+//! then in the system scope, plus the systemd-version floor. It is the
+//! function production uses, so a host where this test skips is a host
+//! where agentcage would refuse to use the backend anyway.
+//! `tests/e2e/phase3_secrets.sh` probes the two scopes in the same order.
 //!
-//! ```sh
-//! command -v systemd-creds && echo probe | systemd-creds encrypt --name _probe - -
-//! ```
-//!
-//! and this reuses it rather than inventing a second opinion about what
-//! "available" means. The Rust spelling of it is
-//! [`SecretHost::default_backend`], which is that probe plus the
-//! systemd-version floor -- and which is also the function production
-//! uses, so a host where this test skips is a host where agentcage
-//! would refuse to use the backend anyway.
-//!
-//! Two differences from the shell, both deliberate. The probe here runs
-//! in *both* scopes and takes whichever works, because the shell's
-//! system-scope probe is exactly what fails on a workstation with an
-//! active graphical session -- polkit routes an interactive
-//! authentication request to the desktop and the probe returns
+//! The system scope alone is not enough: on a workstation with an active
+//! graphical session, polkit routes an interactive authentication
+//! request to the desktop and the probe returns
 //! `io.systemd.InteractiveAuthenticationRequired`. And a host that
 //! cannot encrypt **skips**, loudly, rather than failing: CI containers
 //! have no TPM, no host key and often no session bus, and a test that
@@ -70,8 +61,7 @@ fn a_real_systemd_creds_blob_decrypts_back_to_its_plaintext() {
     if host.default_backend() != Backend::SystemdCreds {
         eprintln!(
             "skipping: systemd-creds cannot encrypt on this host \
-             (the same probe `phase3_secrets.sh:378` uses). Nothing to \
-             round-trip against."
+             in either scope. Nothing to round-trip against."
         );
         return;
     }
@@ -100,24 +90,16 @@ fn a_real_systemd_creds_blob_decrypts_back_to_its_plaintext() {
         "the blob is not the plaintext with extra steps"
     );
 
-    // ...and back. `--name` has to match what encryption bound it to.
-    let mut decrypt = Command::new("systemd-creds");
-    if let Some(flag) = scope.flag() {
-        decrypt = decrypt.arg(flag);
-    }
-    let out = runner
-        .run(
-            &decrypt
-                .args(["decrypt", "--name", NAME, &path.to_string_lossy(), "-"])
-                .captured(),
-        )
-        .expect("systemd-creds decrypt ran");
-    assert!(
-        out.success(),
-        "decrypt failed: {}",
-        out.stderr_text().trim()
-    );
-    assert_eq!(out.stdout_text(), PLAINTEXT);
+    // ...and back, the way `cage backup --include-secrets` and the vm
+    // backend read it.
+    let value = host
+        .decrypt_secret(NAME, &path, scope.as_str())
+        .expect("decrypt");
+    assert_eq!(value, PLAINTEXT);
+
+    // The name is part of the seal, so asking for another one fails.
+    host.decrypt_secret("OTHER_KEY", &path, scope.as_str())
+        .expect_err("a blob bound to another name");
 
     eprintln!("round trip ran in {} scope", scope.as_str());
 }
