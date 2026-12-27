@@ -44,6 +44,9 @@ unreachable_pub = "warn"
 rust_2018_idioms = { level = "warn", priority = -1 }
 
 [lints.rustdoc]
+# Explicit targets in `//!` docs are deliberate: rustdoc before 1.101
+# resolves some of those links in the parent module's scope.
+redundant_explicit_links = "allow"
 broken_intra_doc_links = "deny"
 private_intra_doc_links = "deny"
 
