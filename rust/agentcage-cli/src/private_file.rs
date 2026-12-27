@@ -9,7 +9,7 @@
 //! `fs::write` leave such a file at `0666 & ~umask`, which is 0644
 //! under the usual umask: readable by every local user.
 //!
-//! [`write`](fn@write) is the replacement, and makes three promises:
+//! [`write`](crate::private_file::write) is the replacement, and makes three promises:
 //!
 //! 1. **The file is 0600 whatever the umask.** The temp file is opened
 //!    with mode 0600 and then `fchmod`ed, because the open mode is
