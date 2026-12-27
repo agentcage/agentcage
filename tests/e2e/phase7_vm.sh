@@ -255,6 +255,23 @@ else
     "egress not active, or its staged value is '$VALUE'"
 fi
 
+# 7.39d: `secret rm` removes the secret from the VM's podman store and
+# from the host's, where `cage restore` leaves a copy that the next
+# deploy would bring back.
+e2e_timer_start
+podman secret rm "$CAGE.VM_KEY" >/dev/null 2>&1 || true
+echo -n leftover | podman secret create "$CAGE.VM_KEY" - >/dev/null 2>&1
+"$AGENTCAGE" secret rm "$CAGE" VM_KEY >/dev/null 2>&1 || true
+LEFT=""
+podman secret inspect "$CAGE.VM_KEY" >/dev/null 2>&1 && LEFT="$LEFT host"
+[ -n "$(limactl shell --workdir / "$VM_NAME" -- podman secret ls --noheading --filter name="$CAGE.VM_KEY" 2>/dev/null)" ] && LEFT="$LEFT VM"
+if [ -z "$LEFT" ]; then
+  e2e_pass "7.39d" "secret rm leaves no copy in the VM or on the host"
+else
+  e2e_fail "7.39d" "secret rm leaves no copy in the VM or on the host" "still in:$LEFT"
+fi
+podman secret rm "$CAGE.VM_KEY" >/dev/null 2>&1 || true
+
 # ── VM Destroy ──────────────────────────────────────────────────────
 e2e_timer_start
 echo "Destroying VM cage..."
