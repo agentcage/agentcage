@@ -67,7 +67,7 @@ private = { ignore = true }
 
 # ── Bans ─────────────────────────────────────────────────────
 #
-# Two versions of one crate (wasmtime pulls a second `base64`, rcgen a
+# Two versions of one crate (wasmtime pulls a second `sha2` and with it a
 # second `digest`, ...) cost build time and binary size but are not a
 # correctness or licensing problem, so they warn rather than fail.
 [bans]

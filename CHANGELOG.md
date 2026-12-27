@@ -13,9 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Rust dependencies updated**, among them rustls 0.23.49, h2 0.4.21, tokio 1.55 and ureq 3.6. rustls now prefers P-384 to X25519 for key exchange, on both sides of an intercepted connection. TLS still uses the ring provider: ureq's `rustls` feature brings in aws-lc-rs since 3.6, so the egress names ring itself.
+- **Rust dependencies updated**, among them rustls 0.23.49, h2 0.4.21, tokio 1.55 and ureq 3.6. rustls now prefers P-384 to X25519 for key exchange with the clients in a cage, which costs a new connection one more round trip on the host. Towards upstream servers the egress still offers X25519 first. TLS still uses the ring provider: ureq's `rustls` feature brings in aws-lc-rs since 3.6, so the egress names ring itself.
 
-- **Templates are rendered with minijinja 3.** The files agentcage generates are unchanged, byte for byte, but a scaffold of your own can render differently where minijinja 3 follows Jinja2 more closely: a list or map printed as is (`{{ items }}`) quotes strings like Python, `round` rounds half to even, and a division by zero is an error. The `indent` and `default` filters now bind keyword arguments by name: `first=false` used to indent the first line, and a misspelled keyword was accepted.
+- **Templates are rendered with minijinja 3.** The files agentcage generates are unchanged, byte for byte, but a scaffold of your own can render differently where minijinja 3 follows Jinja2 more closely: a list or map printed as is (`{{ items }}`) quotes strings like Python, `round` rounds half to even, and a division by zero is an error. The `indent` and `default` filters now bind keyword arguments by name: `first=false` used to indent the first line, and a misspelled keyword or a surplus argument was accepted; now both are errors.
 
 ## [0.55.0] - 2026-11-28
 

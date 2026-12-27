@@ -25,14 +25,27 @@ use rustls::sign::CertifiedKey;
 /// letting the map grow.
 const MAX_CLIENT_CONFIGS: usize = 32;
 
-/// The ring provider, the one the whole crate uses.
+/// The ring provider, the one the whole crate uses, preferring X25519.
+///
+/// A TLS 1.3 client sends a key share for its first group only, and a
+/// server that wants another one costs a round trip. rustls puts P-384
+/// first since 0.23.48; X25519 is what most servers pick. The order does
+/// nothing on the cage side: there rustls ranks P-384 above X25519
+/// whatever the list says, so a client that offers both is asked for a
+/// P-384 share, at the cost of one round trip on the host.
 #[expect(
     deprecated,
     reason = "ring on purpose: aws-lc-rs, the post-quantum provider, is banned in deny.toml"
 )]
 pub(crate) fn provider() -> Arc<CryptoProvider> {
     static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
-    Arc::clone(PROVIDER.get_or_init(|| Arc::new(rustls::crypto::ring::default_provider())))
+    Arc::clone(PROVIDER.get_or_init(|| {
+        use rustls::crypto::ring::kx_group::{SECP256R1, SECP384R1, X25519};
+        Arc::new(CryptoProvider {
+            kx_groups: vec![X25519, SECP256R1, SECP384R1],
+            ..rustls::crypto::ring::default_provider()
+        })
+    }))
 }
 
 /// TLS settings for the egress's own `ureq` clients: the ring provider,
@@ -200,6 +213,11 @@ mod tests {
         (addr, rx)
     }
 
+    /// A full handshake with [`server_config`] from a client that offers
+    /// X25519 first and P-384 too: rustls asks for P-384 (see
+    /// [`provider`]).
+    const FULL: HandshakeKind = HandshakeKind::FullWithHelloRetryRequest;
+
     async fn connect(
         config: Arc<ClientConfig>,
         addr: std::net::SocketAddr,
@@ -224,11 +242,8 @@ mod tests {
             server(server_config(leaf, None, false, Some(&tickets)).unwrap()).await;
         let upstream = UpstreamTls::new(vec![der]);
         let first = upstream.client_config(&[]).unwrap();
-        assert_eq!(
-            connect(first, addr, "upstream.test").await,
-            HandshakeKind::Full
-        );
-        assert_eq!(seen.recv().await, Some(HandshakeKind::Full));
+        assert_eq!(connect(first, addr, "upstream.test").await, FULL);
+        assert_eq!(seen.recv().await, Some(FULL));
         // A new connection, as a new client connection would make: the
         // cached config remembers the session.
         let again = upstream.client_config(&[]).unwrap();
@@ -237,6 +252,30 @@ mod tests {
             HandshakeKind::Resumed
         );
         assert_eq!(seen.recv().await, Some(HandshakeKind::Resumed));
+    }
+
+    /// An upstream without P-384 is common, and must not cost every new
+    /// connection a `HelloRetryRequest`.
+    #[tokio::test]
+    async fn an_upstream_without_p384_costs_no_extra_round_trip() {
+        use rustls::crypto::ring::kx_group::{SECP256R1, X25519};
+
+        let (der, leaf) = leaf_for("upstream.test");
+        let without_p384 = CryptoProvider {
+            kx_groups: vec![X25519, SECP256R1],
+            ..(*provider()).clone()
+        };
+        let config = ServerConfig::builder_with_provider(Arc::new(without_p384))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(FixedCert(leaf)));
+        let (addr, _seen) = server(Arc::new(config)).await;
+        let client = UpstreamTls::new(vec![der]).client_config(&[]).unwrap();
+        assert_eq!(
+            connect(client, addr, "upstream.test").await,
+            HandshakeKind::Full
+        );
     }
 
     #[tokio::test]
@@ -254,7 +293,7 @@ mod tests {
         // A new server config per connection, as the proxy builds them,
         // sharing the ticket key: the second connection resumes.
         let tickets = ticketer().unwrap();
-        for expected in [HandshakeKind::Full, HandshakeKind::Resumed] {
+        for expected in [FULL, HandshakeKind::Resumed] {
             let config = server_config(Arc::clone(&leaf), None, false, Some(&tickets)).unwrap();
             let (addr, _seen) = server(config).await;
             assert_eq!(
@@ -262,7 +301,8 @@ mod tests {
                 expected
             );
         }
-        // Without the ticket key nothing resumes.
+        // Without the ticket key nothing resumes. The client remembers
+        // that this name wanted P-384, so there is no retry this time.
         let (addr, _seen) = server(server_config(leaf, None, false, None).unwrap()).await;
         assert_eq!(
             connect(client, addr, "cage.test").await,
@@ -272,7 +312,9 @@ mod tests {
 
     /// `ureq` panics on its first https connection when nobody names a
     /// crypto provider, and is built without a default one. The listener
-    /// hangs up at once: an error is the right answer, a panic is not.
+    /// hangs up at once: an error is the right answer, a panic is not. It
+    /// also reports each connection, so that an error on the way there (a
+    /// proxy from the environment, say) does not count as one.
     #[test]
     fn the_https_clients_name_a_crypto_provider() {
         use crate::llm::HttpTransport as _;
@@ -280,7 +322,13 @@ mod tests {
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("https://{}/", listener.local_addr().unwrap());
-        std::thread::spawn(move || listener.incoming().for_each(drop));
+        let (reached, connections) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for connection in listener.incoming() {
+                drop(connection);
+                let _ = reached.send(());
+            }
+        });
         let timeout = std::time::Duration::from_secs(5);
 
         let request = crate::llm::WireRequest {
@@ -289,11 +337,14 @@ mod tests {
             body: Vec::new(),
         };
         assert!(crate::llm::UreqTransport.post(&request, timeout).is_err());
+        connections.recv_timeout(timeout).expect("the LLM client");
+        while connections.try_recv().is_ok() {}
         assert!(
             crate::transforms::UreqEndpoint
                 .post_form(&url, "", timeout)
                 .is_err()
         );
+        connections.recv_timeout(timeout).expect("the token client");
     }
 
     #[test]
