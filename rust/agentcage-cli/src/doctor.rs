@@ -1107,169 +1107,6 @@ fn plural(word: &str, n: usize) -> String {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use agentcage_exec::FakeRunner;
-
-    use super::{
-        Distro, DnsOutcome, DoctorHost, Level, check_secret_backend, detect_distro, first_pid,
-        plural,
-    };
-
-    #[test]
-    fn the_distro_parser_reads_id_and_id_like() {
-        assert_eq!(detect_distro(Some("ID=arch\n")), Distro::Arch);
-        assert_eq!(
-            detect_distro(Some("ID=ubuntu\nID_LIKE=debian\n")),
-            Distro::Debian
-        );
-        assert_eq!(detect_distro(Some("ID=rocky\n")), Distro::Rhel);
-        assert_eq!(detect_distro(Some("ID=opensuse-leap\n")), Distro::OpenSuse);
-        assert_eq!(detect_distro(Some("PRETTY_NAME=x\n")), Distro::Unknown);
-        assert_eq!(detect_distro(None), Distro::Unknown);
-    }
-
-    /// A Rocky box whose `ID_LIKE` mentions fedora resolves to
-    /// **fedora**, not rhel, because the fedora test comes first in the
-    /// chain -- and the two differ in the QEMU package they
-    /// name. The fixture pins it as its own environment.
-    #[test]
-    fn the_order_of_the_family_tests_is_load_bearing() {
-        assert_eq!(
-            detect_distro(Some("ID=rocky\nID_LIKE=\"rhel centos fedora\"\n")),
-            Distro::Fedora
-        );
-        assert_eq!(
-            detect_distro(Some("ID=rocky\nID_LIKE=\"rhel\"\n")),
-            Distro::Rhel
-        );
-    }
-
-    #[test]
-    fn a_pid_is_found_anywhere_in_the_line() {
-        assert_eq!(first_pid("users:((\"node\",pid=4242,fd=23))"), Some("4242"));
-        assert_eq!(first_pid("no process here"), None);
-        assert_eq!(first_pid("pid=,pid=7"), Some("7"));
-    }
-
-    /// Before 1.11.0 is a warning that names the version; 1.11.0 and
-    /// later, no aardvark at all (CNI prints an empty line), a podman
-    /// whose `info` has no such field and a missing podman say nothing.
-    #[test]
-    fn only_an_old_aardvark_dns_is_reported() {
-        use super::check_aardvark_dns;
-        use agentcage_exec::Reply;
-
-        let answer = |reply: Reply| {
-            let fake = FakeRunner::new();
-            fake.push(reply);
-            check_aardvark_dns(&fake)
-        };
-
-        for old in ["aardvark-dns 1.4.0\n", "aardvark-dns 1.10.1\n", "0.9.2\n"] {
-            let result = answer(Reply::ok(old)).expect("an old version warns");
-            assert_eq!(result.level, Level::Warn);
-            assert!(result.message.contains("fixed in 1.11.0"), "{result:?}");
-            assert!(result.hint.contains("cage update"), "{result:?}");
-        }
-        assert!(
-            answer(Reply::ok("aardvark-dns 1.4.0\n"))
-                .expect("warns")
-                .message
-                .starts_with("aardvark-dns 1.4.0 ")
-        );
-
-        for quiet in [
-            Reply::ok("aardvark-dns 1.11.0\n"),
-            Reply::ok("aardvark-dns 1.14.0\n"),
-            Reply::ok("aardvark-dns 2.0.0\n"),
-            Reply::ok("\n"),
-            Reply::ok("<no value>\n"),
-            Reply::status(125),
-            Reply::NotFound,
-            Reply::TimedOut,
-        ] {
-            assert!(answer(quiet).is_none());
-        }
-    }
-
-    #[test]
-    fn only_one_is_singular() {
-        assert_eq!(plural("error", 1), "error");
-        assert_eq!(plural("error", 0), "errors");
-        assert_eq!(plural("warning", 3), "warnings");
-    }
-
-    /// A [`DoctorHost`] that is a Mac and answers everything else the
-    /// way the trait's cheapest total implementation can. The macOS arm
-    /// of `check_secret_backend` reads `is_macos` and nothing else,
-    /// which is the point.
-    #[derive(Debug)]
-    struct MacHost;
-
-    impl DoctorHost for MacHost {
-        fn is_macos(&self) -> bool {
-            true
-        }
-        fn machine(&self) -> String {
-            "arm64".to_owned()
-        }
-        fn os_release(&self) -> Option<String> {
-            None
-        }
-        fn path_exists(&self, _path: &str) -> Result<bool, String> {
-            Ok(false)
-        }
-        fn disk_free_bytes(&self) -> Result<u64, String> {
-            Ok(50 * 1024 * 1024 * 1024)
-        }
-        fn resolve_dns(&self) -> DnsOutcome {
-            DnsOutcome::Resolved
-        }
-        fn port_is_free(&self, _port: u16) -> bool {
-            true
-        }
-        fn env_var(&self, _name: &str) -> Option<String> {
-            None
-        }
-        fn non_root(&self) -> bool {
-            true
-        }
-        fn apple_container_issues(&self) -> Vec<String> {
-            Vec::new()
-        }
-    }
-
-    /// The bug: a Mac with host podman was told its secrets were in a
-    /// podman store, and a Mac without it was told `secret set` did not
-    /// work. Since #247 the store is the keychain either way, so podman
-    /// must not appear in the verdict and must not be probed for it.
-    #[test]
-    fn a_macs_secret_store_is_the_keychain_whatever_podman_does() {
-        let installed = FakeRunner::new();
-        installed.assume_installed();
-        let with_podman = check_secret_backend(&installed, &MacHost);
-
-        let missing = FakeRunner::new();
-        missing.assume_missing();
-        let without_podman = check_secret_backend(&missing, &MacHost);
-
-        assert_eq!(with_podman.level, Level::Pass);
-        assert!(with_podman.message.contains("keychain"));
-        assert!(!with_podman.message.to_lowercase().contains("podman"));
-        assert!(!with_podman.hint.to_lowercase().contains("podman"));
-        // Byte-identical: podman decides nothing here.
-        assert_eq!(with_podman.message, without_podman.message);
-        assert_eq!(with_podman.hint, without_podman.hint);
-        assert_eq!(with_podman.level, without_podman.level);
-        // And nothing at all is run or looked up -- the keychain is not
-        // probed, deliberately (see `check_secret_backend`).
-        assert_eq!(installed.call_count(), 0);
-        assert!(installed.which_lookups().is_empty());
-        assert!(missing.which_lookups().is_empty());
-    }
-}
-
 // ── the real host ────────────────────────────────────────────
 
 /// [`DoctorHost`] answered by the machine this is running on.
@@ -1509,4 +1346,167 @@ pub fn main(options: Options) -> u8 {
         );
     }
     report.exit_code()
+}
+
+#[cfg(test)]
+mod tests {
+    use agentcage_exec::FakeRunner;
+
+    use super::{
+        Distro, DnsOutcome, DoctorHost, Level, check_secret_backend, detect_distro, first_pid,
+        plural,
+    };
+
+    #[test]
+    fn the_distro_parser_reads_id_and_id_like() {
+        assert_eq!(detect_distro(Some("ID=arch\n")), Distro::Arch);
+        assert_eq!(
+            detect_distro(Some("ID=ubuntu\nID_LIKE=debian\n")),
+            Distro::Debian
+        );
+        assert_eq!(detect_distro(Some("ID=rocky\n")), Distro::Rhel);
+        assert_eq!(detect_distro(Some("ID=opensuse-leap\n")), Distro::OpenSuse);
+        assert_eq!(detect_distro(Some("PRETTY_NAME=x\n")), Distro::Unknown);
+        assert_eq!(detect_distro(None), Distro::Unknown);
+    }
+
+    /// A Rocky box whose `ID_LIKE` mentions fedora resolves to
+    /// **fedora**, not rhel, because the fedora test comes first in the
+    /// chain -- and the two differ in the QEMU package they
+    /// name. The fixture pins it as its own environment.
+    #[test]
+    fn the_order_of_the_family_tests_is_load_bearing() {
+        assert_eq!(
+            detect_distro(Some("ID=rocky\nID_LIKE=\"rhel centos fedora\"\n")),
+            Distro::Fedora
+        );
+        assert_eq!(
+            detect_distro(Some("ID=rocky\nID_LIKE=\"rhel\"\n")),
+            Distro::Rhel
+        );
+    }
+
+    #[test]
+    fn a_pid_is_found_anywhere_in_the_line() {
+        assert_eq!(first_pid("users:((\"node\",pid=4242,fd=23))"), Some("4242"));
+        assert_eq!(first_pid("no process here"), None);
+        assert_eq!(first_pid("pid=,pid=7"), Some("7"));
+    }
+
+    /// Before 1.11.0 is a warning that names the version; 1.11.0 and
+    /// later, no aardvark at all (CNI prints an empty line), a podman
+    /// whose `info` has no such field and a missing podman say nothing.
+    #[test]
+    fn only_an_old_aardvark_dns_is_reported() {
+        use super::check_aardvark_dns;
+        use agentcage_exec::Reply;
+
+        let answer = |reply: Reply| {
+            let fake = FakeRunner::new();
+            fake.push(reply);
+            check_aardvark_dns(&fake)
+        };
+
+        for old in ["aardvark-dns 1.4.0\n", "aardvark-dns 1.10.1\n", "0.9.2\n"] {
+            let result = answer(Reply::ok(old)).expect("an old version warns");
+            assert_eq!(result.level, Level::Warn);
+            assert!(result.message.contains("fixed in 1.11.0"), "{result:?}");
+            assert!(result.hint.contains("cage update"), "{result:?}");
+        }
+        assert!(
+            answer(Reply::ok("aardvark-dns 1.4.0\n"))
+                .expect("warns")
+                .message
+                .starts_with("aardvark-dns 1.4.0 ")
+        );
+
+        for quiet in [
+            Reply::ok("aardvark-dns 1.11.0\n"),
+            Reply::ok("aardvark-dns 1.14.0\n"),
+            Reply::ok("aardvark-dns 2.0.0\n"),
+            Reply::ok("\n"),
+            Reply::ok("<no value>\n"),
+            Reply::status(125),
+            Reply::NotFound,
+            Reply::TimedOut,
+        ] {
+            assert!(answer(quiet).is_none());
+        }
+    }
+
+    #[test]
+    fn only_one_is_singular() {
+        assert_eq!(plural("error", 1), "error");
+        assert_eq!(plural("error", 0), "errors");
+        assert_eq!(plural("warning", 3), "warnings");
+    }
+
+    /// A [`DoctorHost`] that is a Mac and answers everything else the
+    /// way the trait's cheapest total implementation can. The macOS arm
+    /// of `check_secret_backend` reads `is_macos` and nothing else,
+    /// which is the point.
+    #[derive(Debug)]
+    struct MacHost;
+
+    impl DoctorHost for MacHost {
+        fn is_macos(&self) -> bool {
+            true
+        }
+        fn machine(&self) -> String {
+            "arm64".to_owned()
+        }
+        fn os_release(&self) -> Option<String> {
+            None
+        }
+        fn path_exists(&self, _path: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn disk_free_bytes(&self) -> Result<u64, String> {
+            Ok(50 * 1024 * 1024 * 1024)
+        }
+        fn resolve_dns(&self) -> DnsOutcome {
+            DnsOutcome::Resolved
+        }
+        fn port_is_free(&self, _port: u16) -> bool {
+            true
+        }
+        fn env_var(&self, _name: &str) -> Option<String> {
+            None
+        }
+        fn non_root(&self) -> bool {
+            true
+        }
+        fn apple_container_issues(&self) -> Vec<String> {
+            Vec::new()
+        }
+    }
+
+    /// The bug: a Mac with host podman was told its secrets were in a
+    /// podman store, and a Mac without it was told `secret set` did not
+    /// work. Since #247 the store is the keychain either way, so podman
+    /// must not appear in the verdict and must not be probed for it.
+    #[test]
+    fn a_macs_secret_store_is_the_keychain_whatever_podman_does() {
+        let installed = FakeRunner::new();
+        installed.assume_installed();
+        let with_podman = check_secret_backend(&installed, &MacHost);
+
+        let missing = FakeRunner::new();
+        missing.assume_missing();
+        let without_podman = check_secret_backend(&missing, &MacHost);
+
+        assert_eq!(with_podman.level, Level::Pass);
+        assert!(with_podman.message.contains("keychain"));
+        assert!(!with_podman.message.to_lowercase().contains("podman"));
+        assert!(!with_podman.hint.to_lowercase().contains("podman"));
+        // Byte-identical: podman decides nothing here.
+        assert_eq!(with_podman.message, without_podman.message);
+        assert_eq!(with_podman.hint, without_podman.hint);
+        assert_eq!(with_podman.level, without_podman.level);
+        // And nothing at all is run or looked up -- the keychain is not
+        // probed, deliberately (see `check_secret_backend`).
+        assert_eq!(installed.call_count(), 0);
+        assert!(installed.which_lookups().is_empty());
+        assert!(missing.which_lookups().is_empty());
+    }
 }

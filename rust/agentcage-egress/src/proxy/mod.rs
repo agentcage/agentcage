@@ -47,7 +47,7 @@ mod h2;
 mod io;
 mod listen;
 mod pool;
-mod tls;
+pub(crate) mod tls;
 mod upstream;
 mod ws;
 

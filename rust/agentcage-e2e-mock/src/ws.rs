@@ -20,7 +20,7 @@ use std::net::TcpStream;
 use base64::Engine as _;
 use serde::Serialize;
 use sha1::{Digest as _, Sha1};
-use sha2::{Digest as _, Sha256};
+use sha2::Sha256;
 
 use crate::http::Request;
 use crate::spaced_json;

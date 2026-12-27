@@ -369,7 +369,7 @@ fn hash_inputs(inputs: &[(String, Vec<u8>)]) -> String {
         digest.update(u64::try_from(body.len()).unwrap_or(u64::MAX).to_be_bytes());
         digest.update(body);
     }
-    let mut hex = format!("{:x}", digest.finalize());
+    let mut hex = crate::hex(&digest.finalize());
     hex.truncate(TAG_HASH_LEN);
     hex
 }

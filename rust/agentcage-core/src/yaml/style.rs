@@ -48,7 +48,7 @@
 //! style is wanted, and `saphyr-parser` is the event parser on its own,
 //! where `yaml-rust2` is a document model (`Yaml`, plus `hashlink`) with
 //! a parser inside it. The narrower crate is the one whose whole surface
-//! is the part being used. Its `0.1.0` is recent, which is worth saying
+//! is the part being used. It is still pre-1.0, which is worth saying
 //! out loud — but see the fail-closed note below for why a bug in it
 //! cannot produce a wrong value here, only an error.
 //!

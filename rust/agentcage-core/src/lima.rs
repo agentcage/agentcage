@@ -296,7 +296,7 @@ pub fn generate_lima_config(
 
     let provision_script = templates::render_untrimmed(
         "lima/provision.sh.j2",
-        minijinja::Value::from_serialize(ProvisionContext {
+        templates::serde_value(ProvisionContext {
             lima_user: facts.lima_user,
         }),
     )
@@ -307,7 +307,7 @@ pub fn generate_lima_config(
 
     let yaml = templates::render_untrimmed(
         "lima/lima.yaml.j2",
-        minijinja::Value::from_serialize(LimaContext {
+        templates::serde_value(LimaContext {
             name: &config.name,
             vm_type,
             vcpus: config.vm.vcpus,

@@ -151,6 +151,7 @@ pub struct UreqEndpoint;
 impl TokenEndpoint for UreqEndpoint {
     fn post_form(&self, url: &str, body: &str, timeout: Duration) -> Result<HttpReply, String> {
         let agent: ureq::Agent = ureq::Agent::config_builder()
+            .tls_config(crate::proxy::tls::ureq_tls_config())
             .timeout_global(Some(timeout))
             .max_redirects(0)
             .http_status_as_error(false)

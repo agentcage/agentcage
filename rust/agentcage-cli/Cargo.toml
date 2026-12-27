@@ -73,7 +73,7 @@ agentcage-state = { path = "../agentcage-state" }
 # defaults -- the bytes have to be the bytes earlier releases wrote, in
 # that order, including a Kitty keyboard-protocol pop that no general-purpose
 # crate emits.
-nix = { version = "0.31", default-features = false, features = [
+nix = { version = "0.32", default-features = false, features = [
     "term",
     "process",
     # `fs`: write(2)/read(2)/pipe(2), and `statvfs` for PR D15's disk
@@ -116,7 +116,7 @@ nix = { version = "0.31", default-features = false, features = [
 #
 # `default-features = false` drops the `iterator` module (a background
 # thread and a mio dependency); the flag API needs none of it.
-signal-hook = { version = "0.3", default-features = false }
+signal-hook = { version = "0.4", default-features = false }
 
 # The timing ledger (PR D4). `_timing.py` appends one JSON object per
 # phase and reads them back for `--timings`; the records are written by
@@ -180,7 +180,7 @@ flate2 = { version = "1", default-features = false, features = [
 # The `poll` the terminal-restore test reads the pty master with.
 # `openpty` itself is already under `term`. Same crate as above; Cargo
 # unifies the features, so this adds nothing to the shipped binary.
-nix = { version = "0.31", default-features = false, features = [
+nix = { version = "0.32", default-features = false, features = [
     "term",
     "process",
     "fs",

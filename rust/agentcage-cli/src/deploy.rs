@@ -245,11 +245,8 @@ fn is_identifier_char(c: char, first: bool) -> bool {
 
 fn is_identifier(name: &str) -> bool {
     let mut chars = name.chars();
-    if chars.next().is_some_and(|c| is_identifier_char(c, true)) {
-        chars.all(|c| is_identifier_char(c, false))
-    } else {
-        false
-    }
+    chars.next().is_some_and(|c| is_identifier_char(c, true))
+        && chars.all(|c| is_identifier_char(c, false))
 }
 
 /// `cli._update_image_digests` — every image that can affect this

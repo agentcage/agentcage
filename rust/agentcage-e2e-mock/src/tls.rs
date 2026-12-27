@@ -27,6 +27,16 @@ pub const NAME: &str = "pt.e2e.test";
 /// The body every request is answered with.
 const BODY: &str = r#"{"passthrough": true}"#;
 
+/// The ring provider, as the egress uses.
+#[must_use]
+#[expect(
+    deprecated,
+    reason = "ring on purpose: aws-lc-rs, the post-quantum provider, is banned in deny.toml"
+)]
+pub fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 /// A server config holding a fresh self-signed certificate for [`NAME`],
 /// and that certificate.
 ///
@@ -44,11 +54,10 @@ pub fn server_config()
     let cert = CertificateDer::from(cert.der().to_vec());
     let chain = vec![cert.clone()];
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
-    let mut config =
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()?
-            .with_no_client_auth()
-            .with_single_cert(chain, key)?;
+    let mut config = ServerConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(chain, key)?;
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok((Arc::new(config), cert))
 }
