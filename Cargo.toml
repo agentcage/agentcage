@@ -54,7 +54,7 @@ exclude = ["rust/agentcage-egress/fuzz"]
 version = "0.55.0"
 edition = "2024"
 # The floor is the latest stable release when it was last raised. Nothing
-# below it builds the workspace; wasmtime 49 (agentcage-egress) alone needs 1.96.
+# below it builds the workspace; wasmtime 52 (agentcage-egress) alone needs 1.98.
 rust-version = "1.99"
 license = "MIT"
 repository = "https://github.com/agentcage/agentcage"

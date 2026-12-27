@@ -7,7 +7,7 @@
 //! value, a minted token). Sensitive header values are dropped by name.
 //! Secret names may reach the model; values never.
 
-use rand::Rng as _;
+use rand::RngExt as _;
 
 use crate::json::{self, Json};
 

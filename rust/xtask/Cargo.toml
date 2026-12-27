@@ -18,7 +18,10 @@ clap = { version = "4", features = ["derive"] }
 serde_json = "1"
 # Reads a published release's checksums for `gen-packaging --from-release`;
 # already in the workspace (the egress's control-plane client).
-ureq = { version = "3.4", default-features = false, features = ["rustls"] }
+# `rustls-no-provider` because `rustls` brings aws-lc-rs since 3.6; the ring
+# provider comes from `rustls` below.
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 [lints]
 workspace = true

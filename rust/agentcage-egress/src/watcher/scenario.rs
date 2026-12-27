@@ -292,7 +292,7 @@ impl Drop for H {
 }
 
 fn seed_with_full_fidelity(full: bool) -> u64 {
-    use rand::{Rng as _, SeedableRng as _};
+    use rand::{RngExt as _, SeedableRng as _};
     (0..10_000u64)
         .find(|s| {
             (super::ScanRng::seed_from_u64(*s).random::<f64>() < scan::FULL_SCAN_PROB) == full

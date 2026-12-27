@@ -21,7 +21,7 @@ publish = false
 # audited one. `default-features = false` drops `std` and the asm
 # backend; the digest is computed over half a megabyte at most, so the
 # assembly implementation buys nothing worth a build-time C dependency.
-sha2 = { version = "0.10", default-features = false }
+sha2 = { version = "0.11", default-features = false }
 
 [dev-dependencies]
 # Test-only, and test-only on purpose: the fixture check reads

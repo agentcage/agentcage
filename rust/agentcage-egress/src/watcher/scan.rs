@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use agentcage_core::config::{LabelPolicy, valid_domain};
 use agentcage_core::har::datetime::DateTime;
-use rand::{Rng as _, SeedableRng as _, TryRngCore as _};
+use rand::{RngExt as _, SeedableRng as _, TryRng as _};
 
 use crate::audit::AuditSink;
 use crate::config::{Mapping, Value, mget};
@@ -261,7 +261,7 @@ fn default_warn() -> WarnFn {
 /// influence. Falls back to the clock if the OS source fails, which only
 /// costs unpredictability, never correctness.
 fn os_u64() -> u64 {
-    rand::rngs::OsRng.try_next_u64().unwrap_or_else(|_| {
+    rand::rngs::SysRng.try_next_u64().unwrap_or_else(|_| {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());

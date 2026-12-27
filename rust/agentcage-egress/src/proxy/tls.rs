@@ -25,9 +25,24 @@ use rustls::sign::CertifiedKey;
 /// letting the map grow.
 const MAX_CLIENT_CONFIGS: usize = 32;
 
-fn provider() -> Arc<CryptoProvider> {
+/// The ring provider, the one the whole crate uses.
+#[expect(
+    deprecated,
+    reason = "ring on purpose: aws-lc-rs, the post-quantum provider, is banned in deny.toml"
+)]
+pub(crate) fn provider() -> Arc<CryptoProvider> {
     static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
     Arc::clone(PROVIDER.get_or_init(|| Arc::new(rustls::crypto::ring::default_provider())))
+}
+
+/// TLS settings for the egress's own `ureq` clients: the ring provider,
+/// named explicitly because `ureq` is built without a default one (its
+/// `rustls` feature would bring aws-lc-rs). An agent built without this
+/// panics at its first https request.
+pub(crate) fn ureq_tls_config() -> ureq::tls::TlsConfig {
+    ureq::tls::TlsConfig::builder()
+        .unversioned_rustls_crypto_provider(provider())
+        .build()
 }
 
 /// Serves one pre-minted leaf whatever the client asks for: the leaf was
@@ -252,6 +267,32 @@ mod tests {
         assert_eq!(
             connect(client, addr, "cage.test").await,
             HandshakeKind::Full
+        );
+    }
+
+    /// `ureq` panics on its first https connection when nobody names a
+    /// crypto provider, and is built without a default one. The listener
+    /// hangs up at once: an error is the right answer, a panic is not.
+    #[test]
+    fn the_https_clients_name_a_crypto_provider() {
+        use crate::llm::HttpTransport as _;
+        use crate::transforms::TokenEndpoint as _;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://{}/", listener.local_addr().unwrap());
+        std::thread::spawn(move || listener.incoming().for_each(drop));
+        let timeout = std::time::Duration::from_secs(5);
+
+        let request = crate::llm::WireRequest {
+            url: url.clone(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        assert!(crate::llm::UreqTransport.post(&request, timeout).is_err());
+        assert!(
+            crate::transforms::UreqEndpoint
+                .post_form(&url, "", timeout)
+                .is_err()
         );
     }
 

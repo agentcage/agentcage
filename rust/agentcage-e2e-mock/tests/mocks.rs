@@ -278,13 +278,11 @@ fn tls_presents_the_generated_certificate() {
 
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.clone()).unwrap();
-    let client = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let client = rustls::ClientConfig::builder_with_provider(tls::provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     let name = rustls::pki_types::ServerName::try_from(tls::NAME).unwrap();
     let conn = rustls::ClientConnection::new(Arc::new(client), name).unwrap();
     let mut stream = rustls::StreamOwned::new(conn, connect(&addr));

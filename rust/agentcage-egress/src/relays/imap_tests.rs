@@ -1808,14 +1808,12 @@ mod tls_upstream {
     }
 
     async fn tls_upstream(minted: &Minted) -> (u16, tokio::task::JoinHandle<()>) {
-        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(vec![minted.cert.clone()], minted.key.clone_key())
-        .unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(crate::proxy::tls::provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![minted.cert.clone()], minted.key.clone_key())
+            .unwrap();
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
