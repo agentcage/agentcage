@@ -799,6 +799,9 @@ impl<'a> VmBackend<'a> {
     /// host for as long as the command runs, and the guest side would
     /// be readable inside the guest too.
     ///
+    /// `scope` is the cage's `secrets.scope`: a blob opens only with the
+    /// key it was encrypted with.
+    ///
     /// Best-effort per secret: one that cannot be
     /// bridged warns and the rest continue, because the alternative is
     /// a deploy that aborts halfway with some secrets already in the
@@ -812,7 +815,7 @@ impl<'a> VmBackend<'a> {
     ///
     /// Only [`ExecError`] from a `limactl` that could not be run at
     /// all. A secret that fails to bridge is a warning in the result.
-    pub fn bridge_secrets(&self, name: &str) -> Result<Bridged, ExecError> {
+    pub fn bridge_secrets(&self, name: &str, scope: &str) -> Result<Bridged, ExecError> {
         let mut out = Bridged::default();
         let instance = self.instance(name);
 
@@ -828,12 +831,21 @@ impl<'a> VmBackend<'a> {
             // `Path.iterdir()` order is the filesystem's; sorted here
             // for the same reason `push_quadlets` sorts.
             files.sort();
+            let env = crate::secrets::SystemEnv;
+            let host = crate::secrets::SecretHost::detect(self.runner, &env);
             for cred in files {
                 let key = cred
                     .file_stem()
                     .map_or_default(|stem| stem.to_string_lossy().into_owned());
                 let secret = format!("{name}.{key}");
-                match self.bridge_one_cred(&instance, &cred, &secret) {
+                let bridged = host
+                    .decrypt_secret(&key, &cred, scope)
+                    .map_err(|error| error.to_string())
+                    .and_then(|value| {
+                        replace_guest_secret(&instance, &secret, &value)
+                            .map_err(|error| error.to_string())
+                    });
+                match bridged {
                     Ok(()) => out
                         .messages
                         .push(format!("  Bridged secret (decrypted): {secret}")),
@@ -862,18 +874,6 @@ impl<'a> VmBackend<'a> {
             }
         }
         Ok(out)
-    }
-
-    /// Decrypt one `.cred` on the host and create it in the guest.
-    fn bridge_one_cred(
-        &self,
-        instance: &LimaInstance<'_>,
-        cred: &Path,
-        secret: &str,
-    ) -> Result<(), ExecError> {
-        let value = agentcage_exec::tools::creds::SystemdCreds::new(self.runner)
-            .decrypt(&cred.display().to_string())?;
-        replace_guest_secret(instance, secret, &value)
     }
 
     /// Read one host secret back and create it in the guest.
@@ -1826,7 +1826,8 @@ impl<'a> VmBackend<'a> {
         mirrored?;
 
         let phase = crate::timing::Phase::start("deploy.bridge_secrets", Some(name));
-        let bridged = self.bridge_secrets(name);
+        let scope = config.map_or("auto", |config| config.secrets.scope.as_str());
+        let bridged = self.bridge_secrets(name, scope);
         drop(phase);
         bridged?.report();
 
